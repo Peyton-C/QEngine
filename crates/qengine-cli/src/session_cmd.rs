@@ -1,0 +1,224 @@
+//! start, stop, wait and session: the CLI over qengine_core::session.
+
+use crate::{Ctx, LaunchArgs, Outcome};
+use clap::{Args, Subcommand, ValueEnum};
+use qengine_core::host::RealHost;
+use qengine_core::registry::Registry;
+use qengine_core::session::{self, StartOptions, StartRequest, Until};
+use qengine_core::{Error, Result};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+#[derive(Args)]
+pub struct StartArgs {
+    /// The instance under build/instances.
+    pub instance: String,
+    #[command(flatten)]
+    pub launch: LaunchArgs,
+    /// Write nothing back to any disk (QEMU -snapshot); changes stay in the
+    /// session's own directory and go with it.
+    #[arg(long)]
+    pub ephemeral: bool,
+    /// Host audio backend for this run, as AUDIODEV_BACKEND; `none` keeps the
+    /// guest's sound card without a host device.
+    #[arg(long, value_name = "BACKEND")]
+    pub audio_backend: Option<String>,
+    /// Forward a port, proto:[address:]host-port:guest-port. The host side is
+    /// 127.0.0.1 unless given; an empty host port takes a free one: tcp::80.
+    #[arg(long, value_name = "SPEC")]
+    pub forward: Vec<String>,
+    /// Fail unless QEMU runs with this accelerator: kvm, hvf or tcg.
+    #[arg(long, value_name = "ACCEL")]
+    pub require_accel: Option<String>,
+    /// Seconds this command waits for QEMU to come up. The session continues
+    /// past it.
+    #[arg(long, default_value_t = 90)]
+    pub timeout: u64,
+    /// Seconds the supervisor allows before giving up on QEMU.
+    #[arg(long, default_value_t = 120)]
+    pub start_timeout: u64,
+}
+
+#[derive(Args)]
+pub struct StopArgs {
+    pub session: String,
+    /// Seconds to allow in all: the guest gets most of it to power off.
+    #[arg(long, default_value_t = 30)]
+    pub timeout: u64,
+    /// Skip the guest power-off and quit QEMU at once.
+    #[arg(long)]
+    pub force: bool,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum UntilArg {
+    /// The supervisor saw QMP answer.
+    Running,
+    /// QMP answers now, to this client.
+    Qmp,
+    /// QEMU has exited, or the session is otherwise over.
+    Exited,
+}
+
+#[derive(Args)]
+pub struct WaitArgs {
+    pub session: String,
+    #[arg(long, value_enum)]
+    pub until: UntilArg,
+    #[arg(long, default_value_t = 60)]
+    pub timeout: u64,
+}
+
+#[derive(Subcommand)]
+pub enum SessionCmd {
+    /// List this host's sessions with their observed state.
+    List,
+    /// Show one session's record, checked against the live processes and QMP.
+    Inspect { session: String },
+    /// Mark sessions whose processes are gone as lost and remove their sockets.
+    Prune {
+        /// Also delete finished sessions' records and logs.
+        #[arg(long)]
+        remove: bool,
+    },
+}
+
+#[derive(Args)]
+pub struct SuperviseArgs {
+    pub session: String,
+}
+
+fn record_value(r: &session::Record, query_qmp: bool) -> Value {
+    let mut v = serde_json::to_value(r).expect("records serialize");
+    v["observed"] = session::observe(r, query_qmp);
+    v
+}
+
+fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
+    let repo = ctx.repo()?;
+    let registry = Registry::load(Some(&repo.root))?;
+    let host = RealHost::new(true);
+    let forwards = a
+        .forward
+        .iter()
+        .map(|f| session::forward_entry(f))
+        .collect::<Result<Vec<_>>>()?;
+    let program = std::env::current_exe().map_err(|e| Error::internal("no_executable", e.to_string()))?;
+    let r = session::start(StartRequest {
+        repo: &repo,
+        registry: &registry,
+        host: &host,
+        instance: &a.instance,
+        options: StartOptions {
+            display: a.launch.display.clone(),
+            gl: if a.launch.gl {
+                Some(true)
+            } else if a.launch.no_gl {
+                Some(false)
+            } else {
+                None
+            },
+            ephemeral: a.ephemeral,
+            audio_backend: a.audio_backend.clone(),
+            forwards,
+            require_accel: a.require_accel.clone(),
+            start_timeout: a.start_timeout,
+        },
+        program,
+        wait: Duration::from_secs(a.timeout),
+    })?;
+    Ok(record_value(&r, false))
+}
+
+pub fn start(ctx: &Ctx, a: StartArgs) -> Outcome {
+    let result = start_inner(ctx, &a);
+    // The session ID is the useful handle even when the start failed after
+    // creating it.
+    let id = match &result {
+        Ok(v) => v["id"].as_str().map(str::to_string),
+        Err(e) => e
+            .details
+            .as_ref()
+            .and_then(|d| d["session"].as_str())
+            .map(str::to_string),
+    };
+    Outcome {
+        operation: "session.start",
+        id,
+        result,
+    }
+}
+
+pub fn stop(ctx: &Ctx, a: StopArgs) -> Outcome {
+    let result = ctx.repo().and_then(|repo| {
+        let (r, report) = session::stop(&repo, &a.session, Duration::from_secs(a.timeout), a.force)?;
+        let mut v = record_value(&r, false);
+        v["stop"] = serde_json::to_value(report).expect("reports serialize");
+        Ok(v)
+    });
+    Outcome {
+        operation: "session.stop",
+        id: Some(a.session),
+        result,
+    }
+}
+
+pub fn wait(ctx: &Ctx, a: WaitArgs) -> Outcome {
+    let until = match a.until {
+        UntilArg::Running => Until::Running,
+        UntilArg::Qmp => Until::Qmp,
+        UntilArg::Exited => Until::Exited,
+    };
+    let result = ctx
+        .repo()
+        .and_then(|repo| session::wait(&repo, &a.session, until, Duration::from_secs(a.timeout)))
+        .map(|r| record_value(&r, false));
+    Outcome {
+        operation: "session.wait",
+        id: Some(a.session),
+        result,
+    }
+}
+
+pub fn session(ctx: &Ctx, c: SessionCmd) -> Outcome {
+    match c {
+        SessionCmd::List => Outcome {
+            operation: "session.list",
+            id: None,
+            result: ctx.repo().map(|repo| {
+                let state = session::state_root(&repo);
+                let sessions: Vec<Value> = session::list_records(&state)
+                    .iter()
+                    .map(|r| record_value(r, false))
+                    .collect();
+                json!({ "state_dir": state, "sessions": sessions })
+            }),
+        },
+        SessionCmd::Inspect { session: id } => Outcome {
+            operation: "session.inspect",
+            result: ctx
+                .repo()
+                .and_then(|repo| session::find(&repo, &id))
+                .map(|r| record_value(&r, true)),
+            id: Some(id),
+        },
+        SessionCmd::Prune { remove } => Outcome {
+            operation: "session.prune",
+            id: None,
+            result: ctx.repo().and_then(|repo| session::prune(&repo, remove)),
+        },
+    }
+}
+
+pub fn supervise(ctx: &Ctx, a: SuperviseArgs) -> Outcome {
+    // Detached, with stdout on /dev/null; the record and supervisor.log are its output.
+    let result = ctx
+        .repo()
+        .and_then(|repo| session::supervise(&repo, &a.session))
+        .map(|_| Value::Null);
+    Outcome {
+        operation: "session.supervise",
+        id: Some(a.session),
+        result,
+    }
+}

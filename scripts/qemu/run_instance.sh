@@ -91,7 +91,15 @@ done
 # rather than at startup. The fd stays open across the exec below, so the lock is
 # held for the VM's lifetime and released when it exits. flock is Linux-only, so
 # on macOS QEMU's own image locking is the only guard.
-if command -v flock >/dev/null 2>&1; then
+#
+# A qengine session takes the same lock itself, on macOS too, before it gets here,
+# and passes the descriptor down so QEMU holds it. Opening the file again here
+# would be a second lock on it and fail against the session's own. The session's
+# supervisor checks it really holds the lock before getting here; exporting
+# QENGINE_SESSION by hand skips this lock and is on whoever does it.
+if [ -n "${QENGINE_SESSION:-}" ]; then
+    :
+elif command -v flock >/dev/null 2>&1; then
     exec 9>"$INSTANCE_DIR/.run.lock"
     if ! flock -n 9; then
         echo "ERROR: instance $NAME is already running." >&2

@@ -75,7 +75,7 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `VNC_DISPLAY` | QEMU VNC display number |
 | `ENGINE_VNC_PORT` | Legacy Engine's host port forwarded to its VNC touch bridge |
 | `SMP` | CPU count; the launcher defaults to 4 for armv7 and 8 for arm64, and legacy instances record 4 |
-| `GPU_MAX_OUTPUTS` | Optional display count; set 3 for JP22 |
+| `GPU_MAX_OUTPUTS` | Display count; `new_instance.sh` records 3 for JP22 from the product registry |
 
 Changing `PRODUCT_CODE` or `MONTERO` in this file does not modify an existing rootfs. Rebuild with the corresponding options. `DEVICE` and `ARCH` must agree with the built firmware; use another instance for a different target.
 
@@ -97,6 +97,7 @@ MEM=2048 QEMU_AUDIO=off scripts/qemu/run_instance.sh --name rmz2-5.0.4
 | `SERIAL` | Serial/monitor backend, default `mon:stdio` |
 | `KERNEL_EXTRA_ARGS` | Additional kernel command-line arguments |
 | `QEMU_EXTRA_ARGS` | Additional QEMU arguments, split on whitespace |
+| `LISTEN_ADDR`, `HOSTFWD`, `QMP_SOCKET`, `SERIAL_SOCKET`, `SERIAL_LOG`, `SNAPSHOT` | Loopback listeners, extra forwards, QMP and serial sockets and snapshot disks, as a `qengine` session sets them; see [CLI](../../docs/CLI.md#launcher-settings) |
 
 For a persistent override from this second table, use an exported assignment such as `export MEM=2048` in `instance.env`. Plain assignments for these keys are not forwarded by `run_instance.sh`. Recorded keys such as `SMP` take precedence over an incoming environment value.
 
@@ -127,6 +128,6 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 Back up writable disks before resetting guest state. With the guest stopped, removing its data or SD image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
 
 ## Stopping
-Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. Never run two guests against the same disks. The launcher takes an instance lock when `flock` is available; otherwise QEMU's image locking is the remaining guard.
+Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. A session started with [`qengine start`](../../docs/CLI.md#sessions) stops with `qengine stop`. Never run two guests against the same disks. The launcher takes an instance lock when `flock` is available; otherwise QEMU's image locking is the remaining guard.
 
 For feature support, use the [device tables](../../README.md). Target-specific instructions live in [arm64 Engine](BUILD_ARM64.md), [armv7 Engine](BUILD_ARMV7_ENGINE.md), [MPC](BUILD_MPC.md), [MPC Sample](BUILD_MPC_SAMPLE.md), [Alesis](BUILD_ALESIS.md) and [HeadRush](BUILD_HEADRUSH.md).

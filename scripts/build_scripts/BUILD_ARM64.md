@@ -24,7 +24,7 @@ Product-code and MONTERO choices survive `--force`. Creation rewrites `instance.
 ## Display and controls
 Engine uses EGLFS/KMS and Mesa. QEMU supplies the window or VNC server; the firmware's Qt 6 has no VNC platform plugin. Select `--display egl-vnc` for VNC with virgl, or `--no-gl` for guest software rendering.
 
-For JP22, add `GPU_MAX_OUTPUTS=3` to `instance.env` before booting. Engine requires three separate screens; the builder supplies their matching display and touch configuration. Leave this setting out for single-screen products.
+For JP22, `new_instance.sh` records `GPU_MAX_OUTPUTS=3` in `instance.env`. Engine requires three separate screens; the builder supplies their matching display and touch configuration. An instance built before this needs the line added by hand, which `qengine inspect` warns about.
 
 `touchbridge` converts QEMU tablet input into touch. `midisurface` supplies the selected product's MIDI panel and transport controls. On RMZ2, it also turns motorized mode off so playback does not wait for physical platter timecode. See [Audio and MIDI](../../docs/engine/AUDIO_MIDI.md) for commands and controller mappings.
 

@@ -1,0 +1,32 @@
+#!/bin/bash
+# Stands in for qemu-system-aarch64 in the CLI's tests. Answers the help queries
+# the launcher makes, from the real QEMU when FAKE_QEMU_REAL names one, otherwise
+# from a fixed list FAKE_QEMU_CAPS can trim. Any other invocation is a launch:
+# its argv is written NUL-separated to FAKE_QEMU_ARGV and nothing boots.
+case "$*" in
+    "-device help"|"-display help"|"-accel help"|"-device hda-output,help")
+        if [ -n "${FAKE_QEMU_REAL:-}" ]; then exec "$FAKE_QEMU_REAL" "$@"; fi
+        caps=" ${FAKE_QEMU_CAPS:-gl sound timer kvm} "
+        case "$*" in
+            "-device help")
+                echo 'name "virtio-gpu-pci", bus PCI'
+                case "$caps" in *" gl "*) echo 'name "virtio-gpu-gl-pci", bus PCI' ;; esac
+                case "$caps" in *" sound "*) echo 'name "virtio-sound-pci", bus PCI' ;; esac ;;
+            "-display help")
+                printf 'Available display backend types:\nnone\nsdl\ncocoa\n'
+                case "$caps" in *" gl "*) echo 'egl-headless' ;; esac ;;
+            "-accel help")
+                printf 'Accelerators supported in QEMU binary:\ntcg\nhvf\n'
+                case "$caps" in *" kvm "*) echo 'kvm' ;; esac ;;
+            "-device hda-output,help")
+                echo 'hda-output options:'
+                case "$caps" in *" timer "*) echo '  use-timer=<bool>' ;; esac ;;
+        esac
+        exit 0 ;;
+esac
+# A session test wants a QEMU that stays up and answers QMP.
+if [ -n "${FAKE_QEMU_SERVE:-}" ]; then
+    exec python3 -I "$(dirname "$0")/fake_qmp.py" "$@"
+fi
+: "${FAKE_QEMU_ARGV:?fake-qemu needs FAKE_QEMU_ARGV}"
+printf '%s\0' "$0" "$@" > "$FAKE_QEMU_ARGV"

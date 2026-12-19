@@ -15,6 +15,15 @@
 # ACCEL, CPU, MEM, SMP, RENDERNODE, KERNEL_EXTRA_ARGS.
 # QEMU_AUDIO=off omits the emulated sound card; guest loopback audio remains.
 #
+# Set by qengine for a session, and usable by hand:
+#   LISTEN_ADDR    IPv4 address the SSH forward and QEMU VNC bind to. Unset keeps
+#                  every interface, as before; a session uses 127.0.0.1.
+#   HOSTFWD        extra forwards, space separated, as tcp:127.0.0.1:8086-:80
+#   QMP_SOCKET     unix socket for a QMP monitor
+#   SERIAL_SOCKET  unix socket for the serial console, replacing SERIAL, with
+#                  SERIAL_LOG as a file that records everything it carries
+#   SNAPSHOT=1     write nothing back to the disks; QEMU keeps changes in $TMPDIR
+#
 # This replaced seven near-identical launcher scripts. They differed only in the two
 # values above and in whether the display backend needed GL, and the copies had
 # already drifted: two of them disagreed about which audio backend a VNC session uses.
@@ -100,6 +109,42 @@ SERIAL="${SERIAL:-mon:stdio}"
 QEMU_EXTRA_ARGS="${QEMU_EXTRA_ARGS:-}"
 KERNEL_EXTRA_ARGS="${KERNEL_EXTRA_ARGS:-}"
 
+# A path inside a QEMU option. QEMU reads ',' as the next option unless doubled
+# and these lines word-split, so both are refused rather than escaped.
+_option_path() {
+    case "$2" in
+        /*) ;;
+        *) echo "ERROR: $1 must be an absolute path, got '$2'." >&2; exit 1 ;;
+    esac
+    case "$2" in
+        *,*|*[[:space:]]*) echo "ERROR: $1 must not contain commas or whitespace: '$2'." >&2; exit 1 ;;
+    esac
+}
+_ipv4='[0-9]{1,3}(\.[0-9]{1,3}){3}'
+LISTEN_ADDR="${LISTEN_ADDR:-}"
+if [ -n "$LISTEN_ADDR" ] && ! [[ "$LISTEN_ADDR" =~ ^$_ipv4$ ]]; then
+    echo "ERROR: LISTEN_ADDR must be an IPv4 address, got '$LISTEN_ADDR'." >&2
+    exit 1
+fi
+SESSION_ARGS=""
+if [ -n "${QMP_SOCKET:-}" ]; then
+    _option_path QMP_SOCKET "$QMP_SOCKET"
+    SESSION_ARGS="-qmp unix:$QMP_SOCKET,server=on,wait=off"
+fi
+if [ -n "${SERIAL_SOCKET:-}" ]; then
+    _option_path SERIAL_SOCKET "$SERIAL_SOCKET"
+    _chardev="socket,id=serial0,path=$SERIAL_SOCKET,server=on,wait=off"
+    if [ -n "${SERIAL_LOG:-}" ]; then
+        _option_path SERIAL_LOG "$SERIAL_LOG"
+        _chardev="$_chardev,logfile=$SERIAL_LOG"
+    fi
+    SESSION_ARGS="$SESSION_ARGS -chardev $_chardev"
+    SERIAL="chardev:serial0"
+fi
+if [ "${SNAPSHOT:-}" = 1 ]; then
+    SESSION_ARGS="$SESSION_ARGS -snapshot"
+fi
+
 if [ "$NEEDS_GL" -eq 1 ]; then
     [ -n "$GPU_GL_DEV" ] || {
         echo "ERROR: DISPLAY_MODE=$DISPLAY_MODE needs virgl, which ARCH=$ARCH does" >&2
@@ -145,7 +190,7 @@ fi
 
 # Qt VNC in the legacy firmware is separate from QEMU's console framebuffer.
 # Use the same NIC and per-instance port allocation as SSH, bound to localhost.
-NETDEV="user,id=net0,hostfwd=tcp::${SSH_PORT}-:22"
+NETDEV="user,id=net0,hostfwd=tcp:${LISTEN_ADDR}:${SSH_PORT}-:22"
 if [ -n "${ENGINE_VNC_PORT:-}" ]; then
     case "$ENGINE_VNC_PORT" in
         *[!0-9]*|'') echo "ERROR: ENGINE_VNC_PORT must be a TCP port." >&2; exit 1 ;;
@@ -154,6 +199,15 @@ if [ -n "${ENGINE_VNC_PORT:-}" ]; then
         echo "ERROR: ENGINE_VNC_PORT must be between 1 and 65535." >&2; exit 1; }
     NETDEV="$NETDEV,hostfwd=tcp:127.0.0.1:${ENGINE_VNC_PORT}-:5900"
 fi
+# Further forwards, checked to the shape QEMU's hostfwd takes so nothing else can
+# ride into the netdev option.
+for _fwd in ${HOSTFWD:-}; do
+    if ! [[ "$_fwd" =~ ^(tcp|udp):($_ipv4)?:[0-9]{1,5}-($_ipv4)?:[0-9]{1,5}$ ]]; then
+        echo "ERROR: HOSTFWD entry '$_fwd' is not proto:addr:port-addr:port." >&2
+        exit 1
+    fi
+    NETDEV="$NETDEV,hostfwd=$_fwd"
+done
 
 # Engine plays on the card itself, MPC, MPC Sample and VX5 through alsashim's copy of what
 # they play on snd-dummy (build_mpc_rootfs.sh). The other families have no use for one yet.
@@ -181,6 +235,7 @@ exec "$QEMU_BIN" \
   $SD_ARGS \
   -netdev "$NETDEV" -device "$NET_DEV",netdev=net0 \
   $DISPLAY_ARGS \
+  $SESSION_ARGS \
   -serial "$SERIAL" \
   $QEMU_EXTRA_ARGS \
   -append "root=UUID=$ROOT_UUID rw rootwait console=ttyAMA0${ARCH_KERNEL_ARGS:+ $ARCH_KERNEL_ARGS} $KERNEL_EXTRA_ARGS"

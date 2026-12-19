@@ -1,0 +1,468 @@
+//! Instances under build/instances, inspected read-only.
+//!
+//! Inspection opens files for reading and stats them, and runs nothing but the
+//! QEMU help queries the launcher itself makes. It never creates the instance
+//! directory, the lock file or anything else.
+
+use crate::envfile::{EnvFile, SyntaxError};
+use crate::error::{Error, Result};
+use crate::host::Host;
+use crate::launch::{self, LaunchPlan, LaunchRequest, Note, Source, Sourced};
+use crate::registry::{Family, Product, Registry};
+use serde::Serialize;
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// A QEngine checkout, or a directory laid out like one on an execution host.
+#[derive(Debug, Clone)]
+pub struct Repo {
+    pub root: PathBuf,
+}
+
+impl Repo {
+    /// The first directory upwards from `start` holding scripts/qemu/run_instance.sh.
+    pub fn find(start: &Path) -> Option<Repo> {
+        start
+            .ancestors()
+            .find(|d| d.join("scripts/qemu/run_instance.sh").is_file())
+            .map(|d| Repo { root: d.to_path_buf() })
+    }
+
+    pub fn instances_dir(&self) -> PathBuf {
+        self.root.join("build/instances")
+    }
+
+    pub fn run_instance(&self) -> PathBuf {
+        self.root.join("scripts/qemu/run_instance.sh")
+    }
+
+    pub fn instance_dir(&self, name: &str) -> Result<PathBuf> {
+        check_name(name)?;
+        Ok(self.instances_dir().join(name))
+    }
+}
+
+/// The rule new_instance.sh enforces, plus the two names that would leave the
+/// instances directory.
+pub fn check_name(name: &str) -> Result<()> {
+    if name.is_empty() || name.contains('/') || name == "." || name == ".." || name.contains('\0') {
+        return Err(Error::invalid(
+            "invalid_instance_name",
+            format!("'{name}' is not an instance name; names are non-empty and contain no slash"),
+        ));
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Everything the launcher needs is present and consistent.
+    Ready,
+    /// A build did not finish, or an image or kernel is missing.
+    Incomplete,
+    /// The configuration cannot launch as written.
+    Invalid,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct KeyReport {
+    pub key: String,
+    pub value: Option<String>,
+    pub exported: bool,
+    pub line: usize,
+    /// launch, record, legacy, session, reserved or unknown.
+    pub kind: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ProductReport {
+    pub code: Option<String>,
+    /// instance when PRODUCT_CODE is recorded, builder_default otherwise.
+    pub source: &'static str,
+    /// The code the builder picks when none is recorded, before any it reads
+    /// from the rootfs itself.
+    pub builder_default: Option<String>,
+    pub registry: Option<Product>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct FirmwareRecord {
+    pub recorded: Option<String>,
+    /// A relative path is taken from the checkout's root, where new_instance.sh
+    /// is run from. Provenance only; nothing reads the image after the build.
+    pub resolved: Option<PathBuf>,
+    pub exists: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BuildRecord {
+    pub rootfs_complete: bool,
+    pub montero: Option<Sourced<String>>,
+    pub audio_card_name: Option<String>,
+    /// build-info.json beside instance.env, or unknown for instances built
+    /// before it existed.
+    pub build_info: Value,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct InstanceReport {
+    pub name: String,
+    pub directory: PathBuf,
+    pub state: State,
+    /// No problem at all, including the host's: QEMU and e2fsprogs present.
+    pub launchable_here: bool,
+    pub device: Option<String>,
+    pub arch: Option<String>,
+    pub product: ProductReport,
+    pub family: Option<Family>,
+    pub firmware: FirmwareRecord,
+    pub build: BuildRecord,
+    pub config: Vec<KeyReport>,
+    pub duplicate_keys: Vec<String>,
+    pub launch: LaunchPlan,
+    pub warnings: Vec<Note>,
+    pub problems: Vec<Note>,
+}
+
+/// Launch problems that are about this host rather than the instance.
+const HOST_PROBLEMS: &[&str] = &["qemu_not_found", "qemu_not_executable", "dumpe2fs_missing"];
+const INCOMPLETE_PROBLEMS: &[&str] = &[
+    "image_missing",
+    "kernel_missing",
+    "root_uuid_unreadable",
+    "rootfs_incomplete",
+];
+
+fn key_kind(key: &str) -> &'static str {
+    if launch::is_reserved(key) {
+        "reserved"
+    } else if launch::SESSION_KEYS.contains(&key) {
+        "session"
+    } else if launch::LAUNCH_KEYS.contains(&key) || key == "VIRGL" {
+        "launch"
+    } else if launch::RECORD_KEYS.contains(&key) {
+        "record"
+    } else if launch::LEGACY_KEYS.contains(&key) {
+        "legacy"
+    } else {
+        "unknown"
+    }
+}
+
+fn syntax_error(path: &Path, errors: Vec<SyntaxError>) -> Error {
+    let first = &errors[0];
+    Error::invalid(
+        "instance_env_unsupported",
+        format!(
+            "{}:{}:{}: {} (read as data, never run; {} line{} rejected)",
+            path.display(),
+            first.line,
+            first.column,
+            first.message,
+            errors.len(),
+            if errors.len() == 1 { "" } else { "s" }
+        ),
+    )
+    .with_details(json!({ "path": path, "errors": errors }))
+}
+
+pub fn read_env(path: &Path) -> Result<EnvFile> {
+    let bytes = std::fs::read(path).map_err(|e| Error::io("reading", path, e))?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| Error::invalid("instance_env_unsupported", format!("{} is not UTF-8", path.display())))?;
+    EnvFile::parse(&text).map_err(|errors| syntax_error(path, errors))
+}
+
+pub fn inspect(
+    repo: &Repo,
+    registry: &Registry,
+    name: &str,
+    req: &LaunchRequest,
+    host: &dyn Host,
+) -> Result<InstanceReport> {
+    let dir = repo.instance_dir(name)?;
+    if !dir.is_dir() {
+        return Err(Error::invalid(
+            "instance_not_found",
+            format!("no instance named {name} in {}", repo.instances_dir().display()),
+        )
+        .with_details(json!({ "directory": dir })));
+    }
+    let env_path = dir.join("instance.env");
+    let mut problems = Vec::new();
+    let mut warnings = Vec::new();
+    let file = if env_path.is_file() {
+        read_env(&env_path)?
+    } else {
+        problems.push(Note {
+            code: "no_instance_env",
+            message: format!(
+                "{} not found; the build did not finish, rerun new_instance.sh",
+                env_path.display()
+            ),
+        });
+        EnvFile::default()
+    };
+
+    let plan = launch::resolve(&file, req, host);
+    let get = |k: &str| file.get(k).filter(|v| !v.is_empty()).map(str::to_string);
+    let device = get("DEVICE");
+    let arch = get("ARCH");
+    let family = match (&device, &arch) {
+        (Some(d), Some(a)) => registry.family(d, a).cloned(),
+        _ => None,
+    };
+    if let (Some(d), Some(a), None) = (&device, &arch, &family) {
+        warnings.push(Note {
+            code: "untried_family",
+            message: format!("{d} on {a} has no row in the family registry"),
+        });
+    }
+    if env_path.is_file() && arch.is_none() {
+        warnings.push(Note {
+            code: "arch_unrecorded",
+            message: format!("ARCH is not recorded; the launcher assumes {}", plan.arch.value),
+        });
+    }
+
+    let code = get("PRODUCT_CODE");
+    let product = ProductReport {
+        source: if code.is_some() { "instance" } else { "builder_default" },
+        builder_default: family.as_ref().map(|f| f.default_product.clone()),
+        registry: code
+            .as_deref()
+            .or(family.as_ref().map(|f| f.default_product.as_str()))
+            .and_then(|c| registry.product(c))
+            .cloned(),
+        code: code.clone(),
+    };
+    if let Some(c) = &code {
+        match registry.product(c) {
+            None => warnings.push(Note {
+                code: "unknown_product",
+                message: format!("PRODUCT_CODE={c} is not in the product registry"),
+            }),
+            Some(p) => {
+                if device.as_deref().is_some_and(|d| d != p.family) || arch.as_deref().is_some_and(|a| a != p.arch) {
+                    warnings.push(Note {
+                        code: "product_family_mismatch",
+                        message: format!(
+                            "{c} is {} on {} in the registry, this instance is {} on {}",
+                            p.family,
+                            p.arch,
+                            device.as_deref().unwrap_or("?"),
+                            arch.as_deref().unwrap_or("?")
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    if let Some(p) = &product.registry
+        && p.displays > plan.display.outputs.value
+    {
+        warnings.push(Note {
+            code: "outputs_below_displays",
+            message: format!(
+                "{} drives {} screens and this instance gives QEMU {}; set GPU_MAX_OUTPUTS={} in instance.env",
+                p.code, p.displays, plan.display.outputs.value, p.displays
+            ),
+        });
+    }
+    if let (Some(f), true) = (&family, plan.disks.iter().all(|d| d.role != "sd"))
+        && f.extra_disk.is_some()
+        && product.code.as_deref() != Some("LDMF")
+    {
+        warnings.push(Note {
+            code: "extra_disk_missing",
+            message: format!("{} expects a third disk and SD_IMG is empty", f.family),
+        });
+    }
+
+    let recorded = file.get("FIRMWARE_IMG").filter(|v| !v.is_empty()).map(str::to_string);
+    let resolved = recorded.as_ref().map(|r| {
+        let p = PathBuf::from(r);
+        if p.is_absolute() { p } else { repo.root.join(p) }
+    });
+    let firmware = FirmwareRecord {
+        exists: resolved.as_ref().is_some_and(|p| p.is_file()),
+        recorded,
+        resolved,
+    };
+
+    let rootfs_complete = dir.join(".rootfs.complete").exists();
+    if env_path.is_file() && !rootfs_complete {
+        problems.push(Note {
+            code: "rootfs_incomplete",
+            message:
+                "no .rootfs.complete marker; the last rootfs build did not finish and new_instance.sh will rebuild it"
+                    .into(),
+        });
+    }
+    let build_info_path = dir.join("build-info.json");
+    let build_info = match std::fs::read(&build_info_path) {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(v) => json!({ "status": "present", "path": build_info_path, "manifest": v }),
+            Err(e) => json!({ "status": "unreadable", "path": build_info_path, "error": e.to_string() }),
+        },
+        Err(_) => json!({ "status": "unknown" }),
+    };
+    let build = BuildRecord {
+        rootfs_complete,
+        montero: file.get("MONTERO").map(|v| Sourced {
+            value: v.to_string(),
+            source: Source::Instance,
+        }),
+        audio_card_name: get("AUDIO_CARD_NAME"),
+        build_info,
+    };
+
+    let config = file
+        .assignments
+        .iter()
+        .map(|a| KeyReport {
+            key: a.key.clone(),
+            value: a.value.clone(),
+            exported: a.exported,
+            line: a.line,
+            kind: key_kind(&a.key),
+        })
+        .collect();
+    let duplicate_keys: Vec<String> = file.duplicates().into_iter().map(str::to_string).collect();
+    for k in &duplicate_keys {
+        warnings.push(Note {
+            code: "duplicate_key",
+            message: format!("{k} is assigned more than once; the last value wins"),
+        });
+    }
+
+    let all: Vec<&Note> = problems.iter().chain(plan.problems.iter()).collect();
+    // Without instance.env every launch problem follows from the unfinished build.
+    let state = if !env_path.is_file() {
+        State::Incomplete
+    } else if all.iter().any(|n| {
+        !HOST_PROBLEMS.contains(&n.code) && !INCOMPLETE_PROBLEMS.contains(&n.code) && n.code != "no_instance_env"
+    }) {
+        State::Invalid
+    } else if all.iter().any(|n| !HOST_PROBLEMS.contains(&n.code)) {
+        State::Incomplete
+    } else {
+        State::Ready
+    };
+    let launchable_here = all.is_empty();
+
+    Ok(InstanceReport {
+        name: name.to_string(),
+        directory: dir,
+        state,
+        launchable_here,
+        device,
+        arch,
+        product,
+        family,
+        firmware,
+        build,
+        config,
+        duplicate_keys,
+        launch: plan,
+        warnings,
+        problems,
+    })
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ListEntry {
+    pub name: String,
+    pub state: Option<State>,
+    pub device: Option<String>,
+    pub arch: Option<String>,
+    pub product_code: Option<String>,
+    pub display_mode: Option<String>,
+    pub ssh_port: Option<u16>,
+    pub vnc_port: Option<u16>,
+    pub engine_vnc_port: Option<u16>,
+    /// Set instead of the fields above when instance.env cannot be read.
+    pub error: Option<Error>,
+}
+
+pub fn names(repo: &Repo) -> Result<Vec<String>> {
+    let dir = repo.instances_dir();
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(e) => e,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io("listing", &dir, e)),
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| !n.starts_with('.'))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+pub fn list(
+    repo: &Repo,
+    registry: &Registry,
+    req: &LaunchRequest,
+    host: &dyn Host,
+) -> Result<(Vec<ListEntry>, Vec<Note>)> {
+    let mut out = Vec::new();
+    for name in names(repo)? {
+        match inspect(repo, registry, &name, req, host) {
+            Ok(r) => {
+                let port_of = |kind: &str| r.launch.listeners.iter().find(|l| l.kind == kind).and_then(|l| l.port);
+                out.push(ListEntry {
+                    state: Some(r.state),
+                    device: r.device.clone(),
+                    arch: r.arch.clone(),
+                    product_code: r.product.code.clone(),
+                    display_mode: Some(r.launch.display.mode.clone()),
+                    ssh_port: port_of("ssh"),
+                    vnc_port: port_of("qemu_vnc"),
+                    engine_vnc_port: port_of("engine_vnc"),
+                    error: None,
+                    name,
+                });
+            }
+            Err(e) => out.push(ListEntry {
+                name,
+                state: Some(State::Invalid),
+                device: None,
+                arch: None,
+                product_code: None,
+                display_mode: None,
+                ssh_port: None,
+                vnc_port: None,
+                engine_vnc_port: None,
+                error: Some(e),
+            }),
+        }
+    }
+    // Ports come from a checksum of the name, so two names can collide.
+    let mut notes = Vec::new();
+    for (i, a) in out.iter().enumerate() {
+        for b in &out[i + 1..] {
+            for (label, pa, pb) in [
+                ("SSH", a.ssh_port, b.ssh_port),
+                ("VNC", a.vnc_port, b.vnc_port),
+                ("Engine VNC", a.engine_vnc_port, b.engine_vnc_port),
+            ] {
+                if let Some(port) = pa
+                    && pa == pb
+                {
+                    notes.push(Note {
+                        code: "port_collision",
+                        message: format!(
+                            "{} and {} both use {label} port {port}; they cannot run at once",
+                            a.name, b.name
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok((out, notes))
+}

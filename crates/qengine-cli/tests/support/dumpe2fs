@@ -1,0 +1,8 @@
+#!/bin/bash
+# Stands in for `dumpe2fs -h IMAGE`: prints the UUID from the superblock at
+# 1024, which is all run_qemu.sh reads, so fixtures need no real filesystem.
+img="${*: -1}"
+magic=$(od -An -tx1 -j 1080 -N2 "$img" | tr -d ' \n')
+[ "$magic" = 53ef ] || { echo "dumpe2fs: Bad magic number in super-block" >&2; exit 1; }
+hex=$(od -An -tx1 -j 1128 -N16 "$img" | tr -d ' \n')
+echo "Filesystem UUID:          ${hex:0:8}-${hex:8:4}-${hex:12:4}-${hex:16:4}-${hex:20:12}"

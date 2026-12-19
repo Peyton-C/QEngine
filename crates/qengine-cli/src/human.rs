@@ -1,0 +1,308 @@
+//! Text output, rendered from the same result the JSON carries so the two cannot
+//! disagree. Results go to stdout, errors to stderr.
+
+use qengine_core::envelope::Envelope;
+use serde_json::Value;
+
+fn s(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Null => "-".into(),
+        other => other.to_string(),
+    }
+}
+
+fn sourced(v: &Value) -> String {
+    format!("{} ({})", s(&v["value"]), s(&v["source"]))
+}
+
+fn notes(label: &str, list: &Value) {
+    for n in list.as_array().into_iter().flatten() {
+        println!("{label:<9} {}", s(&n["message"]));
+    }
+}
+
+pub fn print(env: &Envelope) {
+    if let Some(err) = &env.error {
+        eprintln!("error[{}]: {}", err.code, err.message);
+        if let Some(Value::Array(errors)) = err.details.as_ref().and_then(|d| d.get("errors")) {
+            for e in errors.iter().skip(1) {
+                eprintln!("  line {}:{}: {}", s(&e["line"]), s(&e["column"]), s(&e["message"]));
+            }
+        }
+        return;
+    }
+    let Some(r) = &env.result else { return };
+    match env.operation.as_str() {
+        "version" => println!("qengine {} (API {})", s(&r["qengine_version"]), s(&r["api_version"])),
+        "product.list" => {
+            for p in r["products"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<6} {:<11} {:<6} {:<7} {:<26} {}",
+                    s(&p["code"]),
+                    s(&p["family"]),
+                    s(&p["arch"]),
+                    s(&p["soc"]),
+                    s(&p["name"]),
+                    p["support"]["booted"]
+                        .as_array()
+                        .map(|b| b.iter().map(s).collect::<Vec<_>>().join(", "))
+                        .filter(|b| !b.is_empty())
+                        .unwrap_or_else(|| "not booted".into())
+                );
+            }
+        }
+        "product.inspect" => {
+            let p = &r["product"];
+            println!("{} {}", s(&p["code"]), s(&p["name"]));
+            println!("family    {} on {} ({})", s(&p["family"]), s(&p["arch"]), s(&p["soc"]));
+            println!("builder   {}", s(&p["support"]["builder"]));
+            println!("displays  {}", s(&p["displays"]));
+            println!("signed    {}", s(&p["signed"]));
+            let booted: Vec<String> = p["support"]["booted"].as_array().into_iter().flatten().map(s).collect();
+            println!(
+                "booted    {}",
+                if booted.is_empty() {
+                    "none recorded".into()
+                } else {
+                    booted.join(", ")
+                }
+            );
+        }
+        "firmware.inspect" => {
+            let c = &r["container"];
+            println!("file      {} ({} bytes)", s(&r["path"]), s(&r["size"]));
+            println!(
+                "container {}{}",
+                s(&c["format"]),
+                c["build_tag"].as_str().map(|t| format!(", {t}")).unwrap_or_default()
+            );
+            if let Some(d) = c["description"].as_str() {
+                println!("describes {d}");
+            }
+            for t in r["targets"].as_array().into_iter().flatten() {
+                println!(
+                    "target    {} {} ({} {}, from the {})",
+                    s(&t["product"]),
+                    s(&t["name"]),
+                    s(&t["family"]),
+                    s(&t["arch"]),
+                    s(&t["evidence"])
+                );
+            }
+            if let Some(rel) = r["release"].as_object() {
+                let beta = rel
+                    .get("beta")
+                    .and_then(Value::as_u64)
+                    .map(|b| format!(" beta {b}"))
+                    .unwrap_or_default();
+                println!("release   {}{beta} (from the file name)", s(&rel["version"]));
+            }
+            if let Some(h) = r["sha256"].as_str() {
+                println!("sha256    {h}");
+            }
+            for u in r["unknowns"].as_array().into_iter().flatten() {
+                println!("unknown   {}", s(u));
+            }
+            for w in r["warnings"].as_array().into_iter().flatten() {
+                println!("warning   {}", s(w));
+            }
+        }
+        "instance.list" => {
+            for i in r["instances"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<24} {:<10} {:<10} {:<6} {:<6} ssh={}{}",
+                    s(&i["name"]),
+                    s(&i["state"]),
+                    s(&i["device"]),
+                    s(&i["arch"]),
+                    s(&i["product_code"]),
+                    s(&i["ssh_port"]),
+                    i["vnc_port"].as_u64().map(|p| format!(" vnc={p}")).unwrap_or_default()
+                );
+            }
+            notes("warning", &r["warnings"]);
+        }
+        "instance.inspect" => instance(r),
+        "session.start" | "session.stop" | "session.wait" | "session.inspect" => session(r),
+        "session.list" => {
+            for x in r["sessions"].as_array().into_iter().flatten() {
+                println!(
+                    "{}  {:<20} {:<9} {:<5} {}",
+                    s(&x["id"]),
+                    s(&x["instance"]),
+                    s(&x["observed"]["effective_state"]),
+                    s(&x["summary"]["arch"]),
+                    s(&x["created_at"])
+                );
+            }
+        }
+        "session.prune" => println!("lost {}, removed {}", r["lost"], r["removed"]),
+        "session.supervise" => {}
+        _ => println!("{}", serde_json::to_string_pretty(r).unwrap()),
+    }
+}
+
+fn instance(r: &Value) {
+    let l = &r["launch"];
+    println!("instance  {} ({})", s(&r["name"]), s(&r["state"]));
+    let p = &r["product"];
+    let code = p["code"]
+        .as_str()
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{} by default", s(&p["builder_default"])));
+    println!(
+        "device    {} on {}, product {}",
+        s(&l["device"]["value"]),
+        s(&l["arch"]["value"]),
+        code
+    );
+    let fw = &r["firmware"];
+    println!(
+        "firmware  {}{}",
+        s(&fw["recorded"]),
+        if fw["exists"] == Value::Bool(true) {
+            ""
+        } else {
+            " (not found here)"
+        }
+    );
+    let q = &l["qemu"];
+    println!(
+        "qemu      {} -accel {} -cpu {} -m {} -smp {}",
+        q["binary"]["value"].as_str().unwrap_or("not found"),
+        sourced(&q["accel"]),
+        s(&q["cpu"]["value"]),
+        sourced(&q["mem"]),
+        sourced(&q["smp"])
+    );
+    let d = &l["display"];
+    println!(
+        "display   {} from {}, {}, {} output{}",
+        s(&d["mode"]),
+        sourced(&d["requested"]),
+        s(&d["screen"]["value"]),
+        s(&d["outputs"]["value"]),
+        if d["outputs"]["value"] == 1 { "" } else { "s" }
+    );
+    for c in d["changes"].as_array().into_iter().flatten() {
+        println!("          {} -> {}: {}", s(&c["from"]), s(&c["to"]), s(&c["reason"]));
+    }
+    for disk in l["disks"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .chain([&l["kernel"], &l["initrd"]])
+    {
+        println!(
+            "{:<9} {}{}",
+            s(&disk["role"]),
+            s(&disk["path"]["value"]),
+            if disk["exists"] == Value::Bool(true) {
+                ""
+            } else {
+                " (missing)"
+            }
+        );
+    }
+    println!("root      UUID={}", s(&l["root_uuid"]));
+    for li in l["listeners"].as_array().into_iter().flatten() {
+        let addr = match li["address"].as_str() {
+            Some("") => "*".to_string(),
+            Some(a) => a.to_string(),
+            None => "-".into(),
+        };
+        let at = li["port"].as_u64().map(|p| format!("{addr}:{p}")).unwrap_or(addr);
+        println!(
+            "listen    {:<11} {at}{}",
+            s(&li["kind"]),
+            if li["loopback"] == Value::Bool(true) {
+                ""
+            } else {
+                " (all interfaces)"
+            }
+        );
+    }
+    let a = &l["audio"];
+    println!(
+        "audio     {} via {}",
+        a["card"].as_str().unwrap_or("none"),
+        s(&a["backend"]["value"])
+    );
+    for o in l["overrides"].as_array().into_iter().flatten() {
+        println!(
+            "override  {}={} from the {}",
+            s(&o["key"]),
+            s(&o["value"]),
+            s(&o["source"])
+        );
+    }
+    for k in l["ignored"].as_array().into_iter().flatten() {
+        if k["reason"] != "build_record" {
+            println!("ignored   {} ({})", s(&k["key"]), s(&k["reason"]).replace('_', " "));
+        }
+    }
+    notes("warning", &r["warnings"]);
+    notes("warning", &l["warnings"]);
+    notes("problem", &r["problems"]);
+    notes("problem", &l["problems"]);
+}
+
+fn session(r: &Value) {
+    println!("session   {} ({})", s(&r["id"]), s(&r["observed"]["effective_state"]));
+    let m = &r["summary"];
+    println!(
+        "instance  {}: {} {} {}, firmware {}",
+        s(&r["instance"]),
+        s(&m["device"]),
+        s(&m["arch"]),
+        s(&m["product"]),
+        s(&m["firmware"])
+    );
+    println!(
+        "accel     {} planned, {} reported",
+        s(&m["accel_planned"]),
+        r["accel_actual"].as_str().unwrap_or("not yet")
+    );
+    let e = &r["endpoints"];
+    for k in ["ssh", "vnc", "engine_vnc", "qmp", "serial"] {
+        if !e[k].is_null() {
+            println!("{k:<9} {}", s(&e[k]));
+        }
+    }
+    if let Some(q) = r["observed"]["qmp"].as_object() {
+        println!(
+            "qmp now   {}",
+            q.get("status").map(s).unwrap_or_else(|| "unreachable".into())
+        );
+    }
+    if let Some(x) = r["exit"].as_object() {
+        println!(
+            "exit      code {} signal {} at {}",
+            x.get("code").map(s).unwrap_or_default(),
+            x.get("signal").map(s).unwrap_or_default(),
+            x.get("at").map(s).unwrap_or_default()
+        );
+    }
+    if let Some(f) = r["failure"].as_object() {
+        println!(
+            "failure   {}: {}",
+            f.get("code").map(s).unwrap_or_default(),
+            f.get("message").map(s).unwrap_or_default()
+        );
+    }
+    if let Some(st) = r["stop"].as_object() {
+        let steps: Vec<String> = st
+            .get("steps")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(s)
+            .collect();
+        println!(
+            "stopped   {} in {} ms",
+            steps.join(", "),
+            st.get("elapsed_ms").map(s).unwrap_or_default()
+        );
+    }
+}

@@ -2,7 +2,8 @@
 //!
 //! QEMU sends one JSON object per line. Events can arrive between a command and
 //! its reply, so replies are read until a line with `return` or `error`, and the
-//! events seen on the way are kept for the caller.
+//! events seen on the way are kept for the caller. A read that times out keeps
+//! whatever part of a line it got, so a caller can poll for events.
 
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
@@ -14,6 +15,9 @@ use std::time::Duration;
 pub struct Qmp {
     writer: UnixStream,
     reader: BufReader<UnixStream>,
+    /// Bytes of a line not yet complete when a read timed out.
+    pending: Vec<u8>,
+    timeout: Duration,
     pub greeting: Value,
     pub events: Vec<Value>,
 }
@@ -31,6 +35,8 @@ impl Qmp {
         let mut q = Qmp {
             writer: stream,
             reader,
+            pending: Vec::new(),
+            timeout,
             greeting: Value::Null,
             events: Vec::new(),
         };
@@ -43,18 +49,43 @@ impl Qmp {
     }
 
     fn read_line(&mut self) -> Result<Value> {
-        let mut line = String::new();
-        let n = self.reader.read_line(&mut line).map_err(|e| {
+        let n = self.reader.read_until(b'\n', &mut self.pending).map_err(|e| {
             if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
                 Error::timeout("qmp_timeout", "QMP did not answer in time")
             } else {
                 transport(format!("reading QMP: {e}"))
             }
         })?;
-        if n == 0 {
+        if n == 0 || !self.pending.ends_with(b"\n") {
             return Err(transport("QMP closed the connection"));
         }
-        serde_json::from_str(&line).map_err(|e| transport(format!("QMP sent invalid JSON ({e}): {line}")))
+        let line = std::mem::take(&mut self.pending);
+        serde_json::from_slice(&line).map_err(|e| {
+            transport(format!(
+                "QMP sent invalid JSON ({e}): {}",
+                String::from_utf8_lossy(&line)
+            ))
+        })
+    }
+
+    /// The next event, waiting up to `wait` for one. Events that arrived during a
+    /// command come first.
+    pub fn next_event(&mut self, wait: Duration) -> Result<Option<Value>> {
+        if !self.events.is_empty() {
+            return Ok(Some(self.events.remove(0)));
+        }
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+            .ok();
+        let got = self.read_line();
+        self.reader.get_ref().set_read_timeout(Some(self.timeout)).ok();
+        match got {
+            Ok(v) if v.get("event").is_some() => Ok(Some(v)),
+            Ok(_) => Ok(None),
+            Err(e) if e.code == "qmp_timeout" => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// Run a command. A QMP error reply is a guest-side failure, not transport.
@@ -68,8 +99,19 @@ impl Qmp {
         self.writer
             .write_all(text.as_bytes())
             .map_err(|e| transport(format!("writing QMP: {e}")))?;
+        // One deadline for the reply, however many events or partial lines
+        // arrive before it.
+        let deadline = std::time::Instant::now() + self.timeout;
         loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(Error::timeout("qmp_timeout", "QMP did not answer in time"));
+            }
+            self.reader.get_ref().set_read_timeout(Some(left)).ok();
             let v = self.read_line()?;
+            if self.events.len() > 1024 {
+                self.events.remove(0);
+            }
             if let Some(r) = v.get("return") {
                 return Ok(r.clone());
             }

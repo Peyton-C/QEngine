@@ -16,11 +16,17 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 | `firmware inspect PATH [--digest]` | Container header, the product codes it names, a release from the file name, what stays unknown until extraction |
 | `instance list` | Every instance, its state and ports, and port collisions between them |
 | `inspect NAME` | An instance's configuration and the launch `run_instance.sh` would make, with the source of every value |
-| `start NAME` | Starts a detached session and prints its ID |
+| `reserve NAME` | Reserves a session ID before anything starts and prints only the ID |
+| `start NAME`, `start --session ID` | Starts a detached session, under a reservation's ID when given one |
 | `session list`, `session inspect ID` | Sessions on this host, checked against the live processes and QMP |
-| `wait ID --until running\|qmp\|exited` | Waits for a state; a timeout ends only the wait |
+| `wait ID --until STATE` | Waits for `running`, `qmp`, `exited`, `guest-access`, `service-active --unit U` or `engine-running`; a timeout ends only the wait |
+| `access prepare ID`, `access probe ID` | Sets up SSH into the guest for this boot, or reports what access it gives now |
+| `exec ID -- ARGV...` | Runs a command in the guest |
+| `health ID` | Observes the VM, guest access and Engine over a window |
+| `screenshot ID PATH` | Saves the display as a PNG |
+| `collect ID --out DIR` | Copies the session's diagnostics into a directory |
 | `stop ID` | Powers the guest off, then quits QEMU if it does not; safe to repeat |
-| `session prune [--remove]` | Marks sessions whose processes are gone as lost, and with `--remove` deletes finished ones |
+| `session prune [--remove]` | Marks sessions whose processes are gone as lost, removes expired reservations, and with `--remove` deletes finished ones |
 
 `inspect` takes `--display`, `--gl` and `--no-gl` as the launcher does. It resolves from the current shell's environment, since `run_instance.sh` would; `--ignore-env` resolves as if from a clean one. `--require-ready` fails unless the instance can launch here.
 
@@ -59,10 +65,64 @@ Every session listener is private. The SSH forward, QEMU VNC and any `--forward`
 | `--forward tcp:8086:80` | Forwards a host port to the guest; `tcp::80` takes any free one |
 | `--require-accel hvf` | Fails unless QEMU runs on that accelerator |
 | `--timeout SECONDS` | How long `start` waits; the session continues past it |
+| `--session ID` | Starts under a reservation from `reserve` |
+| `--lease 15m` | Stops the VM that long after start, with or without a client |
 
 The session record holds the resolved launch, the architecture, product and firmware, and the accelerator QEMU actually used. A later client finds the session by ID and talks to QMP directly, so the starting terminal can close. Processes are recorded by PID and start time, and `stop` never signals a PID that now belongs to something else.
 
+## Reservations and leases
+`reserve` gives a caller a session ID before launch, so a test that is interrupted mid-start can still find, collect from and stop what it started. A reservation locks nothing and expires unused after `--ttl`, ten minutes by default; `start --session ID` takes it up. `stop` works on a reservation too, and a start after that is refused with `session_stopped`.
+
+`start --lease 15m` hands the session's supervisor a deadline. When it passes, the supervisor stops the VM whether or not any client is still there, records `lease_expired` as the failure, keeps every log and releases the instance. Sessions without `--lease` run until stopped.
+
 `stop` spends its timeout in steps: power-off for the first 60%, QMP `quit` until 80%, then SIGTERM and SIGKILL. Engine OS does not act on the virtual power button, so a graceful stop ends in `quit`. If QEMU survives all of it, `stop` times out and the session stays stopping; run it again. Use `--force` when the disks do not matter.
+
+## Guest access
+`access prepare` waits for a shell on the serial console, logging in as root, then starts the guest's own sshd for this boot with a key made for the session. Engine OS ships sshd disabled and root limited to keys, so everything goes under `/run/qengine` and nothing is written to the rootfs. The guest generates its host key there and sends the public half back over the console, and the session pins it. If SSH already gets in, nothing is started. `--identity KEY` uses a key the guest already accepts and starts nothing, for testing the guest's own sshd. `access probe` reports whether SSH gets in and the console accepts a connection, starting nothing.
+
+Where the guest already runs its own sshd, as Legacy firmware does, `access prepare` stops it for the boot first. Long commands go to the console in short pieces, because an armv7 guest under TCG drops the end of a long line. A reboot clears `/run`, so run `access prepare` again after one. The session keeps every boot it has seen by boot_id.
+
+`exec` runs its arguments in the guest, quoted for its shell. Without `--json` the guest's stdout and stderr pass straight through. With it they come back in the result. A guest command that exits non-zero is `guest_failure` with `guest_exit_nonzero` and its status, output and signal in the details; failing to reach the guest is `transport_failure`. The two never mix, even for a command that exits 255. `--timeout` abandons the command, which may keep running in the guest.
+
+## Health
+`health --observe 10 --require-stable-engine` samples `engine.service` every second for ten seconds. It passes only if every sample saw the unit active and running, no restarts and the same `/usr/Engine/Engine` process in the unit's cgroup, by PID and start time, in the same boot. The unit's main process is the launcher shell, so it never counts as Engine. A lost sample fails the check.
+
+| Observation | Source | Status |
+| --- | --- | --- |
+| `vm` | QMP | Whether QEMU reports the guest running |
+| `guest_access` | SSH | Whether every sample reached the guest |
+| `engine_process` | systemd and the unit's cgroup | The stable-Engine check, with every sample |
+| `quit_history` | Journal | Engine exits logged in this boot |
+| `visible_ui` | Screenshot | Not observed here; take one and classify it |
+| `ui_responsiveness`, `initialization`, `deck_activity`, `audio_output` | None yet | Unsupported |
+
+Each observation carries its age. A stable process proves neither a responsive UI nor playback.
+
+## Screenshots and diagnostics
+`screenshot` reads Legacy Engine's own VNC server where the instance has one, the frame from QEMU's VNC server under `egl-vnc`, and QMP `screendump` otherwise; `--method` picks one. It asks Legacy Engine's server for 32-bit pixels and takes its cursor, since on Qt 5.9 and 5.12 that server crashes Engine for a client that keeps its announced pixel format or leaves without the cursor. QEMU VNC shows only head 0, so take another head of a multi-head GPU with `--method qmp --head N`; a head the GPU lacks is refused, since QEMU 10.0 aborts on one. The result includes simple measures, the non-black fraction and the number of distinct colours sampled, for telling Engine's screen from a console.
+
+`collect` writes into `--out`, within `--timeout`, whatever the session has, on any state from reserved to exited. It refuses a directory inside session storage and replaces files rather than writing through them:
+
+| File | Holds |
+| --- | --- |
+| `session.json`, `launcher.log`, `supervisor.log` | The record and the host side of the run |
+| `serial.log` | Everything on the console |
+| `qmp-events.jsonl` | Every QMP event, with shutdowns and resets, followed for the whole session |
+| `journal-stream.jsonl` | The guest journal as it streamed out, across reboots, kept after the VM |
+| `journal.jsonl`, `journal.txt` | `journalctl -b 0` from the running guest |
+| `quit-reasons.json` | Engine exits and restarts from the launcher and systemd, the current `/tmp/engine-quit-reason`, QMP shutdowns and QEMU's exit |
+| `collect.json` | What was collected and what was missing, with why |
+
+The journal streams once access is prepared, through a virtio-serial port QEMU writes straight to the session directory. A poweroff takes the guest's network down before the launcher's last lines reach any reader over SSH, and the port keeps them. On a guest without the port the supervisor follows the journal over SSH instead and can lose those lines.
+
+Quit reasons come from what the 5.3.0 launcher logs once Engine has exited, "Engine quit with reason: X", and from systemd's lines about the unit. `/tmp/engine-quit-reason` is reported as provisional, since a cancelled prompt can remove it while Engine stays up. A firmware whose launcher logs no reasons is marked unsupported; that includes every Legacy instance, whose unit runs Engine through QEngine's own wrapper, though systemd's lines about the unit still count. Health finds Engine as `/usr/Engine/Engine`, a product-named binary such as `/usr/Engine/JC11`, or `/usr/JP07/JP07`. Without `--unit`, `health`, `wait --until engine-running` and `collect` use `engine.service`, or `jp07.service` on early SC5000 firmware. On systemd older than 235, which has no restart counter, health counts the unit's starts in this boot's journal instead.
+
+## Python
+`python/` holds a client that runs `qengine` with argument arrays and `--json`, maps statuses and error codes to exceptions, and offers a session context manager that collects and stops even when the body raises. `python/examples/first_slice.py` runs the first slice with it:
+
+```sh
+uv run --project python python python/examples/first_slice.py api-boot-jp24 --accel hvf --out build/boot.1
+```
 
 ## Launcher settings
 `run_qemu.sh` takes these from the environment, for sessions and by hand:
@@ -73,9 +133,11 @@ The session record holds the resolved launch, the architecture, product and firm
 | `HOSTFWD` | Extra forwards, space separated, as `tcp:127.0.0.1:8086-:80` |
 | `QMP_SOCKET` | Unix socket for a QMP monitor |
 | `SERIAL_SOCKET`, `SERIAL_LOG` | Serial console on a unix socket, recorded to a file |
+| `QMP_EVENT_SOCKET` | A second QMP monitor, so one client can follow events while others send commands |
 | `SNAPSHOT=1` | Writes nothing back to the disks |
+| `DIAG_LOG` | A virtio-serial port named `org.qengine.diag`, whose output QEMU appends to this file |
 
 Paths must be absolute, without commas or whitespace.
 
 ## Tests
-`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session tests start a stand-in QEMU that serves QMP, so nothing boots. Run `cargo fmt --check` and `cargo clippy --all-targets` too.
+`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, engine.service, a journal and a display, so nothing boots. The stand-in recognises qengine's probes by their shape, so only a real boot checks the scripts the guest runs. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.

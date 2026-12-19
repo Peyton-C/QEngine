@@ -1,0 +1,62 @@
+#!/usr/bin/env python3
+"""Stands in for ssh in the CLI's guest tests, talking to fake_qmp.py's sshd.
+
+Takes the arguments qengine gives ssh: -F, -o options, -i KEY, -p PORT,
+user@host, then `--` and the remote command. Sends the key's public half and
+the command as one JSON line and prints what comes back. Exits 255 as ssh does
+when it cannot connect or the key is refused.
+"""
+import json
+import socket
+import sys
+
+args = sys.argv[1:]
+key = port = None
+i = 0
+while i < len(args):
+    a = args[i]
+    if a == "--":
+        i += 1
+        break
+    if a in ("-F", "-o"):
+        i += 2
+        continue
+    if a == "-i":
+        key = args[i + 1]
+        i += 2
+        continue
+    if a == "-p":
+        port = int(args[i + 1])
+        i += 2
+        continue
+    i += 1
+command = " ".join(args[i:])
+pub = ""
+try:
+    with open(key + ".pub") as f:
+        pub = f.read().strip()
+except (OSError, TypeError):
+    pass
+try:
+    s = socket.create_connection(("127.0.0.1", port), timeout=10)
+    s.sendall((json.dumps({"key": pub, "command": command}) + "\n").encode())
+    data = b""
+    while True:
+        d = s.recv(65536)
+        if not d:
+            break
+        data += d
+except OSError as e:
+    sys.stderr.write("ssh: connect to host 127.0.0.1 port %s: %s\n" % (port, e))
+    sys.exit(255)
+if not data.strip():
+    sys.stderr.write("kex_exchange_identification: Connection closed by remote host\n")
+    sys.exit(255)
+reply = json.loads(data)
+if not reply.get("auth"):
+    sys.stderr.write("root@127.0.0.1: Permission denied (publickey).\n")
+    sys.exit(255)
+sys.stdout.write(reply["stdout"])
+sys.stdout.flush()
+sys.stderr.write(reply["stderr"])
+sys.exit(reply["code"])

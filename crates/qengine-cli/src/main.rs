@@ -4,6 +4,7 @@
 //! stdout, success or failure, and diagnostics go to stderr. Without it the same
 //! result is printed for people. The exit code follows the result's status.
 
+mod guest_cmd;
 mod human;
 mod session_cmd;
 
@@ -47,6 +48,8 @@ enum Command {
     Instance(InstanceCmd),
     /// Same as `instance inspect`.
     Inspect(InspectArgs),
+    /// Reserve a session ID for an instance before starting it.
+    Reserve(session_cmd::ReserveArgs),
     /// Start a detached session for an instance.
     Start(session_cmd::StartArgs),
     /// Stop a session. Safe to repeat.
@@ -56,6 +59,17 @@ enum Command {
     /// Sessions on this host.
     #[command(subcommand)]
     Session(session_cmd::SessionCmd),
+    /// Guest access: SSH through the session's private forward.
+    #[command(subcommand)]
+    Access(guest_cmd::AccessCmd),
+    /// Run a command in the guest.
+    Exec(guest_cmd::ExecArgs),
+    /// Observe a session's VM, guest and Engine.
+    Health(guest_cmd::HealthArgs),
+    /// Save the session's display as a PNG.
+    Screenshot(guest_cmd::ScreenshotArgs),
+    /// Copy a session's diagnostics into a directory.
+    Collect(guest_cmd::CollectArgs),
     #[command(name = "__supervise", hide = true)]
     Supervise(session_cmd::SuperviseArgs),
 }
@@ -226,7 +240,7 @@ fn instance_inspect(ctx: &Ctx, a: &InspectArgs) -> Result<Value> {
     Ok(to_value(&report))
 }
 
-fn run(ctx: &Ctx, command: Command) -> Outcome {
+fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
     match command {
         Command::Version => Outcome {
             operation: "version",
@@ -275,11 +289,17 @@ fn run(ctx: &Ctx, command: Command) -> Outcome {
             id: Some(a.name.clone()),
             result: instance_inspect(ctx, &a),
         },
+        Command::Reserve(a) => session_cmd::reserve(ctx, a),
         Command::Start(a) => session_cmd::start(ctx, a),
         Command::Stop(a) => session_cmd::stop(ctx, a),
         Command::Wait(a) => session_cmd::wait(ctx, a),
         Command::Session(c) => session_cmd::session(ctx, c),
         Command::Supervise(a) => session_cmd::supervise(ctx, a),
+        Command::Access(c) => guest_cmd::access(ctx, c),
+        Command::Exec(a) => guest_cmd::exec(ctx, a, json),
+        Command::Health(a) => guest_cmd::health(ctx, a),
+        Command::Screenshot(a) => guest_cmd::screenshot(ctx, a),
+        Command::Collect(a) => guest_cmd::collect(ctx, a),
     }
 }
 
@@ -343,7 +363,7 @@ fn main() {
         root_flag: cli.root.clone(),
     };
     let json = cli.json;
-    let outcome = run(&ctx, cli.command);
+    let outcome = run(&ctx, cli.command, json);
     let envelope = match outcome.result {
         Ok(v) => Envelope::ok(outcome.operation, outcome.id, v),
         Err(e) => Envelope::err(outcome.operation, outcome.id, e),

@@ -1,24 +1,40 @@
-"""Stands in for a booted QEMU in the CLI's session tests.
+"""Stands in for a booted QEMU and its guest in the CLI's session tests.
 
 fake-qemu execs this for a launch, so it keeps QEMU's PID. It parses the options
 a session passes, binds what QEMU would bind (the QMP and serial sockets, every
 hostfwd listener and the VNC port) and serves QMP until told to quit, powered
-down or signalled. Environment:
+down or signalled. Behind those it keeps a small guest: a serial console with a
+root login, an sshd on the SSH forward once `access prepare` has started one,
+engine.service with an Engine child, a journal, the diagnostics port, a
+screendump and an RFB server. The guest understands the probes qengine sends,
+by their shape, not by running them; the real boot checks the scripts.
+
+Environment:
 
   FAKE_QEMU_ARGV      file to write argv to, NUL-separated
   FAKE_QEMU_ENV       file to write TMPDIR and the lock state to
   FAKE_QEMU_ACCEL     what query-accelerators reports (default tcg), or "none"
                       for a QEMU before 10.1, which lacks the command
   FAKE_QEMU_QMP_DELAY seconds before the QMP socket appears
-  FAKE_QEMU_POWERDOWN "ignore" to ignore system_powerdown, as a guest that
-                      never handles the button would
+  FAKE_QEMU_POWERDOWN "ignore" to ignore system_powerdown, as Engine OS does
   FAKE_QEMU_FAIL      exit 1 at once, as QEMU does on a bad option
+  FAKE_GUEST_BOOT     seconds before the console answers, per boot
+  FAKE_GUEST_STATE    JSON file read on every probe: n_restarts, engine (false
+                      for the wrapper alone), engine_pid, engine_start, active
+  FAKE_GUEST_NO_DIAG  the guest has no diagnostics port
+  FAKE_GUEST_SSH_OPEN the guest's own sshd accepts any key from the start
+
+Guest commands besides the probes: `fake-engine-quit REASON` makes the launcher
+log Engine quitting with REASON and act on Poweroff and Reboot; `reboot`,
+`poweroff` and their systemctl forms; anything else runs in a host shell.
 """
 
 import json
 import os
+import re
 import signal
 import socket
+import subprocess
 import sys
 import threading
 import time
@@ -49,49 +65,10 @@ if os.environ.get("FAKE_QEMU_FAIL"):
     sys.exit(1)
 
 held = []
-
-
-def listen_tcp(addr, port):
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    try:
-        s.bind((addr or "0.0.0.0", port))
-    except OSError as e:
-        print(f"qemu-system-aarch64: Could not set up host forwarding rule: {e}", file=sys.stderr)
-        sys.exit(1)
-    s.listen(4)
-    held.append(s)
-
-
-for netdev in option("-netdev"):
-    for part in netdev.split(","):
-        if part.startswith("hostfwd="):
-            proto, rest = part[len("hostfwd="):].split(":", 1)
-            host, _ = rest.split("-", 1)
-            addr, port = host.rsplit(":", 1)
-            if proto == "tcp":
-                listen_tcp(addr, int(port))
-            else:
-                u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                u.bind((addr or "0.0.0.0", int(port)))
-                held.append(u)
-for vnc in option("-vnc"):
-    addr, display = vnc.rsplit(":", 1)
-    listen_tcp(addr, 5900 + int(display))
-
-serial_log = None
-for chardev in option("-chardev"):
-    f = fields(chardev)
-    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    u.bind(f["path"])
-    u.listen(1)
-    held.append(u)
-    if f.get("logfile"):
-        serial_log = f["logfile"]
-        with open(serial_log, "a") as log:
-            log.write("fake console: login:\n")
-
+lock = threading.RLock()
 stop = threading.Event()
 exit_code = [0]
+qmp_clients = []
 
 
 def finish(code, delay=0.0):
@@ -102,10 +79,407 @@ def finish(code, delay=0.0):
     threading.Thread(target=later, daemon=True).start()
 
 
+def emit(event, data):
+    msg = {"event": event, "data": data,
+           "timestamp": {"seconds": int(time.time()), "microseconds": 0}}
+    line = (json.dumps(msg) + "\r\n").encode()
+    with lock:
+        for c in list(qmp_clients):
+            try:
+                c.sendall(line)
+            except OSError:
+                qmp_clients.remove(c)
+
+
+class Guest:
+    """The guest's state for the current boot."""
+
+    def __init__(self):
+        self.boot_n = 0
+        self.diag = None
+        for chardev in option("-chardev"):
+            f = fields(chardev)
+            if f.get("id") == "diag" and not os.environ.get("FAKE_GUEST_NO_DIAG"):
+                self.diag = f["path"]
+        self.new_boot()
+
+    def new_boot(self):
+        self.boot_n += 1
+        self.boot = "%08x-0000-4000-8000-%012x" % (os.getpid(), self.boot_n)
+        self.booted_at = time.time()
+        self.logged_in = False
+        self.sshd = bool(os.environ.get("FAKE_GUEST_SSH_OPEN"))
+        self.authorized = None
+        self.journal_unit = False
+        self.journal = []
+        self.engine_pid = 420 + self.boot_n
+        self.quit_file = None
+        self.log("systemd", "1", "Started Engine.", unit_msg=True)
+        self.log("runengine", "400", "Setting up prerequisites...")
+
+    def ready(self):
+        return time.time() - self.booted_at >= float(os.environ.get("FAKE_GUEST_BOOT", "0"))
+
+    def log(self, ident, pid, message, unit_msg=False):
+        n = len(self.journal)
+        e = {
+            "__CURSOR": "s=fake;b=%s;i=%x" % (self.boot.replace("-", ""), n),
+            "__REALTIME_TIMESTAMP": str(int(time.time() * 1e6)),
+            "__MONOTONIC_TIMESTAMP": str(int((time.time() - self.booted_at) * 1e6) + 2_000_000 + n),
+            "_BOOT_ID": self.boot.replace("-", ""),
+            "_PID": pid,
+            "SYSLOG_IDENTIFIER": ident,
+            "MESSAGE": message,
+        }
+        if unit_msg:
+            e["UNIT"] = "engine.service"
+        else:
+            e["_SYSTEMD_UNIT"] = "engine.service"
+        self.journal.append(e)
+        if self.journal_unit and self.diag:
+            with open(self.diag, "a") as f:
+                f.write(json.dumps(e) + "\n")
+
+    def state(self):
+        path = os.environ.get("FAKE_GUEST_STATE")
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (TypeError, OSError, ValueError):
+            return {}
+
+    def unit_probe(self):
+        st = self.state()
+        active = st.get("active", True)
+        out = [
+            "boot_id=" + self.boot,
+            "uptime=%.2f" % (time.time() - self.booted_at + 2),
+            "LoadState=loaded",
+            "ActiveState=" + ("active" if active else "inactive"),
+            "SubState=" + ("running" if active else "dead"),
+            # systemd before 235 has no NRestarts at all.
+            *([] if st.get("no_nrestarts") else ["NRestarts=%d" % st.get("n_restarts", 0)]),
+            "MainPID=400",
+            "ControlGroup=/system.slice/engine.service",
+            "cgroup_procs=/sys/fs/cgroup/system.slice/engine.service/cgroup.procs",
+            "proc=400 280 /usr/bin/busybox.nosuid",
+        ]
+        if active and st.get("engine", True):
+            out.append("proc=%d %d /usr/Engine/Engine" % (
+                st.get("engine_pid", self.engine_pid), st.get("engine_start", 284)))
+        return "\n".join(out) + "\n"
+
+    def engine_quit(self, reason):
+        self.quit_file = reason
+        self.log("runengine", "400", "[I] Clean Exit")
+        self.log("runengine", "400", "Engine quit with reason: " + reason)
+        if reason == "Poweroff":
+            self.log("runengine", "400", "Powering off.")
+            self.poweroff(0.3)
+        elif reason == "Reboot":
+            self.log("runengine", "400", "Rebooting.")
+            self.reboot(0.3)
+        else:
+            self.log("runengine", "400", 'WARNING: Unknown quit reason "%s"' % reason)
+
+    def poweroff(self, delay):
+        def later():
+            time.sleep(delay)
+            emit("SHUTDOWN", {"guest": True, "reason": "guest-shutdown"})
+            finish(0, 0.1)
+        threading.Thread(target=later, daemon=True).start()
+
+    def reboot(self, delay):
+        def later():
+            time.sleep(delay)
+            with lock:
+                emit("RESET", {"guest": True, "reason": "guest-reset"})
+                self.new_boot()
+        threading.Thread(target=later, daemon=True).start()
+
+    def run(self, cmd):
+        """A guest command line: (stdout, stderr, status)."""
+        c = cmd.strip()
+        if c.startswith("for u in ") and "LoadState=loaded" in c:
+            return self.state().get("unit", "engine.service") + "\n", "", 0
+        if c.startswith("u=") and "/tmp/engine-quit-reason" not in c:
+            return self.unit_probe(), "", 0
+        if c == "cat /proc/sys/kernel/random/boot_id":
+            return self.boot + "\n", "", 0
+        if "org.qengine.diag" in c:
+            if self.diag:
+                if not self.journal_unit:
+                    self.journal_unit = True
+                    with open(self.diag, "a") as f:
+                        for e in self.journal:
+                            f.write(json.dumps(e) + "\n")
+                return "journal=virtio\n", "", 0
+            return "journal=ssh\n", "", 0
+        if c.startswith("journalctl -b 0 _PID=1 UNIT="):
+            return "".join(e["MESSAGE"] + "\n" for e in self.journal if e.get("UNIT")), "", 0
+        if c.startswith("journalctl -b 0") or "exec journalctl -b 0" in c:
+            entries = self.journal
+            if "-u " in c:
+                entries = [e for e in entries if e.get("UNIT") or e.get("_SYSTEMD_UNIT")]
+            m = re.search(r"--after-cursor=('?)([^' ]+)\1", c)
+            if m:
+                cur = m.group(2)
+                idx = [i for i, e in enumerate(entries) if e["__CURSOR"] == cur]
+                if idx and cur.split(";")[1] == "b=" + self.boot.replace("-", ""):
+                    entries = entries[idx[0] + 1:]
+            return "".join(json.dumps(e) + "\n" for e in entries), "", 0
+        if "/tmp/engine-quit-reason" in c:
+            out = "boot_id=%s\n" % self.boot
+            if self.quit_file is None:
+                out += "quit_file=missing\n"
+            else:
+                out += "quit_file=present\nquit_hex=%s\n" % self.quit_file.encode().hex()
+            return out + "launcher=logs_quit_reasons\n", "", 0
+        m = re.match(r"fake-engine-quit\s+(\S*)", c)
+        if m:
+            self.engine_quit(m.group(1))
+            return "", "", 0
+        if c in ("reboot", "systemctl reboot"):
+            self.reboot(0.2)
+            return "", "", 0
+        if c in ("poweroff", "systemctl poweroff"):
+            self.poweroff(0.2)
+            return "", "", 0
+        p = subprocess.run(["/bin/sh", "-c", c], capture_output=True, timeout=60)
+        return p.stdout.decode(errors="replace"), p.stderr.decode(errors="replace"), p.returncode
+
+
+guest = Guest()
+
+WRAPPED = re.compile(
+    r"^printf '%s\\n' (\S+) >&2\n\( (.*)\n\)\nrc=\$\?\nprintf '\\n%s %s\\n' (\S+) \"\$rc\" >&2\nexit \"\$rc\"$",
+    re.S)
+
+
+def serve_ssh(conn):
+    """The fake sshd: one JSON request a connection from tests/support/ssh."""
+    try:
+        rf = conn.makefile("rb")
+        line = rf.readline()
+        with lock:
+            up = guest.sshd and guest.ready()
+            authorized = guest.authorized
+        if not up:
+            conn.close()
+            return
+        req = json.loads(line)
+        key = req.get("key", "").split()[:2]
+        if not os.environ.get("FAKE_GUEST_SSH_OPEN") and (authorized is None or key != authorized.split()[:2]):
+            conn.sendall((json.dumps({"auth": False}) + "\n").encode())
+            conn.close()
+            return
+        m = WRAPPED.match(req["command"])
+        if m:
+            start, cmd, end = m.group(1), m.group(2), m.group(3)
+            with lock:
+                out, err, rc = guest.run(cmd)
+            err = "%s\n%s\n%s %d\n" % (start, err, end, rc)
+        else:
+            with lock:
+                out, err, rc = guest.run(req["command"])
+        conn.sendall((json.dumps({"auth": True, "stdout": out, "stderr": err, "code": rc}) + "\n").encode())
+    except (OSError, ValueError):
+        pass
+    finally:
+        conn.close()
+
+
+def accept_loop(sock, handler):
+    while True:
+        try:
+            conn, _ = sock.accept()
+        except OSError:
+            return
+        threading.Thread(target=handler, args=(conn,), daemon=True).start()
+
+
+def listen_tcp(addr, port, handler=None):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        s.bind((addr or "0.0.0.0", port))
+    except OSError as e:
+        print(f"qemu-system-aarch64: Could not set up host forwarding rule: {e}", file=sys.stderr)
+        sys.exit(1)
+    s.listen(8)
+    held.append(s)
+    if handler:
+        threading.Thread(target=accept_loop, args=(s, handler), daemon=True).start()
+
+
+FRAME = [(0x10, 0x20, 0x30), (0xff, 0xff, 0xff), (0xc0, 0x10, 0x10), (0x00, 0x00, 0x00),
+         (0x10, 0xc0, 0x10), (0x10, 0x10, 0xc0), (0x80, 0x80, 0x80), (0xff, 0x80, 0x00)]
+
+
+def serve_rfb(conn):
+    """RFB 3.8, no authentication, a 4x2 frame in raw encoding."""
+    try:
+        def recv(n):
+            b = b""
+            while len(b) < n:
+                d = conn.recv(n - len(b))
+                if not d:
+                    raise OSError("closed")
+                b += d
+            return b
+        conn.sendall(b"RFB 003.008\n")
+        recv(12)
+        conn.sendall(bytes([1, 1]))
+        recv(1)
+        conn.sendall((0).to_bytes(4, "big"))
+        recv(1)
+        pf = bytes([32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+        name = b"fake"
+        conn.sendall((4).to_bytes(2, "big") + (2).to_bytes(2, "big") + pf + len(name).to_bytes(4, "big") + name)
+        cursor = False
+        while True:
+            t = recv(1)[0]
+            if t == 0:
+                recv(19)
+            elif t == 2:
+                n = int.from_bytes(recv(3)[1:3], "big")
+                encs = [int.from_bytes(recv(4), "big", signed=True) for _ in range(n)]
+                cursor = -239 in encs
+            elif t == 3:
+                recv(9)
+                # As Legacy Engine's Qt VNC server would crash at disconnect,
+                # a client that did not take the cursor gets no frame at all.
+                if not cursor:
+                    return
+                body = bytes([0, 0]) + (2).to_bytes(2, "big")
+                # A 2x2 cursor first: pixels, then a one-byte mask row each.
+                body += (1).to_bytes(2, "big") * 2 + (2).to_bytes(2, "big") * 2
+                body += (-239).to_bytes(4, "big", signed=True) + bytes(2 * 2 * 4) + bytes([0xc0, 0xc0])
+                body += (0).to_bytes(2, "big") * 2 + (4).to_bytes(2, "big") + (2).to_bytes(2, "big")
+                body += (0).to_bytes(4, "big")
+                body += b"".join(bytes([b, g, r, 0]) for r, g, b in FRAME)
+                conn.sendall(body)
+            else:
+                return
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+
+for netdev in option("-netdev"):
+    for part in netdev.split(","):
+        if part.startswith("hostfwd="):
+            proto, rest = part[len("hostfwd="):].split(":", 1)
+            host, guest_side = rest.split("-", 1)
+            addr, port = host.rsplit(":", 1)
+            if proto == "tcp":
+                # Guest port 5900 is Legacy Engine's own VNC server.
+                handler = serve_ssh if guest_side.endswith(":22") else serve_rfb if guest_side.endswith(":5900") else None
+                listen_tcp(addr, int(port), handler)
+            else:
+                u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+                u.bind((addr or "0.0.0.0", int(port)))
+                held.append(u)
+for vnc in option("-vnc"):
+    addr, display = vnc.rsplit(":", 1)
+    listen_tcp(addr, 5900 + int(display), serve_rfb)
+
+serial_log = None
+
+
+def console_out(conn, text):
+    data = text.replace("\n", "\r\n").encode()
+    if serial_log:
+        with open(serial_log, "ab") as log:
+            log.write(data)
+    conn.sendall(data)
+
+
+console_files = {}
+
+MARKED = re.compile(r"^echo (\S+)''BEGIN; (.*); echo \1''END \$\?$", re.S)
+
+
+def serve_console(conn):
+    """A serial console that echoes, asks for a login and runs marked commands."""
+    buf = b""
+    try:
+        while True:
+            d = conn.recv(4096)
+            if not d:
+                return
+            buf += d
+            while b"\n" in buf:
+                raw, buf = buf.split(b"\n", 1)
+                line = raw.decode(errors="replace").rstrip("\r")
+                with lock:
+                    if not guest.ready():
+                        continue
+                    if not guest.logged_in:
+                        if line == "root":
+                            guest.logged_in = True
+                            console_out(conn, "root\nPassword: ")
+                        else:
+                            console_out(conn, line + "\nlocalhost login: ")
+                        continue
+                    if line == "":
+                        console_out(conn, "\nroot@localhost:~# ")
+                        continue
+                    console_out(conn, line + "\n")
+                    m = MARKED.match(line)
+                    if not m:
+                        console_out(conn, "root@localhost:~# ")
+                        continue
+                    tag, cmd = m.group(1), m.group(2)
+                    piece = re.match(r"printf '%s' (.*) >> (/run/qengine-cmd-\S+)$", cmd, re.S)
+                    script = re.match(r"sh (/run/qengine-cmd-\S+); rc=\$\?; rm -f \1; \(exit \$rc\)$", cmd)
+                    if piece:
+                        # Long commands arrive in pieces, shell-quoted.
+                        text = subprocess.run(["/bin/sh", "-c", "printf '%s' " + piece.group(1)],
+                                              capture_output=True, text=True).stdout
+                        console_files[piece.group(2)] = console_files.get(piece.group(2), "") + text
+                        console_out(conn, "%sBEGIN\n%sEND 0\nroot@localhost:~# " % (tag, tag))
+                        continue
+                    if script:
+                        cmd = console_files.pop(script.group(1), "")
+                    if "qengine-hostkey" in cmd:
+                        k = re.search(r"printf '%s\\n' '?(ssh-[a-z0-9-]+ [A-Za-z0-9+/=]+[^'>]*)'? > authorized_keys", cmd)
+                        guest.authorized = k.group(1).strip() if k else None
+                        guest.sshd = guest.authorized is not None
+                        out, rc = "qengine-hostkey ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKE root@localhost\n", 0
+                    elif cmd == "true":
+                        out, rc = "", 0
+                    else:
+                        o, e, rc = guest.run(cmd)
+                        out = o + e
+                    console_out(conn, "%sBEGIN\n%s%sEND %d\nroot@localhost:~# " % (tag, out, tag, rc))
+    except OSError:
+        pass
+    finally:
+        conn.close()
+
+
+for chardev in option("-chardev"):
+    f = fields(chardev)
+    if f.get("id") == "diag":
+        continue
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.bind(f["path"])
+    u.listen(1)
+    held.append(u)
+    if f.get("logfile"):
+        serial_log = f["logfile"]
+        with open(serial_log, "a") as log:
+            log.write("fake console: login:\n")
+    threading.Thread(target=accept_loop, args=(u, serve_console), daemon=True).start()
+
+
 def serve(conn):
     rf = conn.makefile("r")
+
     def send(obj):
-        conn.sendall((json.dumps(obj) + "\r\n").encode())
+        with lock:
+            conn.sendall((json.dumps(obj) + "\r\n").encode())
     send({"QMP": {"version": {"qemu": {"major": 10, "minor": 1, "micro": 0}, "package": "fake"}, "capabilities": []}})
     for line in rf:
         try:
@@ -114,22 +488,34 @@ def serve(conn):
             send({"error": {"class": "GenericError", "desc": "bad JSON"}})
             continue
         name = cmd.get("execute")
+        args = cmd.get("arguments") or {}
         if name == "qmp_capabilities":
             send({"return": {}})
+            with lock:
+                qmp_clients.append(conn)
         elif name == "query-status":
             send({"return": {"status": "running", "running": True}})
         elif name == "query-accelerators" and os.environ.get("FAKE_QEMU_ACCEL") != "none":
             send({"return": {"enabled": os.environ.get("FAKE_QEMU_ACCEL", "tcg"), "present": ["tcg", "hvf", "kvm"]}})
+        elif name == "screendump":
+            with open(args["filename"], "wb") as f:
+                f.write(b"P6\n4 2\n255\n" + b"".join(bytes(px) for px in FRAME))
+            send({"return": {}})
         elif name == "system_powerdown":
             send({"return": {}})
+            emit("POWERDOWN", {})
             if os.environ.get("FAKE_QEMU_POWERDOWN") != "ignore":
-                send({"event": "POWERDOWN", "timestamp": {"seconds": int(time.time()), "microseconds": 0}})
+                emit("SHUTDOWN", {"guest": True, "reason": "guest-shutdown"})
                 finish(0, 0.3)
         elif name == "quit":
             send({"return": {}})
+            emit("SHUTDOWN", {"guest": False, "reason": "host-qmp-quit"})
             finish(0)
         else:
             send({"error": {"class": "CommandNotFound", "desc": f"The command {name} has not been found"}})
+    with lock:
+        if conn in qmp_clients:
+            qmp_clients.remove(conn)
     conn.close()
 
 
@@ -139,9 +525,7 @@ def qmp_server(path):
     s.bind(path)
     s.listen(4)
     held.append(s)
-    while True:
-        conn, _ = s.accept()
-        threading.Thread(target=serve, args=(conn,), daemon=True).start()
+    accept_loop(s, serve)
 
 
 for qmp in option("-qmp"):

@@ -1,0 +1,616 @@
+//! Reservations, leases and the guest side of a session, against the stand-in
+//! QEMU and its small guest in tests/support/fake_qmp.py: a serial console,
+//! sshd once started, engine.service, a journal, QMP events, a screendump and
+//! an RFB server. Nothing boots.
+
+mod common;
+
+use common::{S, locked};
+use serde_json::Value;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+fn started(s: &S, name: &str, extra: &[&str]) -> String {
+    s.instance(name);
+    let mut args = vec!["start", name, "--ephemeral", "--audio-backend", "none"];
+    args.extend(extra);
+    let (code, v) = s.q(&args);
+    assert_eq!(code, 0, "{v}");
+    v["result"]["id"].as_str().unwrap().to_string()
+}
+
+fn prepared(s: &S, name: &str) -> String {
+    let id = started(s, name, &[]);
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    id
+}
+
+fn record(s: &S, id: &str) -> Value {
+    s.q(&["session", "inspect", id]).1["result"].clone()
+}
+
+fn wait_for(what: &str, secs: u64, mut f: impl FnMut() -> bool) {
+    let until = Instant::now() + Duration::from_secs(secs);
+    while !f() {
+        assert!(Instant::now() < until, "timed out waiting for {what}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn reservations() {
+    let s = S::new();
+    s.instance("a");
+    let out = s.root.qengine(&["reserve", "a"], &s.env);
+    assert!(out.status.success());
+    // Without --json, only the ID.
+    let id = String::from_utf8(out.stdout).unwrap().trim().to_string();
+    assert_eq!(id.len(), 10, "{id}");
+    let r = record(&s, &id);
+    assert_eq!(r["state"], "reserved");
+    assert_eq!(r["observed"]["effective_state"], "reserved");
+    assert!(!locked(&s.lock("a")), "a reservation locks nothing");
+
+    // Started under the reservation, the session keeps its ID.
+    let (code, v) = s.q(&["start", "--session", &id, "--ephemeral", "--audio-backend", "none"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["id"], id.as_str());
+    assert_eq!(v["result"]["state"], "running");
+    assert!(v["result"]["reservation"]["expires_at"].is_string());
+    let (code, v) = s.q(&["start", "--session", &id]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (4, Some("session_already_started")),
+        "{v}"
+    );
+    s.q(&["stop", &id, "--force"]);
+
+    // Stopped while reserved, a late start is refused and nothing locks.
+    let (_, v) = s.q(&["reserve", "a"]);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["stop", &id]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["state"], "failed");
+    assert_eq!(v["result"]["failure"]["code"], "cancelled");
+    let (code, _) = s.q(&["stop", &id]);
+    assert_eq!(code, 0, "stop is idempotent");
+    let (code, v) = s.q(&["start", "--session", &id]);
+    assert_eq!((code, v["error"]["code"].as_str()), (4, Some("session_stopped")), "{v}");
+    assert!(!locked(&s.lock("a")));
+
+    // A reservation for another instance, or a missing one, is refused.
+    s.instance("b");
+    let (_, v) = s.q(&["reserve", "a"]);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["start", "b", "--session", &id]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("reservation_mismatch")));
+    let (code, v) = s.q(&["reserve", "nope"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("instance_not_found")));
+
+    // Unused reservations expire and are removed.
+    let (_, v) = s.q(&["reserve", "a", "--ttl", "1s"]);
+    let short = v["result"]["id"].as_str().unwrap().to_string();
+    std::thread::sleep(Duration::from_millis(2100));
+    let (code, v) = s.q(&["start", "--session", &short]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (2, Some("session_not_found")),
+        "{v}"
+    );
+    let (_, list) = s.q(&["session", "list"]);
+    assert!(
+        !list["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x["id"] == short.as_str())
+    );
+}
+
+/// The supervisor enforces the lease with no client left, keeps what it has
+/// and releases the instance.
+#[test]
+fn lease_expiry_stops_the_vm() {
+    let s = S::new();
+    let id = started(&s, "c", &["--lease", "2s"]);
+    assert!(locked(&s.lock("c")));
+    let r = record(&s, &id);
+    assert_eq!(r["lease"]["seconds"], 2);
+    let qemu = r["qemu"]["pid"].as_i64().unwrap() as i32;
+    let (code, v) = s.q(&["wait", &id, "--until", "exited", "--timeout", "30"]);
+    assert_eq!(code, 0, "{v}");
+    let r = record(&s, &id);
+    assert_eq!(r["state"], "failed");
+    assert_eq!(r["failure"]["code"], "lease_expired");
+    assert!(r["stop_requested_at"].is_string());
+    assert!(unsafe { libc::kill(qemu, 0) } != 0, "QEMU outlived its lease");
+    assert!(!locked(&s.lock("c")), "the lock outlived the lease");
+    let dir = PathBuf::from(r["paths"]["dir"].as_str().unwrap());
+    let events = std::fs::read_to_string(dir.join("qmp-events.jsonl")).unwrap();
+    assert!(events.contains("POWERDOWN"), "{events}");
+    assert!(dir.join("serial.log").exists());
+    // Leases are opt-in; an ordinary session has none.
+    let id = started(&s, "c", &[]);
+    assert!(record(&s, &id)["lease"].is_null());
+}
+
+#[test]
+fn access_exec_and_waits() {
+    let s = S::new();
+    let id = started(&s, "d", &[]);
+
+    // Before preparation, nothing to wait on and nothing accepted.
+    let (code, v) = s.q(&["wait", &id, "--until", "guest-access", "--timeout", "2"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("access_not_prepared")));
+    let (code, v) = s.q(&["access", "probe", &id]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["ssh"]["accepted"], false);
+    assert_eq!(v["result"]["serial"]["connectable"], true);
+
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    let p = &v["result"];
+    assert_eq!(p["method"], "session_sshd");
+    assert_eq!(p["started_sshd"], true);
+    assert_eq!(p["journal"], "virtio");
+    assert_eq!(p["access"]["host_key_pinned"], true);
+    let kh = std::fs::read_to_string(p["access"]["known_hosts"].as_str().unwrap()).unwrap();
+    assert!(kh.starts_with(&format!("qengine-{id} ssh-ed25519 ")), "{kh}");
+    // Run again, it finds SSH working and starts nothing.
+    let (code, v) = s.q(&["access", "prepare", &id]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["started_sshd"], false);
+    let (_, v) = s.q(&["access", "probe", &id]);
+    assert_eq!(v["result"]["ssh"]["accepted"], true);
+
+    for until in [
+        &["--until", "guest-access"][..],
+        &["--until", "service-active", "--unit", "engine.service"],
+        &["--until", "engine-running"],
+    ] {
+        let mut args = vec!["wait", id.as_str(), "--timeout", "10"];
+        args.extend(until);
+        let (code, v) = s.q(&args);
+        assert_eq!(code, 0, "{until:?}: {v}");
+    }
+    let (code, v) = s.q(&["wait", &id, "--until", "service-active"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_arguments")));
+
+    // Human mode passes output straight through; the status is kept apart.
+    let out = s.root.qengine(
+        &["exec", &id, "--", "sh", "-c", "echo out; echo err >&2; exit 3"],
+        &s.env,
+    );
+    assert_eq!(out.status.code(), Some(5));
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "out\n");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.starts_with("err\n") && !err.contains("qengine-"), "{err}");
+    let (code, v) = s.q(&["exec", &id, "--", "echo", "it's here"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["stdout"], "it's here\n");
+    assert_eq!(v["result"]["exit_code"], 0);
+    // A guest command exiting 255 is the guest's status, not ssh failing.
+    let (code, v) = s.q(&["exec", &id, "--", "sh", "-c", "exit 255"]);
+    assert_eq!(
+        (code, v["status"].as_str(), v["error"]["code"].as_str()),
+        (5, Some("guest_failure"), Some("guest_exit_nonzero"))
+    );
+    assert_eq!(v["error"]["details"]["exit_code"], 255);
+    // Nor when its stderr ends without a newline.
+    let (code, v) = s.q(&["exec", &id, "--", "sh", "-c", "printf boom >&2; exit 255"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (5, Some("guest_exit_nonzero")),
+        "{v}"
+    );
+    assert_eq!(v["error"]["details"]["stderr"], "boom");
+    let out = s
+        .root
+        .qengine(&["exec", &id, "--", "sh", "-c", "printf boom >&2; exit 4"], &s.env);
+    assert_eq!(out.status.code(), Some(5));
+    assert!(String::from_utf8_lossy(&out.stderr).starts_with("boom"));
+}
+
+#[test]
+fn transport_failures_and_timeouts() {
+    let s = S::new();
+    let state = s.root.path().join("guest-state.json");
+    std::fs::write(&state, r#"{"engine": false}"#).unwrap();
+    let env = s.with(&[("FAKE_GUEST_STATE", state.to_str().unwrap())]);
+    s.instance("e");
+    let (code, v) = s.q_env(&["start", "e", "--audio-backend", "none"], &env);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    s.q(&["access", "prepare", &id, "--timeout", "20"]);
+
+    // The wrapper alone is not Engine; the wait gives up and the VM stays up.
+    let (code, v) = s.q(&["wait", &id, "--until", "engine-running", "--timeout", "2"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (7, Some("wait_timeout")), "{v}");
+    assert_eq!(record(&s, &id)["observed"]["effective_state"], "running");
+
+    // With the guest's sshd gone, exec is a transport failure.
+    let r = record(&s, &id);
+    let kh = PathBuf::from(r["access"]["known_hosts"].as_str().unwrap());
+    let mut rec: Value =
+        serde_json::from_slice(&std::fs::read(r["paths"]["record"].as_str().unwrap()).unwrap()).unwrap();
+    rec["endpoints"]["ssh"] = Value::from(format!("127.0.0.1:{}", common::free_port()));
+    std::fs::write(
+        r["paths"]["record"].as_str().unwrap(),
+        serde_json::to_vec(&rec).unwrap(),
+    )
+    .unwrap();
+    let (code, v) = s.q(&["exec", &id, "--", "true"]);
+    assert_eq!(
+        (code, v["status"].as_str(), v["error"]["code"].as_str()),
+        (6, Some("transport_failure"), Some("guest_unreachable")),
+        "{v}"
+    );
+    assert!(kh.exists());
+
+    // A console that never answers runs out the prepare timeout.
+    let env = s.with(&[("FAKE_GUEST_BOOT", "60")]);
+    s.instance("f");
+    let (_, v) = s.q_env(&["start", "f", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let t = Instant::now();
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "3"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (7, Some("serial_not_ready")),
+        "{v}"
+    );
+    assert!(t.elapsed() < Duration::from_secs(10));
+    // Guest commands need a running session.
+    let (_, v) = s.q(&["reserve", "f"]);
+    let reserved = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["exec", &reserved, "--", "true"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (4, Some("session_not_running")));
+}
+
+#[test]
+fn health_requires_one_stable_engine() {
+    let s = S::new();
+    let state = s.root.path().join("guest-state.json");
+    std::fs::write(&state, "{}").unwrap();
+    let env = s.with(&[("FAKE_GUEST_STATE", state.to_str().unwrap())]);
+    s.instance("g");
+    let (_, v) = s.q_env(&["start", "g", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    s.q(&["access", "prepare", &id, "--timeout", "20"]);
+
+    let (code, v) = s.q(&[
+        "health",
+        &id,
+        "--observe",
+        "2",
+        "--interval-ms",
+        "500",
+        "--require-stable-engine",
+    ]);
+    assert_eq!(code, 0, "{v}");
+    let obs = v["result"]["observations"].as_array().unwrap();
+    let by = |n: &str| obs.iter().find(|o| o["name"] == n).unwrap().clone();
+    assert_eq!(by("vm")["status"], "ok");
+    assert_eq!(by("vm")["source"], "qmp");
+    assert_eq!(by("guest_access")["status"], "ok");
+    let e = by("engine_process");
+    assert_eq!(e["status"], "ok", "{e}");
+    assert_eq!(e["detail"]["identity"]["exe"], "/usr/Engine/Engine");
+    assert_eq!(e["detail"]["main_pid"], 400);
+    assert!(e["detail"]["samples"].as_array().unwrap().len() >= 4);
+    assert!(e["age_ms"].is_u64());
+    assert_eq!(by("quit_history")["status"], "ok");
+    assert_eq!(by("ui_responsiveness")["status"], "unsupported");
+    assert_eq!(by("visible_ui")["status"], "not_observed");
+    assert_eq!(record(&s, &id)["engines"].as_array().unwrap().len(), 1);
+
+    for (bad, why, midway) in [
+        (r#"{"engine": false}"#, "no Engine process", false),
+        (r#"{"n_restarts": 1}"#, "1 restarts", false),
+        // A restarted Engine that reused the PID: only the start time differs.
+        (r#"{"engine_start": 999}"#, "Engine replaced", true),
+    ] {
+        std::fs::write(&state, if midway { "{}" } else { bad }).unwrap();
+        let (st, bad) = (state.clone(), bad.to_string());
+        let flip = std::thread::spawn(move || {
+            if midway {
+                std::thread::sleep(Duration::from_millis(700));
+                std::fs::write(st, bad).unwrap();
+            }
+        });
+        let (code, v) = s.q(&[
+            "health",
+            &id,
+            "--observe",
+            "2",
+            "--interval-ms",
+            "300",
+            "--require-stable-engine",
+        ]);
+        flip.join().unwrap();
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (5, Some("engine_unstable")),
+            "{why}: {v}"
+        );
+        assert!(v["error"]["message"].as_str().unwrap().contains(why), "{why}: {v}");
+    }
+    // Old systemd without NRestarts: the journal's starts of the unit count.
+    std::fs::write(&state, r#"{"no_nrestarts": true}"#).unwrap();
+    let (code, v) = s.q(&["health", &id, "--observe", "1", "--require-stable-engine"]);
+    assert_eq!(code, 0, "{v}");
+    let e = v["result"]["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "engine_process")
+        .unwrap()
+        .clone();
+    assert_eq!(e["detail"]["restarts_source"], "journal", "{e}");
+    // Early SC5000 runs Engine from jp07.service, which is found unasked.
+    std::fs::write(&state, r#"{"unit": "jp07.service"}"#).unwrap();
+    let (code, v) = s.q(&["health", &id, "--observe", "1"]);
+    assert_eq!(code, 0, "{v}");
+    let unit = v["result"]["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == "engine_process")
+        .unwrap()["detail"]["unit"]
+        .clone();
+    assert_eq!(unit, "jp07.service");
+    // Without the requirement, the same window is reported, not failed.
+    std::fs::write(&state, r#"{"n_restarts": 2}"#).unwrap();
+    let (code, v) = s.q(&["health", &id, "--observe", "1"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["stable_engine"], false);
+}
+
+fn png_size(path: &str) -> (u32, u32) {
+    let b = std::fs::read(path).unwrap();
+    assert!(b.starts_with(b"\x89PNG\r\n\x1a\n"));
+    (
+        u32::from_be_bytes(b[16..20].try_into().unwrap()),
+        u32::from_be_bytes(b[20..24].try_into().unwrap()),
+    )
+}
+
+#[test]
+fn screenshots() {
+    let s = S::new();
+    let id = started(&s, "h", &[]);
+    let out = s.root.path().join("shots");
+    for method in ["qmp", "rfb", "auto"] {
+        let path = out.join(format!("{method}.png"));
+        let (code, v) = s.q(&["screenshot", &id, path.to_str().unwrap(), "--method", method]);
+        assert_eq!(code, 0, "{method}: {v}");
+        assert_eq!(png_size(path.to_str().unwrap()), (4, 2));
+        let r = &v["result"];
+        assert_eq!((r["width"].as_u64(), r["height"].as_u64()), (Some(4), Some(2)));
+        assert_eq!(r["stats"]["sampled_colors"], 8, "{method}: {v}");
+        assert_eq!(r["stats"]["nonblack_fraction"], 0.875);
+    }
+    // A head the GPU lacks is refused before QEMU sees it.
+    let (code, v) = s.q(&["screenshot", &id, out.join("h.png").to_str().unwrap(), "--head", "1"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_head")), "{v}");
+    // vnc, not egl-vnc, so auto takes QMP.
+    let (_, v) = s.q(&["screenshot", &id, out.join("x.png").to_str().unwrap()]);
+    assert_eq!(v["result"]["method"], "qmp");
+    s.q(&["stop", &id, "--force"]);
+    let (code, v) = s.q(&["screenshot", &id, out.join("y.png").to_str().unwrap()]);
+    assert_eq!((code, v["error"]["code"].as_str()), (5, Some("session_ended")));
+}
+
+#[test]
+fn poweroff_from_the_guest_keeps_diagnostics() {
+    let s = S::new();
+    let id = prepared(&s, "i");
+    let (code, v) = s.q(&["wait", &id, "--until", "engine-running", "--timeout", "10"]);
+    assert_eq!(code, 0, "{v}");
+    let out = s.root.path().join("before");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap(), "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(out.join("journal.jsonl").exists() && out.join("journal.txt").exists());
+    let q: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    assert_eq!(q["coverage"]["journal"], "live");
+    assert_eq!(q["quit_file"]["state"], "missing");
+    assert_eq!(q["coverage"]["launcher"], "logs_quit_reasons");
+
+    let (code, v) = s.q(&["exec", &id, "--", "fake-engine-quit", "Poweroff"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = s.q(&["wait", &id, "--until", "exited", "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    let r = record(&s, &id);
+    assert_eq!(r["state"], "exited");
+    assert_eq!(r["exit"]["code"], 0);
+    assert_eq!(r["exit"]["after_stop"], false);
+    assert_eq!(r["guest_shutdown"]["data"]["reason"], "guest-shutdown");
+
+    // Collected after the VM is gone, from what streamed out while it ran.
+    let out = s.root.path().join("after");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap(), "--timeout", "10"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["missing"][0]["reason"], "session_not_running");
+    let q: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    assert_eq!(q["coverage"]["journal"], "stream_only");
+    let events = q["events"].as_array().unwrap();
+    let quit = events
+        .iter()
+        .find(|e| e["kind"] == "quit_reason")
+        .expect("the quit reason");
+    assert_eq!(quit["reason"], "Poweroff");
+    assert_eq!(quit["source"], "launcher");
+    assert_eq!(quit["engine_pid"], 421);
+    assert!(quit["at"].is_string() && quit["boot_id"].is_string());
+    assert!(events.iter().any(|e| e["reason"] == "Powering off."));
+    assert_eq!(q["qmp_events"].as_array().unwrap().last().unwrap()["event"], "SHUTDOWN");
+    assert_eq!(q["qemu_exit"]["code"], 0);
+    for f in [
+        "serial.log",
+        "session.json",
+        "qmp-events.jsonl",
+        "journal-stream.jsonl",
+        "collect.json",
+    ] {
+        assert!(out.join(f).exists(), "{f}");
+    }
+    // Stop after that is still fine.
+    let (code, _) = s.q(&["stop", &id]);
+    assert_eq!(code, 0);
+}
+
+#[test]
+fn reboot_starts_a_new_boot_in_the_same_session() {
+    let s = S::new();
+    let id = prepared(&s, "j");
+    let first = record(&s, &id)["access"]["boot_id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["exec", &id, "--", "reboot"]);
+    assert_eq!(code, 0, "{v}");
+    wait_for("the reset", 10, || record(&s, &id)["resets"] == 1);
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["started_sshd"], true);
+    let second = v["result"]["boot_id"].as_str().unwrap().to_string();
+    assert_ne!(first, second);
+    let r = record(&s, &id);
+    assert_eq!(r["observed"]["effective_state"], "running");
+    assert_eq!(r["boots"].as_array().unwrap().len(), 2);
+    // Quit reasons belong to the boot they happened in.
+    s.q(&["exec", &id, "--", "fake-engine-quit", "Bogus"]);
+    let out = s.root.path().join("c");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    let q: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    let unknown = q["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["kind"] == "unknown_reason")
+        .unwrap()
+        .clone();
+    assert_eq!(unknown["reason"], "Bogus");
+    assert_eq!(unknown["boot_id"], second.replace('-', "").as_str());
+    assert_eq!(q["quit_file"]["content"], "Bogus");
+    assert_eq!(q["quit_file"]["provisional"], true);
+
+    // The same directory again, for a session with no journal of its own:
+    // the files left there are not taken for its history.
+    let (_, v) = s.q(&["reserve", "j"]);
+    let other = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["collect", &other, "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["quit_events"], 0);
+    let q: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    assert_eq!(q["coverage"]["journal"], "none");
+}
+
+#[test]
+fn collect_works_on_what_exists() {
+    let s = S::new();
+    s.instance("k");
+    let (_, v) = s.q(&["reserve", "k"]);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let out = s.root.path().join("out");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap(), "--timeout", "5"]);
+    assert_eq!(code, 0, "{v}");
+    let items = v["result"]["items"].as_array().unwrap();
+    let st = |n: &str| items.iter().find(|i| i["name"] == n).unwrap()["status"].clone();
+    assert_eq!(st("session.json"), "copied");
+    assert_eq!(st("serial.log"), "missing");
+    assert!(out.join("quit-reasons.json").exists() && out.join("collect.json").exists());
+
+    // Never into session storage, and never through a link at an output name.
+    let state = s.root.path().join("state").join(&id);
+    let (code, v) = s.q(&["collect", &id, "--out", state.to_str().unwrap()]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("out_in_session_storage")));
+    let victim = s.root.path().join("victim.json");
+    std::fs::write(&victim, "keep").unwrap();
+    let linked = s.root.path().join("linked");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(&victim, linked.join("session.json")).unwrap();
+    let (code, _) = s.q(&["collect", &id, "--out", linked.to_str().unwrap()]);
+    assert_eq!(code, 0);
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+    assert!(!linked.join("session.json").is_symlink());
+
+    // A started session without access: everything but the journal.
+    let id = started(&s, "k", &[]);
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap(), "--timeout", "5"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["missing"][0]["reason"], "access_not_prepared");
+}
+
+/// A guest without the diagnostics port has its journal followed over SSH by
+/// the supervisor instead.
+#[test]
+fn journal_over_ssh_without_the_port() {
+    let s = S::new();
+    let env = s.with(&[("FAKE_GUEST_NO_DIAG", "1")]);
+    s.instance("l");
+    let (_, v) = s.q_env(&["start", "l", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["journal"], "ssh");
+    let stream = PathBuf::from(record(&s, &id)["paths"]["journal_stream"].as_str().unwrap());
+    wait_for("the followed journal", 15, || {
+        std::fs::read_to_string(&stream).is_ok_and(|t| t.contains("Started Engine."))
+    });
+}
+
+/// The guest's own sshd, with a key it already accepts: nothing is started.
+#[test]
+fn existing_access_starts_nothing() {
+    let s = S::new();
+    let env = s.with(&[("FAKE_GUEST_SSH_OPEN", "1")]);
+    s.instance("m");
+    let (_, v) = s.q_env(&["start", "m", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let key = s.root.path().join("mykey");
+    std::fs::write(&key, "private").unwrap();
+    std::fs::write(key.with_extension("pub"), "ssh-ed25519 AAAAmine me").unwrap();
+    let (code, v) = s.q(&["access", "probe", &id, "--identity", key.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["ssh"]["accepted"], true);
+    let (code, v) = s.q(&["access", "prepare", &id, "--identity", key.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["method"], "existing");
+    assert_eq!(v["result"]["started_sshd"], false);
+    assert_eq!(v["result"]["access"]["host_key_pinned"], false);
+    let serial = record(&s, &id)["paths"]["serial_log"].as_str().unwrap().to_string();
+    assert!(
+        !std::fs::read_to_string(serial).unwrap().contains("authorized_keys"),
+        "the console was used"
+    );
+}
+
+/// Legacy Engine draws only to its own VNC server, so auto takes that one,
+/// asking for the cursor as Qt's server needs.
+#[test]
+fn legacy_engine_vnc() {
+    let s = S::new();
+    s.root.add_fixture("legacy-engine-armhf", "n");
+    let (ssh, vnc, evnc) = (common::free_port(), common::free_port(), common::free_port());
+    let p = s.root.instance_dir("n").join("instance.env");
+    let text = std::fs::read_to_string(&p)
+        .unwrap()
+        .replace("SSH_PORT=2242", &format!("SSH_PORT={ssh}"))
+        .replace("VNC_DISPLAY=42", &format!("VNC_DISPLAY={}", vnc - 5900))
+        .replace("ENGINE_VNC_PORT=6042", &format!("ENGINE_VNC_PORT={evnc}"));
+    std::fs::write(p, text).unwrap();
+    let (code, v) = s.q(&["start", "n", "--ephemeral", "--audio-backend", "none"]);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        v["result"]["endpoints"]["engine_vnc"],
+        format!("127.0.0.1:{evnc}").as_str()
+    );
+    let out = s.root.path().join("legacy.png");
+    let (code, v) = s.q(&["screenshot", &id, out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["method"], "engine_vnc");
+    assert_eq!(png_size(out.to_str().unwrap()), (4, 2));
+    let (code, v) = s.q(&["screenshot", &id, out.to_str().unwrap(), "--head", "1"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (3, Some("head_unsupported")));
+}

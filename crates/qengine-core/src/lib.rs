@@ -1,17 +1,21 @@
 //! QEngine's host-side model: the device registry, instances and how they
 //! launch. Shared by the qengine CLI and, later, the host service.
 
+pub mod collect;
 pub mod envelope;
 pub mod envfile;
 pub mod error;
 pub mod ext4;
 pub mod firmware;
+pub mod guest;
+pub mod health;
 pub mod host;
 pub mod instance;
 pub mod launch;
 pub mod process;
 pub mod qmp;
 pub mod registry;
+pub mod screenshot;
 pub mod session;
 
 pub use error::{Error, Result, Status};

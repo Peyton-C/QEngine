@@ -3,104 +3,10 @@
 
 mod common;
 
-use common::Root;
+use common::{S, locked};
 use serde_json::Value;
-use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-struct S {
-    root: Root,
-    env: BTreeMap<String, String>,
-}
-
-impl S {
-    fn new() -> S {
-        let root = Root::new();
-        let mut env = BTreeMap::new();
-        env.insert("FAKE_QEMU_SERVE".to_string(), "1".to_string());
-        env.insert(
-            "QENGINE_STATE_DIR".into(),
-            root.path().join("state").display().to_string(),
-        );
-        env.insert("XDG_RUNTIME_DIR".into(), root.path().join("run").display().to_string());
-        env.insert("FAKE_QEMU_ACCEL".into(), "hvf".into());
-        S { root, env }
-    }
-
-    fn with(&self, extra: &[(&str, &str)]) -> BTreeMap<String, String> {
-        let mut e = self.env.clone();
-        for (k, v) in extra {
-            e.insert(k.to_string(), v.to_string());
-        }
-        e
-    }
-
-    /// A fixture on ports free right now, so tests, and other runs of them,
-    /// never share host ports. Returns the SSH and VNC ports.
-    fn instance(&self, name: &str) -> (u16, u16) {
-        self.root.add_fixture("modern-arm64", name);
-        let (ssh, vnc) = (free_port(), free_port());
-        let p = self.root.instance_dir(name).join("instance.env");
-        let text = std::fs::read_to_string(&p)
-            .unwrap()
-            .replace("SSH_PORT=2250", &format!("SSH_PORT={ssh}"))
-            .replace("VNC_DISPLAY=50", &format!("VNC_DISPLAY={}", vnc - 5900))
-            .replace("DISPLAY_MODE=egl-vnc", "DISPLAY_MODE=vnc");
-        std::fs::write(p, text).unwrap();
-        (ssh, vnc)
-    }
-
-    fn q(&self, args: &[&str]) -> (i32, Value) {
-        self.root.qengine_json(args, &self.env)
-    }
-
-    fn q_env(&self, args: &[&str], env: &BTreeMap<String, String>) -> (i32, Value) {
-        self.root.qengine_json(args, env)
-    }
-
-    fn lock(&self, name: &str) -> PathBuf {
-        self.root.instance_dir(name).join(".run.lock")
-    }
-}
-
-impl Drop for S {
-    fn drop(&mut self) {
-        // Never leave a stand-in running.
-        let (_, list) = self.q(&["session", "list"]);
-        for s in list["result"]["sessions"].as_array().into_iter().flatten() {
-            if let Some(id) = s["id"].as_str() {
-                self.root
-                    .qengine_json(&["stop", id, "--force", "--timeout", "5"], &self.env);
-            }
-        }
-    }
-}
-
-/// A port below every OS's ephemeral range, so nothing hands it out meanwhile,
-/// starting from a block chosen by PID so concurrent test runs stay apart.
-fn free_port() -> u16 {
-    use std::sync::atomic::{AtomicU16, Ordering};
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    let base = (std::process::id() % 200) as u16 * 50;
-    loop {
-        let port = 20000 + (base + NEXT.fetch_add(1, Ordering::SeqCst)) % 10000;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
-fn locked(path: &std::path::Path) -> bool {
-    use std::os::fd::AsRawFd;
-    let Ok(f) = std::fs::File::open(path) else { return false };
-    // SAFETY: flock on an open descriptor.
-    let got = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    if got {
-        unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_UN) };
-    }
-    !got
-}
 
 #[test]
 fn start_reconnect_stop() {

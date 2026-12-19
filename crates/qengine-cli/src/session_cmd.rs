@@ -2,6 +2,7 @@
 
 use crate::{Ctx, LaunchArgs, Outcome};
 use clap::{Args, Subcommand, ValueEnum};
+use qengine_core::health::{self, GuestUntil};
 use qengine_core::host::RealHost;
 use qengine_core::registry::Registry;
 use qengine_core::session::{self, StartOptions, StartRequest, Until};
@@ -10,9 +11,26 @@ use serde_json::{Value, json};
 use std::time::Duration;
 
 #[derive(Args)]
-pub struct StartArgs {
+pub struct ReserveArgs {
     /// The instance under build/instances.
     pub instance: String,
+    /// How long the reservation lasts unused, as 90s, 15m or 1h.
+    #[arg(long, default_value = "10m", value_name = "DURATION")]
+    pub ttl: String,
+}
+
+#[derive(Args)]
+pub struct StartArgs {
+    /// The instance under build/instances. Optional with --session.
+    #[arg(required_unless_present = "session")]
+    pub instance: Option<String>,
+    /// Start under a reservation from `qengine reserve`, keeping its ID.
+    #[arg(long, value_name = "ID")]
+    pub session: Option<String>,
+    /// Stop the VM this long after start, as 15m, whether or not any client is
+    /// still there.
+    #[arg(long, value_name = "DURATION")]
+    pub lease: Option<String>,
     #[command(flatten)]
     pub launch: LaunchArgs,
     /// Write nothing back to any disk (QEMU -snapshot); changes stay in the
@@ -58,6 +76,12 @@ pub enum UntilArg {
     Qmp,
     /// QEMU has exited, or the session is otherwise over.
     Exited,
+    /// A guest command runs over the access `access prepare` set up.
+    GuestAccess,
+    /// The unit given with --unit is active and running.
+    ServiceActive,
+    /// /usr/Engine/Engine runs in the unit's cgroup (engine.service by default).
+    EngineRunning,
 }
 
 #[derive(Args)]
@@ -65,6 +89,9 @@ pub struct WaitArgs {
     pub session: String,
     #[arg(long, value_enum)]
     pub until: UntilArg,
+    /// The systemd unit for service-active and engine-running.
+    #[arg(long, value_name = "UNIT")]
+    pub unit: Option<String>,
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
 }
@@ -94,8 +121,26 @@ fn record_value(r: &session::Record, query_qmp: bool) -> Value {
     v
 }
 
+pub fn reserve(ctx: &Ctx, a: ReserveArgs) -> Outcome {
+    let result = ctx.repo().and_then(|repo| {
+        let ttl = session::parse_duration(&a.ttl)?;
+        session::reserve(&repo, &a.instance, ttl).map(|r| record_value(&r, false))
+    });
+    Outcome {
+        operation: "session.reserve",
+        id: result.as_ref().ok().and_then(|v| v["id"].as_str().map(str::to_string)),
+        result,
+    }
+}
+
 fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
     let repo = ctx.repo()?;
+    let lease = a
+        .lease
+        .as_deref()
+        .map(session::parse_duration)
+        .transpose()?
+        .map(|d| d.as_secs().max(1));
     let registry = Registry::load(Some(&repo.root))?;
     let host = RealHost::new(true);
     let forwards = a
@@ -108,7 +153,8 @@ fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
         repo: &repo,
         registry: &registry,
         host: &host,
-        instance: &a.instance,
+        instance: a.instance.as_deref(),
+        session: a.session.clone(),
         options: StartOptions {
             display: a.launch.display.clone(),
             gl: if a.launch.gl {
@@ -123,6 +169,7 @@ fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
             forwards,
             require_accel: a.require_accel.clone(),
             start_timeout: a.start_timeout,
+            lease,
         },
         program,
         wait: Duration::from_secs(a.timeout),
@@ -140,7 +187,8 @@ pub fn start(ctx: &Ctx, a: StartArgs) -> Outcome {
             .details
             .as_ref()
             .and_then(|d| d["session"].as_str())
-            .map(str::to_string),
+            .map(str::to_string)
+            .or(a.session.clone()),
     };
     Outcome {
         operation: "session.start",
@@ -164,15 +212,25 @@ pub fn stop(ctx: &Ctx, a: StopArgs) -> Outcome {
 }
 
 pub fn wait(ctx: &Ctx, a: WaitArgs) -> Outcome {
-    let until = match a.until {
-        UntilArg::Running => Until::Running,
-        UntilArg::Qmp => Until::Qmp,
-        UntilArg::Exited => Until::Exited,
+    let timeout = Duration::from_secs(a.timeout);
+    let unit = a.unit.clone().unwrap_or_default();
+    let guest = match a.until {
+        UntilArg::Running => Err(Until::Running),
+        UntilArg::Qmp => Err(Until::Qmp),
+        UntilArg::Exited => Err(Until::Exited),
+        UntilArg::GuestAccess => Ok(GuestUntil::Access),
+        UntilArg::ServiceActive => Ok(GuestUntil::ServiceActive(unit)),
+        UntilArg::EngineRunning => Ok(GuestUntil::EngineRunning(a.unit.clone())),
     };
-    let result = ctx
-        .repo()
-        .and_then(|repo| session::wait(&repo, &a.session, until, Duration::from_secs(a.timeout)))
-        .map(|r| record_value(&r, false));
+    let result = ctx.repo().and_then(|repo| match guest {
+        Err(until) => session::wait(&repo, &a.session, until, timeout).map(|r| record_value(&r, false)),
+        Ok(g) => {
+            if matches!(a.until, UntilArg::ServiceActive) && a.unit.is_none() {
+                return Err(Error::invalid("invalid_arguments", "service-active needs --unit"));
+            }
+            health::wait(&repo, &a.session, &g, timeout)
+        }
+    });
     Outcome {
         operation: "session.wait",
         id: Some(a.session),
@@ -187,6 +245,7 @@ pub fn session(ctx: &Ctx, c: SessionCmd) -> Outcome {
             id: None,
             result: ctx.repo().map(|repo| {
                 let state = session::state_root(&repo);
+                session::sweep_reservations(&state);
                 let sessions: Vec<Value> = session::list_records(&state)
                     .iter()
                     .map(|r| record_value(r, false))

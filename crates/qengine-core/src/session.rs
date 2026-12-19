@@ -39,6 +39,8 @@ pub const RECORD_VERSION: u32 = 1;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionState {
+    /// Reserved by `reserve`: an ID and nothing else until `start --session`.
+    Reserved,
     Starting,
     Running,
     Stopping,
@@ -66,6 +68,9 @@ pub struct StartOptions {
     pub require_accel: Option<String>,
     /// Seconds the supervisor allows QEMU to bring QMP up.
     pub start_timeout: u64,
+    /// Seconds after start the supervisor stops the VM, client or no client.
+    #[serde(default)]
+    pub lease: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +87,22 @@ pub struct Paths {
     /// TMPDIR for QEMU, where -snapshot keeps its overlays: on disk, not in
     /// tmpfs, and removed with the session.
     pub tmp: PathBuf,
+    /// The second QMP monitor, which the supervisor holds to follow events.
+    #[serde(default)]
+    pub qmp_events: PathBuf,
+    /// Every QMP event, one JSON object a line, with the host's time.
+    #[serde(default)]
+    pub events_log: PathBuf,
+    /// The guest journal as it streamed to the host, kept past the VM.
+    #[serde(default)]
+    pub journal_stream: PathBuf,
+    /// Where QEMU writes the diagnostics port while it runs: journal_stream, or
+    /// the runtime directory when the checkout's path cannot go in an option.
+    #[serde(default)]
+    pub diag_log: PathBuf,
+    /// The session's SSH client key, known_hosts and guest host key.
+    #[serde(default)]
+    pub ssh: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -102,6 +123,60 @@ pub struct Failure {
 pub struct Event {
     pub at: String,
     pub what: String,
+}
+
+/// How long an unused reservation lasts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Reservation {
+    pub expires_at: String,
+    pub expires_unix: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Lease {
+    pub seconds: u64,
+    pub expires_at: String,
+    pub expires_unix: u64,
+}
+
+/// SSH into the guest as `access prepare` left it. Valid for the boot it names;
+/// a reboot clears /run and with it the sshd this started.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Access {
+    /// session_sshd: the guest's sshd started from the serial console with this
+    /// session's key. existing: the guest accepted SSH before anything was started.
+    pub method: String,
+    pub user: String,
+    pub identity: PathBuf,
+    pub known_hosts: PathBuf,
+    /// Whether the host key was read from the guest over serial and pinned, or
+    /// accepted on first use.
+    pub host_key_pinned: bool,
+    pub boot_id: Option<String>,
+    pub prepared_at: String,
+    /// How the guest journal reaches the host: virtio (the diagnostics port,
+    /// which outlives the network at shutdown), ssh (followed by the
+    /// supervisor) or none.
+    #[serde(default)]
+    pub journal: String,
+}
+
+/// An Engine process a probe found in the unit's cgroup, by boot, PID and
+/// start time in clock ticks after boot.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineSeen {
+    pub boot_id: String,
+    pub pid: i32,
+    pub start_ticks: u64,
+    pub exe: String,
+    pub first_seen: String,
+}
+
+/// A guest boot seen within the session, from its kernel boot_id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Boot {
+    pub boot_id: String,
+    pub first_seen: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -133,12 +208,39 @@ pub struct Record {
     pub exit: Option<Exit>,
     pub failure: Option<Failure>,
     pub events: Vec<Event>,
+    #[serde(default)]
+    pub reservation: Option<Reservation>,
+    #[serde(default)]
+    pub lease: Option<Lease>,
+    #[serde(default)]
+    pub access: Option<Access>,
+    #[serde(default)]
+    pub boots: Vec<Boot>,
+    #[serde(default)]
+    pub engines: Vec<EngineSeen>,
+    /// QMP RESET events seen: guest reboots and resets.
+    #[serde(default)]
+    pub resets: u32,
+    /// The data of the last QMP SHUTDOWN event, with when it arrived.
+    #[serde(default)]
+    pub guest_shutdown: Option<Value>,
 }
 
 const MAX_EVENTS: usize = 64;
 
 impl Record {
-    fn event(&mut self, what: impl Into<String>) {
+    /// Note a boot_id a probe saw, once per boot.
+    pub fn saw_boot(&mut self, boot_id: &str) {
+        if !boot_id.is_empty() && !self.boots.iter().any(|b| b.boot_id == boot_id) {
+            self.boots.push(Boot {
+                boot_id: boot_id.to_string(),
+                first_seen: now(),
+            });
+            self.event(format!("guest boot {boot_id}"));
+        }
+    }
+
+    pub fn event(&mut self, what: impl Into<String>) {
         if self.events.len() >= MAX_EVENTS {
             self.events.remove(1);
         }
@@ -149,9 +251,19 @@ impl Record {
     }
 }
 
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
 /// UTC, RFC 3339, millisecond precision.
 pub fn now() -> String {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+    rfc3339(SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default())
+}
+
+pub fn rfc3339(d: Duration) -> String {
     let secs = d.as_secs() as i64;
     let (days, rem) = (secs.div_euclid(86400), secs.rem_euclid(86400));
     // Howard Hinnant's civil_from_days.
@@ -199,6 +311,40 @@ pub fn new_id() -> Result<String> {
             c
         })
         .collect())
+}
+
+/// A duration as `90`, `90s`, `15m`, `2h` or `1h30m`.
+pub fn parse_duration(s: &str) -> Result<Duration> {
+    let bad = || {
+        Error::invalid(
+            "invalid_duration",
+            format!("'{s}' is not a duration such as 90s, 15m or 1h30m"),
+        )
+    };
+    if let Ok(n) = s.parse::<u64>() {
+        return Ok(Duration::from_secs(n));
+    }
+    let (mut total, mut num) = (0u64, String::new());
+    for c in s.chars() {
+        if c.is_ascii_digit() {
+            num.push(c);
+            continue;
+        }
+        let unit = match c {
+            's' => 1,
+            'm' => 60,
+            'h' => 3600,
+            'd' => 86400,
+            _ => return Err(bad()),
+        };
+        let n: u64 = num.parse().map_err(|_| bad())?;
+        total = n.checked_mul(unit).and_then(|v| total.checked_add(v)).ok_or_else(bad)?;
+        num.clear();
+    }
+    if !num.is_empty() || s.is_empty() {
+        return Err(bad());
+    }
+    Ok(Duration::from_secs(total))
 }
 
 pub fn check_id(id: &str) -> Result<()> {
@@ -287,7 +433,17 @@ impl Paths {
         } else {
             runtime.join("serial.log")
         };
+        let diag_log = if launch::qemu_option_path_ok(&dir.join("journal-stream.jsonl").display().to_string()) {
+            dir.join("journal-stream.jsonl")
+        } else {
+            runtime.join("journal-stream.jsonl")
+        };
         Paths {
+            qmp_events: runtime.join("events.sock"),
+            events_log: dir.join("qmp-events.jsonl"),
+            journal_stream: dir.join("journal-stream.jsonl"),
+            diag_log,
+            ssh: dir.join("ssh"),
             record: dir.join("session.json"),
             lock: dir.join("record.lock"),
             launcher_log: dir.join("launcher.log"),
@@ -516,7 +672,10 @@ pub struct StartRequest<'a> {
     pub repo: &'a Repo,
     pub registry: &'a Registry,
     pub host: &'a dyn Host,
-    pub instance: &'a str,
+    /// The instance, which may be left out when a reservation names it.
+    pub instance: Option<&'a str>,
+    /// A reservation from `reserve` to start under, keeping its ID.
+    pub session: Option<String>,
     pub options: StartOptions,
     /// The qengine binary, run again as the supervisor.
     pub program: PathBuf,
@@ -530,8 +689,10 @@ fn session_env(paths: &Paths, id: &str, o: &StartOptions) -> BTreeMap<String, St
     env.insert("QENGINE_SESSION".to_string(), id.to_string());
     env.insert("LISTEN_ADDR".into(), "127.0.0.1".into());
     env.insert("QMP_SOCKET".into(), paths.qmp.display().to_string());
+    env.insert("QMP_EVENT_SOCKET".into(), paths.qmp_events.display().to_string());
     env.insert("SERIAL_SOCKET".into(), paths.serial.display().to_string());
     env.insert("SERIAL_LOG".into(), paths.serial_log.display().to_string());
+    env.insert("DIAG_LOG".into(), paths.diag_log.display().to_string());
     if o.ephemeral {
         env.insert("SNAPSHOT".into(), "1".into());
     }
@@ -550,8 +711,160 @@ pub fn active_for(state_root: &Path, instance_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-pub fn start(req: StartRequest) -> Result<Record> {
+/// Remove reservations that expired unused. Each is decided again under its
+/// record lock, so one that `start` is taking up at this moment is left alone.
+pub fn sweep_reservations(state_root: &Path) -> Vec<String> {
+    let mut removed = Vec::new();
+    let now = unix_now();
+    for r in list_records(state_root) {
+        if r.state != SessionState::Reserved || r.reservation.as_ref().is_none_or(|v| v.expires_unix > now) {
+            continue;
+        }
+        let Ok(lock) = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&r.paths.lock)
+        else {
+            continue;
+        };
+        if flock(&lock, libc::LOCK_EX).is_err() {
+            continue;
+        }
+        if let Ok(cur) = read_record(&r.paths.dir)
+            && cur.state == SessionState::Reserved
+            && cur.reservation.as_ref().is_some_and(|v| v.expires_unix <= now)
+            && fs::remove_dir_all(&r.paths.dir).is_ok()
+        {
+            removed.push(r.id.clone());
+        }
+    }
+    removed
+}
+
+/// Reserve a session ID for an instance before anything launches, so a caller
+/// holds a handle to stop, inspect or collect from whatever happens next. A
+/// reservation locks nothing; `start --session` takes the instance lock.
+pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
+    instance::check_name(instance)?;
+    let dir = repo.instances_dir().join(instance);
+    if !dir.join("instance.env").is_file() {
+        return Err(Error::invalid(
+            "instance_not_found",
+            format!("no instance {instance} under {}", repo.instances_dir().display()),
+        ));
+    }
+    let state = state_root(repo);
+    sweep_reservations(&state);
     let id = new_id()?;
+    let paths = Paths::new(&state, &runtime_root(), &id);
+    private_dir(&state)?;
+    private_dir(&paths.dir)?;
+    let now_s = now();
+    let expires_unix = unix_now() + ttl.as_secs();
+    let mut record = Record {
+        record_version: RECORD_VERSION,
+        id: id.clone(),
+        instance: instance.to_string(),
+        instance_dir: std::path::absolute(&dir).unwrap_or(dir),
+        repo_root: repo.root.clone(),
+        state: SessionState::Reserved,
+        created_at: now_s.clone(),
+        updated_at: now_s,
+        host: json!({ "hostname": hostname() }),
+        options: StartOptions::default(),
+        session_env: BTreeMap::new(),
+        summary: Value::Null,
+        endpoints: Value::Null,
+        paths: paths.clone(),
+        launch: Value::Null,
+        supervisor: None,
+        qemu: None,
+        accel_actual: None,
+        qemu_version: None,
+        stop_requested_at: None,
+        exit: None,
+        failure: None,
+        events: Vec::new(),
+        reservation: Some(Reservation {
+            expires_at: rfc3339(Duration::from_secs(expires_unix)),
+            expires_unix,
+        }),
+        lease: None,
+        access: None,
+        boots: Vec::new(),
+        engines: Vec::new(),
+        resets: 0,
+        guest_shutdown: None,
+    };
+    record.event("reserved");
+    write_atomic(
+        &paths.record,
+        &serde_json::to_vec_pretty(&record).expect("records serialize"),
+    )?;
+    Ok(record)
+}
+
+/// The reservation `start --session` takes up, or why it cannot.
+fn reservation_for_start(repo: &Repo, id: &str, instance: Option<&str>) -> Result<Record> {
+    sweep_reservations(&state_root(repo));
+    let r = find(repo, id)?;
+    if r.stop_requested_at.is_some() || r.state != SessionState::Reserved {
+        return Err(Error::conflict(
+            if r.stop_requested_at.is_some() {
+                "session_stopped"
+            } else {
+                "session_already_started"
+            },
+            format!(
+                "session {id} is {:?}{}; reserve a new one",
+                effective_state(&r),
+                if r.stop_requested_at.is_some() {
+                    " and was stopped"
+                } else {
+                    ""
+                }
+            ),
+        )
+        .with_details(json!({ "session": id })));
+    }
+    if r.reservation.as_ref().is_some_and(|v| v.expires_unix <= unix_now()) {
+        return Err(Error::conflict(
+            "reservation_expired",
+            format!("reservation {id} expired unused"),
+        ));
+    }
+    if let Some(name) = instance
+        && name != r.instance
+    {
+        return Err(Error::invalid(
+            "reservation_mismatch",
+            format!("session {id} was reserved for {}, not {name}", r.instance),
+        ));
+    }
+    Ok(r)
+}
+
+pub fn start(req: StartRequest) -> Result<Record> {
+    let reserved = match &req.session {
+        Some(id) => Some(reservation_for_start(req.repo, id, req.instance)?),
+        None => None,
+    };
+    let instance_name = match (&reserved, req.instance) {
+        (Some(r), _) => r.instance.clone(),
+        (None, Some(n)) => n.to_string(),
+        (None, None) => {
+            return Err(Error::invalid(
+                "invalid_arguments",
+                "name an instance or pass --session with a reservation",
+            ));
+        }
+    };
+    let id = match &reserved {
+        Some(r) => r.id.clone(),
+        None => new_id()?,
+    };
     let state = state_root(req.repo);
     let paths = Paths::new(&state, &runtime_root(), &id);
     let env = session_env(&paths, &id, &req.options);
@@ -570,7 +883,7 @@ pub fn start(req: StartRequest) -> Result<Record> {
             e
         },
     };
-    let report = instance::inspect(req.repo, req.registry, req.instance, &launch_req, req.host)?;
+    let report = instance::inspect(req.repo, req.registry, &instance_name, &launch_req, req.host)?;
     if !report.launchable_here {
         let reasons: Vec<&str> = report
             .problems
@@ -580,7 +893,7 @@ pub fn start(req: StartRequest) -> Result<Record> {
             .collect();
         return Err(Error::invalid(
             "instance_not_launchable",
-            format!("{} cannot start: {}", req.instance, reasons.join("; ")),
+            format!("{instance_name} cannot start: {}", reasons.join("; ")),
         )
         .with_details(
             json!({ "state": report.state, "problems": report.problems, "launch_problems": report.launch.problems }),
@@ -697,10 +1010,18 @@ pub fn start(req: StartRequest) -> Result<Record> {
         })
     };
     let now = now();
+    let lease = req.options.lease.map(|secs| {
+        let expires_unix = unix_now() + secs;
+        Lease {
+            seconds: secs,
+            expires_at: rfc3339(Duration::from_secs(expires_unix)),
+            expires_unix,
+        }
+    });
     let mut record = Record {
         record_version: RECORD_VERSION,
         id: id.clone(),
-        instance: req.instance.to_string(),
+        instance: instance_name.clone(),
         instance_dir: report.directory.clone(),
         repo_root: req.repo.root.clone(),
         state: SessionState::Starting,
@@ -736,12 +1057,69 @@ pub fn start(req: StartRequest) -> Result<Record> {
         exit: None,
         failure: None,
         events: Vec::new(),
+        reservation: None,
+        lease,
+        access: None,
+        boots: Vec::new(),
+        engines: Vec::new(),
+        resets: 0,
+        guest_shutdown: None,
     };
     record.event(format!("created; lock {}", lock.path.display()));
-    write_atomic(
-        &paths.record,
-        &serde_json::to_vec_pretty(&record).expect("records serialize"),
-    )?;
+    if let Some(l) = &record.lease {
+        record.event(format!("lease {} s, until {}", l.seconds, l.expires_at));
+    }
+    if reserved.is_some() {
+        // Take the reservation up under its record lock: a stop that got there
+        // first wins, and this start is refused with the instance released.
+        let mut refused = None;
+        let mut expired = false;
+        let taken = update(&paths, |r| {
+            if r.state != SessionState::Reserved || r.stop_requested_at.is_some() {
+                refused = Some(effective_state(r));
+                return;
+            }
+            // It may have expired while the launch was being checked.
+            if r.reservation.as_ref().is_some_and(|v| v.expires_unix <= unix_now()) {
+                expired = true;
+                refused = Some(SessionState::Reserved);
+                return;
+            }
+            let mut events = std::mem::take(&mut r.events);
+            events.append(&mut record.events);
+            record.events = events;
+            record.created_at = r.created_at.clone();
+            record.reservation = r.reservation.clone();
+            *r = record.clone();
+        });
+        if let Err(e) = taken {
+            // Swept between the check and now: take back the directories this
+            // start made for a record that is gone.
+            if !paths.record.exists() {
+                remove_runtime(&paths, &id);
+                let _ = fs::remove_dir_all(&paths.dir);
+            }
+            return Err(e);
+        }
+        if let Some(st) = refused {
+            remove_runtime(&paths, &id);
+            let _ = fs::remove_dir_all(&paths.tmp);
+            return Err(if expired {
+                Error::conflict("reservation_expired", format!("reservation {id} expired unused"))
+            } else {
+                Error::conflict(
+                    "session_stopped",
+                    format!("session {id} was stopped before it started ({st:?})"),
+                )
+            }
+            .with_details(json!({ "session": id })));
+        }
+    } else {
+        write_atomic(
+            &paths.record,
+            &serde_json::to_vec_pretty(&record).expect("records serialize"),
+        )?;
+    }
 
     let fd = lock.into_raw_fd();
     let mut cmd = Command::new(&req.program);
@@ -930,6 +1308,175 @@ fn qmp_up(paths: &Paths, pid: i32) -> Option<(String, Option<String>, Option<Str
     ))
 }
 
+/// Quit QEMU for an expired lease: power-off first, though Engine OS ignores
+/// it, then QMP quit, then SIGKILL, a few seconds each.
+fn end_qemu(child: &mut Child, events: Option<&mut Qmp>, paths: &Paths) {
+    let gone = |child: &mut Child, secs: u64| {
+        let until = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < until {
+            if child.try_wait().ok().flatten().is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    };
+    let mut own = match events {
+        Some(_) => None,
+        None => Qmp::connect(&paths.qmp, Duration::from_secs(2)).ok(),
+    };
+    let q = events.or(own.as_mut());
+    if let Some(q) = q {
+        let _ = q.execute("system_powerdown", None);
+        if gone(child, 5) {
+            return;
+        }
+        let _ = q.execute("quit", None);
+        if gone(child, 5) {
+            return;
+        }
+    }
+    let _ = child.kill();
+}
+
+/// Keep a QMP event: every one goes to the events log with the host's time;
+/// shutdowns and resets also go in the record.
+fn on_qmp_event(paths: &Paths, ev: &Value) {
+    let line =
+        json!({ "host_time": now(), "event": ev["event"], "data": ev.get("data"), "timestamp": ev.get("timestamp") });
+    if let Ok(mut f) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .open(&paths.events_log)
+    {
+        let _ = writeln!(f, "{line}");
+    }
+    let reason = ev["data"]["reason"].as_str().unwrap_or("unknown").to_string();
+    match ev["event"].as_str() {
+        Some("SHUTDOWN") => {
+            let _ = update(paths, |r| {
+                r.guest_shutdown = Some(json!({ "at": now(), "data": ev.get("data") }));
+                r.event(format!("QMP SHUTDOWN ({reason})"));
+            });
+        }
+        Some("RESET") => {
+            let _ = update(paths, |r| {
+                r.resets += 1;
+                r.event(format!("QMP RESET ({reason})"));
+            });
+        }
+        Some(e @ ("POWERDOWN" | "GUEST_PANICKED" | "GUEST_CRASHLOADED")) => {
+            let e = e.to_string();
+            let _ = update(paths, |r| r.event(format!("QMP {e}")));
+        }
+        _ => {}
+    }
+}
+
+/// The guest journal, followed over SSH into the session directory so it
+/// outlives snapshot disks and the VM. Restarted after a reboot or a dropped
+/// connection, from the last cursor when the boot is the same one.
+struct Follower {
+    child: Option<Child>,
+    reader: Option<std::thread::JoinHandle<()>>,
+    /// The boot (as journald writes it, without dashes) and cursor last seen.
+    last: std::sync::Arc<std::sync::Mutex<(String, String)>>,
+    written: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    next_try: Instant,
+}
+
+/// Engine logs at debug level; past this the stream stops growing.
+const JOURNAL_CAP: u64 = 512 << 20;
+
+impl Follower {
+    fn new() -> Follower {
+        Follower {
+            child: None,
+            reader: None,
+            last: Default::default(),
+            written: Default::default(),
+            next_try: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self, paths: &Paths, r: &Record) {
+        use std::sync::atomic::Ordering;
+        if let Some(c) = &mut self.child {
+            if matches!(c.try_wait(), Ok(None)) {
+                return;
+            }
+            self.child = None;
+            if let Some(t) = self.reader.take() {
+                let _ = t.join();
+            }
+            self.next_try = Instant::now() + Duration::from_secs(3);
+        }
+        if Instant::now() < self.next_try || self.written.load(Ordering::Relaxed) >= JOURNAL_CAP {
+            return;
+        }
+        self.next_try = Instant::now() + Duration::from_secs(3);
+        if r.access.as_ref().is_none_or(|a| a.journal != "ssh") {
+            return;
+        }
+        let Ok(target) = crate::guest::SshTarget::from_record(r) else {
+            return;
+        };
+        let (boot, cursor) = self.last.lock().map(|g| g.clone()).unwrap_or_default();
+        let all = "exec journalctl -b 0 -o json --no-pager -n all -f";
+        let remote = if cursor.is_empty() {
+            all.to_string()
+        } else {
+            format!(
+                "b=$(tr -d - < /proc/sys/kernel/random/boot_id); if [ \"$b\" = {} ]; then exec journalctl -b 0 -o json --no-pager -f --after-cursor={}; else {all}; fi",
+                crate::guest::shell_quote(&boot),
+                crate::guest::shell_quote(&cursor)
+            )
+        };
+        let mut cmd = target.command(10, &remote);
+        cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+        let Ok(mut child) = cmd.spawn() else { return };
+        let out = child.stdout.take().expect("piped");
+        // The same file the diagnostics port writes, which this only follows
+        // into when the guest has no port, so the copy back at exit keeps it.
+        let (last, written, file) = (self.last.clone(), self.written.clone(), paths.diag_log.clone());
+        self.reader = Some(std::thread::spawn(move || {
+            use std::io::BufRead;
+            let Ok(mut f) = OpenOptions::new().create(true).append(true).mode(0o600).open(&file) else {
+                return;
+            };
+            let mut r = std::io::BufReader::new(out);
+            let mut line = Vec::new();
+            while r.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
+                if written.load(Ordering::Relaxed) >= JOURNAL_CAP {
+                    break;
+                }
+                if line.ends_with(b"\n") && f.write_all(&line).is_ok() {
+                    written.fetch_add(line.len() as u64, Ordering::Relaxed);
+                    if let Ok(v) = serde_json::from_slice::<Value>(&line)
+                        && let (Some(b), Some(c)) = (v["_BOOT_ID"].as_str(), v["__CURSOR"].as_str())
+                        && let Ok(mut g) = last.lock()
+                    {
+                        *g = (b.to_string(), c.to_string());
+                    }
+                }
+                line.clear();
+            }
+        }));
+        self.child = Some(child);
+    }
+
+    fn stop(&mut self) {
+        if let Some(c) = &mut self.child {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        if let Some(t) = self.reader.take() {
+            let _ = t.join();
+        }
+    }
+}
+
 /// The detached half of `start`: runs the launcher, records what started and
 /// how it ended, then releases the instance by exiting.
 pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
@@ -1038,16 +1585,58 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(record.options.start_timeout.max(5));
     let mut stop_sent = false;
     let mut running = false;
+    let mut lease_fired = false;
+    let mut events: Option<Qmp> = None;
+    let mut events_retry = Instant::now();
+    let mut follower = Follower::new();
+    // From here on QEMU runs, so nothing may end this loop but QEMU's exit: a
+    // record that cannot be read or written (a full disk, say) is logged and
+    // worked around, never a reason to leave QEMU holding the instance. The
+    // lease deadline is taken once, so a record that cannot be read later
+    // cannot postpone it, and QEMU is only ever signalled through the child
+    // this process owns, never through a PID read back from the record.
+    let lease_at = record.lease.as_ref().map(|l| l.expires_unix);
+    let mut current = record.clone();
     let status = loop {
         if let Ok(Some(status)) = child.try_wait() {
             break status;
         }
-        let current = read_record(&paths.dir)?;
+        match read_record(&paths.dir) {
+            Ok(r) => current = r,
+            Err(e) => log(&paths, &format!("reading the record: {}", e.message)),
+        }
+        // The lease is the supervisor's to enforce, so it holds whatever happened
+        // to the client that set it.
+        if !lease_fired && lease_at.is_some_and(|at| unix_now() >= at) {
+            lease_fired = true;
+            log(&paths, "lease expired");
+            let _ = update(&paths, |r| {
+                r.stop_requested_at.get_or_insert_with(now);
+                if r.failure.is_none() {
+                    r.failure = Some(Failure {
+                        code: "lease_expired".into(),
+                        message: format!(
+                            "the {} s lease ran out and the supervisor stopped the VM",
+                            r.lease.as_ref().map_or(0, |l| l.seconds)
+                        ),
+                    });
+                }
+                if r.state == SessionState::Running {
+                    r.state = SessionState::Stopping;
+                }
+                r.event("lease expired; stopping");
+            });
+            if running {
+                end_qemu(&mut child, events.as_mut(), &paths);
+            } else {
+                let _ = child.kill();
+            }
+            continue;
+        }
         if current.stop_requested_at.is_some() && !running && !stop_sent {
             // A stop while starting: nothing is up to power down cleanly.
-            if let Some(q) = &current.qemu {
-                process::signal(q, libc::SIGTERM);
-            }
+            // SAFETY: the child is unreaped, so its PID is still its own.
+            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
             stop_sent = true;
         }
         if !running && let Some((status, accel, version)) = qmp_up(&paths, pid) {
@@ -1061,7 +1650,7 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
                 .cloned();
             // A required accelerator that is missing is a failure from the first
             // moment the record says anything about QEMU being up.
-            update(&paths, |r| {
+            let _ = update(&paths, |r| {
                 if let Some(q) = exe_now.clone() {
                     r.qemu = Some(q);
                 }
@@ -1083,7 +1672,7 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
                     "QMP up, guest {status}, accelerator {}",
                     accel.as_deref().unwrap_or("unknown")
                 ));
-            })?;
+            });
             log(&paths, &format!("QMP up ({status}), accel {accel:?}"));
             if mismatch.is_some() {
                 if let Ok(mut q) = Qmp::connect(&paths.qmp, Duration::from_secs(2)) {
@@ -1093,34 +1682,48 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
                 while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(50));
                 }
-                if let Some(q) = &exe_now {
-                    process::signal(q, libc::SIGKILL);
-                }
+                let _ = child.kill();
             }
             continue;
         }
         if !running && Instant::now() >= deadline {
-            if let Some(q) = &current.qemu {
-                process::signal(q, libc::SIGKILL);
-            }
-            update(&paths, |r| {
+            let _ = child.kill();
+            let _ = update(&paths, |r| {
                 r.failure = Some(Failure {
                     code: "start_timeout".into(),
                     message: format!("QMP did not come up within {} s", r.options.start_timeout),
                 });
-            })?;
+            });
             break child
                 .wait()
                 .map_err(|e| Error::internal("wait_failed", e.to_string()))?;
         }
         if running {
-            // Nothing else to watch until QEMU exits.
-            break child
-                .wait()
-                .map_err(|e| Error::internal("wait_failed", e.to_string()))?;
+            // Follow QMP events on the second monitor, so the first stays free
+            // for stop, inspect and screenshots, and the guest journal once
+            // access is prepared, until QEMU exits.
+            if events.is_none() && Instant::now() >= events_retry {
+                events = Qmp::connect(&paths.qmp_events, Duration::from_secs(2)).ok();
+                events_retry = Instant::now() + Duration::from_secs(2);
+            }
+            match events.as_mut().map(|q| q.next_event(Duration::from_millis(250))) {
+                Some(Ok(Some(ev))) => on_qmp_event(&paths, &ev),
+                Some(Ok(None)) => {}
+                Some(Err(_)) => events = None,
+                None => std::thread::sleep(Duration::from_millis(250)),
+            }
+            follower.tick(&paths, &current);
+            continue;
         }
         std::thread::sleep(Duration::from_millis(100));
     };
+    follower.stop();
+    // Events QEMU sent on its way out.
+    if let Some(q) = events.as_mut() {
+        while let Ok(Some(ev)) = q.next_event(Duration::from_millis(50)) {
+            on_qmp_event(&paths, &ev);
+        }
+    }
     log(&paths, &format!("launcher exited: {status}"));
     let tail = fs::read_to_string(&paths.launcher_log)
         .map(|s| {
@@ -1136,6 +1739,9 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
         .unwrap_or_default();
     if paths.serial_log.starts_with(&paths.runtime) {
         let _ = fs::copy(&paths.serial_log, paths.dir.join("serial.log"));
+    }
+    if paths.diag_log.starts_with(&paths.runtime) {
+        let _ = fs::copy(&paths.diag_log, &paths.journal_stream);
     }
     update(&paths, |r| {
         let after_stop = r.stop_requested_at.is_some();
@@ -1176,11 +1782,15 @@ pub fn effective_state(r: &Record) -> SessionState {
         // it stays reachable by stop.
         return if qemu { SessionState::Stopping } else { r.state };
     }
+    if r.state == SessionState::Reserved && r.supervisor.is_none() && r.qemu.is_none() {
+        return SessionState::Reserved;
+    }
     let sup = r.supervisor.as_ref().is_some_and(process::alive);
     if sup || qemu {
         r.state
-    } else if r.supervisor.is_none() && r.qemu.is_none() && age_secs(&r.created_at) < 10 {
-        // Created, supervisor not yet recorded.
+    } else if r.supervisor.is_none() && r.qemu.is_none() && age_secs(&r.updated_at) < 10 {
+        // Created, or taken up from a reservation that may be much older, and
+        // the supervisor not yet recorded. Nothing else writes the record then.
         r.state
     } else {
         SessionState::Lost
@@ -1428,6 +2038,7 @@ pub fn stop(repo: &Repo, id: &str, timeout: Duration, force: bool) -> Result<(Re
 /// is decided again under the record's lock, so a session that has just written
 /// its own exit keeps it.
 pub fn prune(repo: &Repo, remove: bool) -> Result<Value> {
+    let expired = sweep_reservations(&state_root(repo));
     let mut lost = Vec::new();
     let mut removed = Vec::new();
     for r in list_records(&state_root(repo)) {
@@ -1453,7 +2064,7 @@ pub fn prune(repo: &Repo, remove: bool) -> Result<Value> {
             removed.push(r.id.clone());
         }
     }
-    Ok(json!({ "lost": lost, "removed": removed }))
+    Ok(json!({ "lost": lost, "removed": removed, "expired_reservations": expired }))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1532,6 +2143,12 @@ mod tests {
         assert_eq!(t.len(), 24);
         assert!(age_secs(&t) < 5);
         assert!(age_secs("2026-01-01T00:00:00.000Z") > 0);
+        assert_eq!(parse_duration("15m").unwrap().as_secs(), 900);
+        assert_eq!(parse_duration("1h30m").unwrap().as_secs(), 5400);
+        assert_eq!(parse_duration("45").unwrap().as_secs(), 45);
+        for bad in ["", "m", "5x", "10m5", "-3s"] {
+            assert!(parse_duration(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

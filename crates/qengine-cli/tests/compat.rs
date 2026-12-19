@@ -116,9 +116,11 @@ const CASES: &[Case] = &[
         env: &[
             ("LISTEN_ADDR", "127.0.0.1"),
             ("QMP_SOCKET", "/tmp/qe-x/qmp.sock"),
+            ("QMP_EVENT_SOCKET", "/tmp/qe-x/events.sock"),
             ("SERIAL_SOCKET", "/tmp/qe-x/serial.sock"),
             ("SERIAL_LOG", "/tmp/qe-x/serial.log"),
             ("SNAPSHOT", "1"),
+            ("DIAG_LOG", "/tmp/qe-x/journal-stream.jsonl"),
             ("HOSTFWD", "tcp:127.0.0.1:8086-:80 udp:127.0.0.1:5000-10.0.2.15:5001"),
         ],
     },
@@ -152,6 +154,26 @@ const CASES: &[Case] = &[
         fixture: "modern-arm64",
         args: &[],
         env: &[("QMP_SOCKET", "relative.sock")],
+    },
+    Case {
+        fixture: "jp22-multihead",
+        args: &[],
+        env: &[("QMP_EVENT_SOCKET", "/tmp/qe-y/events.sock")],
+    },
+    Case {
+        fixture: "legacy-engine-armhf",
+        args: &[],
+        env: &[("DIAG_LOG", "/tmp/qe-z/diag.jsonl"), ("SNAPSHOT", "1")],
+    },
+    Case {
+        fixture: "modern-arm64",
+        args: &[],
+        env: &[("DIAG_LOG", "relative/diag.log")],
+    },
+    Case {
+        fixture: "modern-arm64",
+        args: &[],
+        env: &[("QMP_SOCKET", "/tmp/q.sock"), ("QMP_EVENT_SOCKET", "/tmp/e,v.sock")],
     },
     Case {
         fixture: "modern-arm64",

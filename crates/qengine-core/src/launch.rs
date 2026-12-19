@@ -74,6 +74,7 @@ pub const LAUNCH_KEYS: &[&str] = &[
     "CPU",
     "DATA_IMG",
     "DEVICE",
+    "DIAG_LOG",
     "DISPLAY_MODE",
     "ENGINE_VNC_PORT",
     "GPU_MAX_OUTPUTS",
@@ -86,6 +87,7 @@ pub const LAUNCH_KEYS: &[&str] = &[
     "QEMU_AUDIO",
     "QEMU_BIN",
     "QEMU_EXTRA_ARGS",
+    "QMP_EVENT_SOCKET",
     "QMP_SOCKET",
     "RENDERNODE",
     "ROOTFS_IMG",
@@ -104,9 +106,11 @@ pub const LAUNCH_KEYS: &[&str] = &[
 /// Keys a session sets, which instance.env must not also set: the file is
 /// sourced after the environment is inherited, so its value would win.
 pub const SESSION_KEYS: &[&str] = &[
+    "DIAG_LOG",
     "HOSTFWD",
     "LISTEN_ADDR",
     "QENGINE_SESSION",
+    "QMP_EVENT_SOCKET",
     "QMP_SOCKET",
     "SERIAL_LOG",
     "SERIAL_SOCKET",
@@ -1232,6 +1236,25 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
             loopback: true,
         });
     }
+    if let Some(q) = input("QMP_EVENT_SOCKET") {
+        if !qemu_option_path_ok(&q.value) || q.value.len() > MAX_SOCKET_PATH {
+            problems.push(note(
+                "invalid_socket_path",
+                format!(
+                    "QMP_EVENT_SOCKET must be an absolute path under {MAX_SOCKET_PATH} bytes without commas or spaces: {}",
+                    q.value
+                ),
+            ));
+        }
+        session_args.push("-qmp".to_string());
+        session_args.push(format!("unix:{},server=on,wait=off", q.value));
+        listeners.push(Listener {
+            kind: "qmp_events",
+            address: q.value.clone(),
+            port: None,
+            loopback: true,
+        });
+    }
     if let Some(s) = &serial_socket {
         let log = input("SERIAL_LOG").map(|v| v.value);
         for p in std::iter::once(s).chain(log.iter()) {
@@ -1264,6 +1287,25 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     let snapshot = input("SNAPSHOT").is_some_and(|v| v.value == "1");
     if snapshot {
         session_args.push("-snapshot".into());
+    }
+    if let Some(d) = input("DIAG_LOG") {
+        if !qemu_option_path_ok(&d.value) {
+            problems.push(note(
+                "invalid_socket_path",
+                format!(
+                    "DIAG_LOG must be an absolute path without commas or spaces: {}",
+                    d.value
+                ),
+            ));
+        }
+        session_args.extend([
+            "-device".to_string(),
+            "virtio-serial-device".to_string(),
+            "-chardev".to_string(),
+            format!("file,id=diag,path={},append=on", d.value),
+            "-device".to_string(),
+            "virtserialport,chardev=diag,name=org.qengine.diag".to_string(),
+        ]);
     }
 
     // Audio.

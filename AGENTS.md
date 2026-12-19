@@ -61,6 +61,7 @@ update .img  ->  new_instance.sh  ->  build/instances/<name>/  ->  run_instance.
 | `scripts/vm/` | Run inside a guest, as root, to start Engine by hand |
 | `shims/` | `LD_PRELOAD` shims and helpers in C, with SoC-specific ones under `rk3288/` and `rk3588/` |
 | `crates/` | The `qengine` CLI in Rust: `qengine-core` reads instances and runs sessions, `qengine-cli` is the command |
+| `python/` | A client for the `qengine` CLI, run with `uv`, and the first boot trial written with it |
 | `scripts/build_scripts/registry/` | Device families and products as pipe-separated rows, read by `new_instance.sh` and the CLI |
 
 Engine itself is never patched. Everything QEngine changes is done around it: shims preloaded into it, files written into the rootfs at build time, and a devicetree served by `dtshim`. MONTERO follows the same rule, a mod carries only its own QML and never a copy of Engine's. Firmware, rootfs images and anything extracted from them are inMusic's and are never committed.

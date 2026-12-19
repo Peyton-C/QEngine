@@ -45,7 +45,7 @@ ssh-keygen -q -t ed25519 -N '' -f /run/qengine_hostkey
 /usr/sbin/sshd -h /run/qengine_hostkey -o AuthorizedKeysFile=/run/qengine_authorized_keys
 ```
 
-Everything under `/run` is gone after a reboot. If your agent holds several keys, connect with `-o IdentitiesOnly=yes -i` and the matching key, or the guest refuses you after the first few attempts.
+For a session started with `qengine start`, `qengine access prepare ID` does all of this from the session's console with a key of its own, and `qengine exec ID -- ...` runs commands over it; see [CLI](CLI.md). Everything under `/run` is gone after a reboot. If your agent holds several keys, connect with `-o IdentitiesOnly=yes -i` and the matching key, or the guest refuses you after the first few attempts.
 
 ## Files
 Create a transfer directory on the build host and copy your file there:

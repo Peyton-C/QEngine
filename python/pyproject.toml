@@ -1,0 +1,13 @@
+[project]
+name = "qengine-client"
+version = "0.1.0"
+description = "Drives the qengine CLI from Python: argument arrays in, versioned JSON out"
+requires-python = ">=3.9"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["qengine_client"]

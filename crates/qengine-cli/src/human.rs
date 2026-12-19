@@ -124,7 +124,95 @@ pub fn print(env: &Envelope) {
             notes("warning", &r["warnings"]);
         }
         "instance.inspect" => instance(r),
+        "session.wait" if r.get("id").is_none() => {
+            if let Some(b) = r["boot_id"].as_str() {
+                println!("boot      {b}");
+            }
+            if let Some(p) = r["probe"].as_object() {
+                println!(
+                    "unit      {} {}/{}, {} restarts",
+                    p.get("unit").map(s).unwrap_or_default(),
+                    p.get("active_state").map(s).unwrap_or_default(),
+                    p.get("sub_state").map(s).unwrap_or_default(),
+                    p.get("n_restarts").map(s).unwrap_or_default()
+                );
+                for pr in p.get("procs").and_then(Value::as_array).into_iter().flatten() {
+                    println!("process   {} {}", s(&pr["pid"]), s(&pr["exe"]));
+                }
+            }
+            println!("waited    {} ms", s(&r["elapsed_ms"]));
+        }
+        "session.reserve" => println!("{}", s(&r["id"])),
         "session.start" | "session.stop" | "session.wait" | "session.inspect" => session(r),
+        "access.prepare" => println!(
+            "access    {}{}, journal over {}, boot {}, {} ms",
+            s(&r["method"]),
+            if r["started_sshd"] == Value::Bool(true) {
+                " (started the guest's sshd)"
+            } else {
+                " (already working)"
+            },
+            s(&r["journal"]),
+            s(&r["boot_id"]),
+            s(&r["elapsed_ms"])
+        ),
+        "access.probe" => {
+            println!(
+                "ssh       {}",
+                if r["ssh"]["accepted"] == Value::Bool(true) {
+                    format!("accepted, boot {}", s(&r["ssh"]["boot_id"]))
+                } else {
+                    format!("not accepted ({})", s(&r["ssh"]["reason"]))
+                }
+            );
+            println!(
+                "serial    {}",
+                if r["serial"]["connectable"] == Value::Bool(true) {
+                    "connectable"
+                } else {
+                    "not connectable"
+                }
+            );
+        }
+        "guest.exec" => {}
+        "session.health" => {
+            for o in r["observations"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<18} {:<12} {:<15} {}",
+                    s(&o["name"]),
+                    s(&o["status"]),
+                    s(&o["source"]),
+                    o["age_ms"].as_u64().map(|a| format!("{a} ms ago")).unwrap_or_default()
+                );
+            }
+            for p in r["observations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|o| o["detail"]["problems"].as_array())
+                .flatten()
+            {
+                println!("problem   {}", s(p));
+            }
+        }
+        "session.screenshot" => println!(
+            "{} {}x{} via {}, {:.0}% non-black",
+            s(&r["path"]),
+            s(&r["width"]),
+            s(&r["height"]),
+            s(&r["method"]),
+            r["stats"]["nonblack_fraction"].as_f64().unwrap_or(0.0) * 100.0
+        ),
+        "session.collect" => {
+            println!("out       {}", s(&r["out"]));
+            for i in r["items"].as_array().into_iter().flatten() {
+                println!("{:<9} {}", s(&i["status"]), s(&i["name"]));
+            }
+            for m in r["missing"].as_array().into_iter().flatten() {
+                println!("missing   {} ({})", s(&m["name"]), s(&m["reason"]));
+            }
+            println!("quit events {}", s(&r["quit_events"]));
+        }
         "session.list" => {
             for x in r["sessions"].as_array().into_iter().flatten() {
                 println!(
@@ -137,7 +225,10 @@ pub fn print(env: &Envelope) {
                 );
             }
         }
-        "session.prune" => println!("lost {}, removed {}", r["lost"], r["removed"]),
+        "session.prune" => println!(
+            "lost {}, removed {}, expired reservations {}",
+            r["lost"], r["removed"], r["expired_reservations"]
+        ),
         "session.supervise" => {}
         _ => println!("{}", serde_json::to_string_pretty(r).unwrap()),
     }
@@ -264,6 +355,20 @@ fn session(r: &Value) {
         s(&m["accel_planned"]),
         r["accel_actual"].as_str().unwrap_or("not yet")
     );
+    if let Some(l) = r["lease"].as_object() {
+        println!(
+            "lease     {} s, until {}",
+            l.get("seconds").map(s).unwrap_or_default(),
+            l.get("expires_at").map(s).unwrap_or_default()
+        );
+    }
+    if let Some(a) = r["access"].as_object() {
+        println!(
+            "access    {}, boot {}",
+            a.get("method").map(s).unwrap_or_default(),
+            a.get("boot_id").map(s).unwrap_or_default()
+        );
+    }
     let e = &r["endpoints"];
     for k in ["ssh", "vnc", "engine_vnc", "qmp", "serial"] {
         if !e[k].is_null() {

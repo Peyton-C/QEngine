@@ -20,9 +20,15 @@
 #                  every interface, as before; a session uses 127.0.0.1.
 #   HOSTFWD        extra forwards, space separated, as tcp:127.0.0.1:8086-:80
 #   QMP_SOCKET     unix socket for a QMP monitor
+#   QMP_EVENT_SOCKET  unix socket for a second QMP monitor. QEMU serves one
+#                  client per monitor, so whoever follows events holds this one
+#                  and leaves QMP_SOCKET free for commands
 #   SERIAL_SOCKET  unix socket for the serial console, replacing SERIAL, with
 #                  SERIAL_LOG as a file that records everything it carries
 #   SNAPSHOT=1     write nothing back to the disks; QEMU keeps changes in $TMPDIR
+#   DIAG_LOG       file QEMU appends whatever the guest writes to the virtio-serial
+#                  port org.qengine.diag. It needs no network, so a guest log sent
+#                  there survives the shutdown that takes the network down first
 #
 # This replaced seven near-identical launcher scripts. They differed only in the two
 # values above and in whether the display backend needed GL, and the copies had
@@ -131,6 +137,10 @@ if [ -n "${QMP_SOCKET:-}" ]; then
     _option_path QMP_SOCKET "$QMP_SOCKET"
     SESSION_ARGS="-qmp unix:$QMP_SOCKET,server=on,wait=off"
 fi
+if [ -n "${QMP_EVENT_SOCKET:-}" ]; then
+    _option_path QMP_EVENT_SOCKET "$QMP_EVENT_SOCKET"
+    SESSION_ARGS="$SESSION_ARGS -qmp unix:$QMP_EVENT_SOCKET,server=on,wait=off"
+fi
 if [ -n "${SERIAL_SOCKET:-}" ]; then
     _option_path SERIAL_SOCKET "$SERIAL_SOCKET"
     _chardev="socket,id=serial0,path=$SERIAL_SOCKET,server=on,wait=off"
@@ -143,6 +153,11 @@ if [ -n "${SERIAL_SOCKET:-}" ]; then
 fi
 if [ "${SNAPSHOT:-}" = 1 ]; then
     SESSION_ARGS="$SESSION_ARGS -snapshot"
+fi
+if [ -n "${DIAG_LOG:-}" ]; then
+    _option_path DIAG_LOG "$DIAG_LOG"
+    SESSION_ARGS="$SESSION_ARGS -device virtio-serial-device -chardev file,id=diag,path=$DIAG_LOG,append=on"
+    SESSION_ARGS="$SESSION_ARGS -device virtserialport,chardev=diag,name=org.qengine.diag"
 fi
 
 if [ "$NEEDS_GL" -eq 1 ]; then

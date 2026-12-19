@@ -1,0 +1,57 @@
+# Product registry, read by new_instance.sh and by the qengine CLI. One row per
+# product code QEngine can build an instance as, fields separated by '|':
+#
+#   code|family|arch|soc|signed|displays|name|image prefixes|booted
+#
+# family and arch name a row in families.txt. displays is the number of screens
+# Engine drives, which new_instance.sh records as GPU_MAX_OUTPUTS when above one.
+# Image prefixes are the update file names the product's own releases use,
+# comma separated, and only ever a hint: a file can be renamed. booted lists the
+# releases QEngine has booted as this code, the same ranges as the README's
+# device tables, or - for none recorded.
+#
+# Lines starting with # and blank lines are ignored.
+JC16|engine|armhf|RK3288|N|1|Denon DJ Prime 2|PRIME2|1.5.1-1.6.2,2.0.0,5.3.0
+JC11|engine|armhf|RK3288|N|1|Denon DJ Prime 4|PRIME4|1.3.2-1.6.2,2.0.0,2.4.0,3.4.0,4.0.0-4.3.0,5.3.0
+JC11S|engine|armhf|RK3288|Y|1|Denon DJ Prime 4+|PRIME4PLUS|5.0.4-5.3.0
+JP24|engine|arm64|RK3588|Y|1|Denon DJ Prime 4 G2|PRIME4G2|5.1.0-5.3.0
+JP11|engine|armhf|RK3288|N|1|Denon DJ Prime GO|PRIMEGO|1.5.1-1.6.2,2.0.0,4.3.0,5.0.4-5.3.0
+JP11S|engine|armhf|RK3288|Y|1|Denon DJ Prime GO+|PRIMEGOPLUS|4.3.4,5.3.0
+JP07|engine|armhf|RK3288|N|1|Denon DJ SC5000 Prime|SC5000|1.0.1-1.6.2,2.0.0,5.0.4-5.3.0
+JP08|engine|armhf|RK3288|N|1|Denon DJ SC5000M Prime|SC5000M|1.3.1-1.6.2,2.0.0,5.3.0
+JP13|engine|armhf|RK3288|N|1|Denon DJ SC6000 Prime|SC6000|1.5.1-1.6.2,2.0.0,5.0.4-5.3.0
+JP14|engine|armhf|RK3288|N|1|Denon DJ SC6000M Prime|SC6000M|1.5.1-1.6.2,2.0.0,5.3.0
+JP20|engine|armhf|RK3288|Y|1|Denon DJ SC Live 2|SCLIVE2|2.3.3,3.0.1,5.3.0
+JP21|engine|armhf|RK3288|Y|1|Denon DJ SC Live 4|SCLIVE4|3.0.1,4.3.4,5.3.0
+NH08|engine|armhf|RK3288|N|1|Numark Mixstream Pro|MIXSTREAMPRO|2.0.1-2.3.2,3.0.0,5.3.0
+NH08S|engine|armhf|RK3288|Y|1|Numark Mixstream Pro+|MIXSTREAMPROPLUS|2.4.0,3.0.1,5.3.0
+NH10|engine|armhf|RK3288|Y|1|Numark Mixstream Pro GO|MIXSTREAMPROGO|3.0.0-3.1.0,5.3.0
+RMZ2|engine|arm64|RK3588|Y|1|RANE SYSTEM ONE|SYSTEMONE|4.5.0-4.6.0,5.0.4-5.3.0
+JP22|engine|arm64|RK3588|Y|3|JP22||5.3.0
+ACV5|mpc|armhf|RK3288|3.x only|1|MPC X|MPC-|2.7.0,2.9.1,2.11.7,3.9.1-3.10.0
+ACV5S|mpc|armhf|RK3288|3.x only|1|MPC X SE|MPC-|3.9.1-3.10.0
+ACVC|mpc|arm64|RK3588|Y|1|MPC XL|MPC-|3.10.0
+ACV8|mpc|armhf|RK3288|3.x only|1|MPC Live|MPC-|3.9.1-3.10.0
+ACVB|mpc|armhf|RK3288|3.x only|1|MPC Live Mk 2|MPC-|3.9.1-3.10.0
+ACVG|mpc|arm64|RK3588|Y|1|MPC Live III|MPC-|3.10.0
+ACVA|mpc|armhf|RK3288|3.x only|1|MPC One|MPC-|3.9.1-3.10.0
+ACVA2|mpc|armhf|RK3288|3.x only|1|MPC One+|MPC-|3.9.1-3.10.0
+ACVA3|mpc|arm64|RK3588|Y|1|MPC One (Gen 2)|MPC-|3.10.0
+ACVM|mpc|armhf|RK3288|3.x only|1|MPC Key 61|MPC-|3.9.1-3.10.0
+ACVM2|mpc|arm64|RK3588|Y|1|MPC Key 61 (Gen 2)|MPC-|3.10.0
+ACVR|mpc|armhf|RK3288|3.x only|1|MPC Key 37|MPC-|3.9.1-3.10.0
+ACVR2|mpc|arm64|RK3588|Y|1|MPC Key 37 (Gen 2)|MPC-|3.10.0
+ADA2|mpc|armhf|RK3288|?|1|Force|Force-|3.10.0
+ADA2S|mpc|arm64|RK3588|Y|1|Force (Gen 2)|Force-|3.10.0
+AC50|mpc-sample|arm64|RK3566|?|1|Akai MPC Sample|MPC Sample|1.3.0
+LDMD|drummodule|armhf|RK3288|?|1|Alesis Prime Drum Module|drummodule|1.5.2.3
+LDMF|drummodule|armhf|RK3288|?|1|Alesis Core Drum Module|drummodule|1.5.2.3
+HG06|headrush|armhf|RK3288|?|1|HeadRush Prime|HeadRush Prime|4.1.1,5.0.0,5.0.1,5.1.0,5.2.0
+HG12|headrush|armhf|RK3288|?|1|HeadRush Flex Prime|HeadRush Flex Prime|4.1.1,5.0.0,5.0.1,5.1.0,5.2.0
+HV01|headrush|armhf|RK3288|?|1|HeadRush Core|HeadRush Core|4.1.1,5.0.0,5.0.1,5.1.0,5.2.0
+HV03|headrush|arm64|RK3566|?|1|HeadRush VX5|HeadRush-VX5|1.2.2,1.3.1
+HG08|headrush|armhf|RK3288|?|1|Sheeran Looper X|Sheeran Looper X|1.0.2
+MG01|headrush|armhf|RK3288|?|1|HeadRush Pedalboard|HeadRush Pedalboard|2.7
+HG02|headrush|armhf|RK3288|?|1|HeadRush Gigboard|HeadRush Gigboard|2.7
+HG04|headrush|armhf|RK3288|?|1|HeadRush MX5|HeadRush MX5|2.7
+HG03|headrush|armhf|RK3288|?|1|HeadRush Looperboard|HeadRush Looperboard|2.0.5

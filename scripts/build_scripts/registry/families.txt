@@ -1,0 +1,25 @@
+# Device family registry, read by new_instance.sh and by the qengine CLI.
+# One row per family and architecture, fields separated by '|':
+#
+#   family|arch|rootfs markers|rootfs builder|disk layout|data image|extra disk|default product
+#
+# Markers are paths that must all exist in the built rootfs, space separated. A
+# comma separates alternatives for one marker: Engine 1.2.0 installs under
+# /usr/JP07, later firmware under /usr/Engine. Rows are tried in order, so a
+# family whose markers are a superset of another's goes first.
+#
+# The extra disk is a third drive beside /data, as <make_disk.sh family>:<image>,
+# or - for none. The default product is the code the builder picks when none is
+# given and it finds nothing more specific in the rootfs: the armv7 builder reads
+# Legacy Engine's and HeadRush's own codes from the image first.
+#
+# Lines starting with # and blank lines are ignored. No other syntax, so the file
+# stays readable from Bash and Rust alike.
+engine|arm64|/usr/Engine|build_arm64_rootfs.sh|engine|data_disk.img|-|RMZ2
+engine|armhf|/usr/Engine,/usr/JP07/JP07|build_armv7_engine_rootfs.sh|mpc|emmc.img|-|JP07
+mpc-sample|arm64|/usr/bin/launch-ac50|build_mpc_rootfs.sh|engine|data_disk.img|-|AC50
+mpc|arm64|/usr/bin/MPC|build_mpc_rootfs.sh|engine|data_disk.img|-|ACVA3
+mpc|armhf|/usr/bin/MPC|build_mpc_rootfs.sh|mpc|emmc.img|-|ACV5
+drummodule|armhf|/usr/bin/DrumModule|build_mpc_rootfs.sh|mpc|emmc.img|internal-sd:sdcard.img|LDMD
+headrush|arm64|/usr/bin/HV03|build_mpc_rootfs.sh|engine|data_disk.img|-|HV03
+headrush|armhf|/usr/Evil,/usr/Looper/Looper|build_armv7_engine_rootfs.sh|mpc|emmc.img|-|HG06

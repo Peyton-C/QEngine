@@ -121,16 +121,14 @@ case "$(uname -s)" in
     *)      DISPLAY_MODE="sdl-gl" ;;
 esac
 
-# Device family registry. One row per family/architecture combination:
-#
-#   <family>|<arch>|<rootfs markers>|<rootfs builder>|<disk layout>|<data image name>|<extra disk>
-#
-# The markers are paths that must ALL exist in the built rootfs for the row to
-# match, space separated, so a family that needs more than one piece of evidence
-# just lists more. Rows are tried in order, which lets a future family whose
-# markers are a superset of another's be listed first and win. Adding a device
-# family or a new architecture for one means adding a row; none of the logic below
-# changes.
+# Device family registry, one row per family/architecture combination, kept in
+# registry/families.txt so the qengine CLI reads the same rows; the file header
+# documents the columns. The markers are paths that must ALL exist in the built
+# rootfs for the row to match, so a family that needs more than one piece of
+# evidence just lists more. Rows are tried in order, which lets a future family
+# whose markers are a superset of another's be listed first and win. Adding a
+# device family or a new architecture for one means adding a row; none of the
+# logic below changes.
 #
 # The markers are what the family actually is, not a guess from the filename or the
 # product code: /usr/Engine is the Engine install tree, /usr/bin/MPC is the MPC
@@ -159,15 +157,8 @@ esac
 #
 # The QEMU command line is not per-row: run_qemu.sh takes the family and the arch
 # from instance.env.
-DEVICE_FAMILIES="\
-engine|arm64|/usr/Engine|build_arm64_rootfs.sh|engine|data_disk.img|-
-engine|armhf|/usr/Engine,/usr/JP07/JP07|build_armv7_engine_rootfs.sh|mpc|emmc.img|-
-mpc-sample|arm64|/usr/bin/launch-ac50|build_mpc_rootfs.sh|engine|data_disk.img|-
-mpc|arm64|/usr/bin/MPC|build_mpc_rootfs.sh|engine|data_disk.img|-
-mpc|armhf|/usr/bin/MPC|build_mpc_rootfs.sh|mpc|emmc.img|-
-drummodule|armhf|/usr/bin/DrumModule|build_mpc_rootfs.sh|mpc|emmc.img|internal-sd:sdcard.img
-headrush|arm64|/usr/bin/HV03|build_mpc_rootfs.sh|engine|data_disk.img|-
-headrush|armhf|/usr/Evil,/usr/Looper/Looper|build_armv7_engine_rootfs.sh|mpc|emmc.img|-"
+REGISTRY_DIR="$SCRIPT_DIR/registry"
+DEVICE_FAMILIES="$(grep -v -e '^#' -e '^$' "$REGISTRY_DIR/families.txt")"
 
 family_names() { printf '%s\n' "$DEVICE_FAMILIES" | cut -d'|' -f1 | sort -u | tr '\n' ' '; }
 
@@ -299,7 +290,7 @@ fi
 rm -f "$PROBE_IMG"
 trap - EXIT
 
-IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK <<EOF
+IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK _ <<EOF
 $DEVICE_ROW
 EOF
 
@@ -559,6 +550,16 @@ EOF
 if [ -n "$ENGINE_VNC_PORT" ]; then
     printf 'ENGINE_VNC_PORT=%s\nSMP=4\n' "$ENGINE_VNC_PORT" >> "$INSTANCE_DIR/instance.env"
 fi
+# A product with more than one screen gets as many outputs, from the product
+# registry, rather than relying on the key being added by hand after every
+# rebuild: Engine on JP22 creates three windows and aborts if they share one
+# EGLFS screen.
+DISPLAYS="$(awk -F'|' -v code="$PRODUCT_CODE" \
+    'code != "" && $1 == code { print $6; exit }' "$REGISTRY_DIR/products.txt")"
+case "$DISPLAYS" in
+    ''|*[!0-9]*|1) ;;
+    *) printf 'GPU_MAX_OUTPUTS=%s\n' "$DISPLAYS" >> "$INSTANCE_DIR/instance.env" ;;
+esac
 # A builder that knows the app's screen better than run_qemu.sh's per-family
 # default leaves it in the rootfs, as the armv7 builder does for Flex Prime.
 SCREEN_SIZE="$("$DEBUGFS" -R 'cat /etc/qengine/screen' "$ROOTFS_IMG" 2>/dev/null | tr -d '[:space:]')"

@@ -1,35 +1,39 @@
 # install_montero — put MONTERO and the mods build_montero.sh staged into an
-# Engine rootfs, and preload it into Engine.
+# Engine rootfs.
 #
-#   install_montero <rootfs> <shim arch> <stage dir>
+#   install_montero <rootfs> <shim arch> <stage dir> [<mods dir>]
 #
-# Run after engine.service.d/override.conf is written: it appends to that
-# file's LD_PRELOAD line. Last in the list, since MONTERO only adds resources
-# and QML and has no reason to be ahead of the shims that make Engine start at
-# all. Its log is /tmp/montero.log in the guest.
+# Only files: the loader goes in as /root/montero.so and the builder puts it on
+# Engine's preload with set_unit_preload (unit_dropin.sh), last in the list,
+# since MONTERO only adds resources and QML and has no reason to be ahead of the
+# shims that make Engine start at all. Its log is /tmp/montero.log in the guest.
 #
-# The mods go in /root/montero/mods, the first place MONTERO looks, rather than
-# /data/mods: /data is the data disk's mount point, so anything written under it
-# here would be hidden at boot. /data/mods still works for mods added by hand.
+# The mods go in /root/montero/mods by default, the first place MONTERO looks,
+# rather than /data/mods: /data is the data disk's mount point, so anything
+# written under it here would be hidden at boot. /data/mods still works for mods
+# added by hand. A ci build passes its own directory, which the unit names alone
+# in MONTERO_MODS; /root/montero/mods is then left empty, so nothing else of
+# QEngine's is there to be picked up if that variable is ever lost. Whatever the
+# stage holds goes in, which may be nothing: the loader alone.
 install_montero() {
     _root="$1"
     _arch="$2"
     _stage="$3"
-    _override="$_root/etc/systemd/system/engine.service.d/override.conf"
+    _mods="${4:-/root/montero/mods}"
 
-    echo "--- inserting MONTERO and its mods ---"
-    grep -q '^Environment=LD_PRELOAD=' "$_override" || {
-        echo "ERROR: no LD_PRELOAD line in $_override to add MONTERO to." >&2
-        return 1
-    }
+    echo "--- inserting MONTERO and its mods into $_mods ---"
     cp -a "$_stage/montero_$_arch.so" "$_root/root/montero.so"
     chmod 755 "$_root/root/montero.so"
-    rm -rf "$_root/root/montero"
-    mkdir -p "$_root/root/montero/mods"
-    cp -a "$_stage/montero-mods/." "$_root/root/montero/mods/"
-    # Root's, whoever owned the staged copies.
-    chown -R 0:0 "$_root/root/montero.so" "$_root/root/montero"
-    # Once, so the step can run twice over the same image.
-    grep -q '^Environment=LD_PRELOAD=.*/root/montero\.so' "$_override" ||
-        sed -i 's|^Environment=LD_PRELOAD=.*|&:/root/montero.so|' "$_override"
+    # Replaced whole, so the step can run twice over the same image and a mod
+    # dropped from the build does not linger.
+    rm -rf "$_root/root/montero" "${_root:?}$_mods"
+    mkdir -p "$_root/root/montero/mods" "$_root$_mods"
+    if [ -d "$_stage/montero-mods" ]; then
+        cp -a "$_stage/montero-mods/." "$_root$_mods/"
+    fi
+    # Root's, whoever owned the staged copies. Only root can give files away,
+    # which the privileged container is; the fast tests run this as themselves.
+    if [ "$(id -u)" = 0 ]; then
+        chown -R 0:0 "$_root/root/montero.so" "$_root/root/montero" "$_root$_mods"
+    fi
 }

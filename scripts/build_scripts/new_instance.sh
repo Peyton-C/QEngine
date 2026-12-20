@@ -33,11 +33,25 @@
 #   --audio-card-name  the sound card name Engine is shown, e.g. "JP07", in place of
 #               the one detect_audio_card.sh works out. armv7 Engine only. Recorded
 #               in instance.env and kept by --force until the product code changes.
-#   --montero   build MONTERO (the QML mod loader) and every mod in shims/montero/mods
-#               into the rootfs, and preload it into Engine. Engine only, on
-#               either architecture.
-#               Recorded in instance.env like --product-code, so a --force rebuild
-#               keeps it; --no-montero turns it back off.
+#   --profile   minimal, desktop, ci or ci-minimal: what QEngine adds to the guest
+#               beyond the shims every instance gets. See build_profile.sh for
+#               the table. Recorded, so a --force rebuild keeps it. Without one,
+#               the build is what it was before profiles.
+#   --montero   build MONTERO (the QML mod loader) into the rootfs and preload it
+#               into Engine, with the mods the profile takes: unprofiled, every
+#               mod in shims/montero/mods. Engine with Qt 6 only, on either
+#               architecture. Recorded as an override (MONTERO_OVERRIDE=on), so a
+#               --force rebuild and a change of profile keep it; --no-montero
+#               records off, and --montero-auto goes back to the profile's default.
+#   --mods      a ci build's mods, by name, separated by commas; empty for the
+#               loader alone. Recorded while the profile stays ci.
+#   --overlay   a directory copied into the rootfs as it is laid out, before
+#               anything else of QEngine's; see rootfs_steps/apply_overlay.sh for
+#               what it may not replace. Recorded with its digest, and taken
+#               again by a --force rebuild; --no-overlay drops it.
+#   --dry-run   print the resolved build plan, as instance.env would record it,
+#               and build nothing. The firmware is extracted to look at when the
+#               rootfs would be rebuilt; nothing is locked or written.
 #   --binwalk   extract with binwalk instead of QEngine's readers, for a container
 #               none of them knows or to check one against binwalk. Unverified,
 #               and binwalk 3 cannot unpack plain FIT images while binwalk 2
@@ -57,6 +71,12 @@
 # loop devices and nothing else's (cancel_build.sh). A build that fails keeps its
 # directory for a look; one that succeeds removes it. The qengine CLI runs this
 # script for `qengine build`, starting the job itself.
+#
+# Every run resolves a build plan first (build_profile.sh): the profile, MONTERO
+# and where each came from, and whatever the rootfs cannot take, from its Qt and
+# Engine release (detect_guest.sh). A plan that asks for something unsupported
+# is refused before anything is built. The plan is written to plan.env in the
+# build's directory, and its settings to instance.env with the rest.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -77,6 +97,12 @@ SIZE=""
 FORCE=0
 PRODUCT_CODE_ARG=""
 MONTERO_ARG=""
+PROFILE_ARG=""
+MODS_ARG=""
+MODS_ARG_GIVEN=0
+OVERLAY_ARG=""
+NO_OVERLAY=0
+DRY_RUN=0
 AUDIO_CARD_NAME_ARG=""
 BINWALK="${BINWALK:-0}"
 
@@ -89,8 +115,14 @@ while [ $# -gt 0 ]; do
         --size) SIZE="$2"; shift 2 ;;
         --product-code) PRODUCT_CODE_ARG="$2"; shift 2 ;;
         --audio-card-name) AUDIO_CARD_NAME_ARG="$2"; shift 2 ;;
-        --montero) MONTERO_ARG=1; shift ;;
-        --no-montero) MONTERO_ARG=0; shift ;;
+        --profile) PROFILE_ARG="$2"; shift 2 ;;
+        --montero) MONTERO_ARG=on; shift ;;
+        --no-montero) MONTERO_ARG=off; shift ;;
+        --montero-auto) MONTERO_ARG=auto; shift ;;
+        --mods) MODS_ARG="$2"; MODS_ARG_GIVEN=1; shift 2 ;;
+        --overlay) OVERLAY_ARG="$2"; shift 2 ;;
+        --no-overlay) NO_OVERLAY=1; shift ;;
+        --dry-run) DRY_RUN=1; shift ;;
         --binwalk) BINWALK=1; shift ;;
         --force) FORCE=1; shift ;;
         *) echo "ERROR: unrecognized argument: $1" >&2; exit 1 ;;
@@ -103,14 +135,27 @@ done
 case "$NAME" in
     */*|"") echo "ERROR: --name must not be empty or contain a slash." >&2; exit 1 ;;
 esac
+if [ -n "$OVERLAY_ARG" ]; then
+    [ "$NO_OVERLAY" = 0 ] || { echo "ERROR: --overlay and --no-overlay together." >&2; exit 1; }
+    [ -d "$OVERLAY_ARG" ] || { echo "ERROR: --overlay $OVERLAY_ARG is not a directory." >&2; exit 1; }
+    OVERLAY_ARG="$(cd "$OVERLAY_ARG" && pwd)"
+fi
 # Read by extract_rootfs, both for the probe below and inside the builder.
 export BINWALK
 
+# A dry run prints the plan on what was stdout and everything else on stderr,
+# and leaves the instance alone: no lock, no directory, nothing written.
+if [ "$DRY_RUN" = 1 ]; then
+    exec 3>&1 1>&2
+fi
+
 INSTANCE_DIR="$INSTANCES_DIR/$NAME"
 INSTANCE_CREATED=0
-[ -d "$INSTANCE_DIR" ] || INSTANCE_CREATED=1
-mkdir -p "$INSTANCE_DIR"
-build_lock_instance "$INSTANCE_DIR"
+if [ "$DRY_RUN" != 1 ]; then
+    [ -d "$INSTANCE_DIR" ] || INSTANCE_CREATED=1
+    mkdir -p "$INSTANCE_DIR"
+    build_lock_instance "$INSTANCE_DIR"
+fi
 
 # Where this instance's recorded build settings are read from: instance.env, or
 # .build when a build stopped after replacing the rootfs and before replacing
@@ -121,7 +166,22 @@ if grep -q '^BUILD_ID=' "$INSTANCE_DIR/.build" 2>/dev/null; then
     RECORDED="$INSTANCE_DIR/.build"
 fi
 
+# One recorded setting, as run_instance.sh would read it: sourced, in a
+# subshell, since a value such as a path with spaces is written quoted. Empty
+# when unset or when there is no record, never this script's own value or the
+# environment's: the variable is unset before the file is read.
+recorded() {
+    [ -f "$RECORDED" ] || return 0
+    # shellcheck source=/dev/null
+    (unset "$1"; . "$RECORDED" >/dev/null 2>&1; eval "printf '%s' \"\${$1:-}\"")
+}
+
 BUILD_JOB_PARENT="$REPO_ROOT/build/builds"
+# A dry run never joins a build it inherits: it would remove that build's
+# workspace when it ends. It starts one of its own, removed when it ends.
+if [ "$DRY_RUN" = 1 ]; then
+    unset QENGINE_BUILD_ID QENGINE_BUILD_DIR QENGINE_BUILD_LOCK_FD
+fi
 build_job_init
 WORK="$QENGINE_BUILD_DIR/work"
 echo "=== build $QENGINE_BUILD_ID in $QENGINE_BUILD_DIR"
@@ -137,6 +197,11 @@ finish_build() {
     # A workspace that cannot be removed is left with a word, never turned into
     # a failed build.
     set +e
+    if [ "$DRY_RUN" = 1 ]; then
+        rm -rf "$WORK"
+        [ "$BUILD_JOB_OWNER" != 1 ] || rm -rf "$QENGINE_BUILD_DIR"
+        return
+    fi
     if [ "$_status" -eq 0 ]; then
         build_note phase name=done
         rm -rf "$WORK" || echo "WARNING: could not remove $WORK." >&2
@@ -156,8 +221,14 @@ finish_build() {
     fi
 }
 trap 'finish_build $?' EXIT
-trap 'build_job_cancel 130' INT
-trap 'build_job_cancel 143' TERM
+if [ "$DRY_RUN" = 1 ]; then
+    # Nothing to cancel: a dry run starts no container.
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
+else
+    trap 'build_job_cancel 130' INT
+    trap 'build_job_cancel 143' TERM
+fi
 
 # The display backend depends on the host OS, not on the device. Recorded in
 # instance.env rather than resolved at boot so it stays visible and editable there:
@@ -304,12 +375,24 @@ if [ -z "$DEVICE" ] && [ -f "$RECORDED" ]; then
 fi
 
 # A probe extraction of the firmware, made at most once and only if something below
-# actually has to look inside it. Two things might: identifying the family when
-# --device was not given, and picking between a family's architectures. Either can
-# come first, and neither should pay for the other.
+# actually has to look inside it. Three things might: identifying the family when
+# --device was not given, picking between a family's architectures, and the build
+# plan's look at Qt and the Engine release. Any can come first, and none should
+# pay for the others. A run that keeps the instance's rootfs looks at that
+# instead, since it is what the instance will be.
+ROOTFS_IMG="$INSTANCE_DIR/rootfs.img"
+STAMP="$INSTANCE_DIR/.rootfs.complete"
+KEEP_ROOTFS=0
+if [ -e "$ROOTFS_IMG" ] && [ -e "$STAMP" ] && [ "$FORCE" -ne 1 ]; then
+    KEEP_ROOTFS=1
+fi
 PROBE_IMG=""
 ensure_probe() {
     [ -n "$PROBE_IMG" ] && return 0
+    if [ "$KEEP_ROOTFS" = 1 ]; then
+        PROBE_IMG="$ROOTFS_IMG"
+        return 0
+    fi
     build_phase probe
     echo "--- extracting $FIRMWARE to identify it ---"
     PROBE_IMG="$(build_tmp qengine-probe)"
@@ -351,13 +434,10 @@ else
         exit 1; }
 fi
 
-[ -z "$PROBE_IMG" ] || rm -f "$PROBE_IMG"
-
 IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK _ <<EOF
 $DEVICE_ROW
 EOF
 
-ROOTFS_IMG="$INSTANCE_DIR/rootfs.img"
 DATA_IMG="$INSTANCE_DIR/$DATA_NAME"
 
 echo "=== instance : $NAME"
@@ -400,25 +480,6 @@ if [ -n "$PRODUCT_CODE" ]; then export PRODUCT_CODE; fi
 # builders ignore it and guard their own.
 export ARCH="$ROW_ARCH"
 
-# MONTERO is build-time in the same way, so it is kept the same way.
-if [ -n "$MONTERO_ARG" ]; then
-    MONTERO="$MONTERO_ARG"
-elif [ -f "$RECORDED" ]; then
-    MONTERO="$(sed -n 's/^MONTERO=//p' "$RECORDED")"
-else
-    MONTERO=0
-fi
-MONTERO="${MONTERO:-0}"
-if [ "$MONTERO" = 1 ]; then
-    case "$ROOTFS_BUILDER" in
-        build_arm64_rootfs.sh|build_armv7_engine_rootfs.sh) ;;
-        *) echo "ERROR: --montero loads mods into Engine, and this firmware builds" >&2
-           echo "       with $ROOTFS_BUILDER, which is not an Engine builder." >&2
-           exit 1 ;;
-    esac
-fi
-export MONTERO
-
 # The sound card name alsashim presents, normally detected by the armv7 builder
 # (detect_audio_card.sh). Kept across --force like the product code, but only while
 # the product code stays the same: a name chosen for one product is wrong for the
@@ -430,8 +491,7 @@ elif [ -f "$RECORDED" ] &&
        [ "$PRODUCT_CODE_ARG" = "$(sed -n 's/^PRODUCT_CODE=//p' "$RECORDED")" ]; }; then
     # Sourced, as run_instance.sh reads it, because the value is written quoted:
     # "PRIME 4 Audio" has spaces.
-    # shellcheck source=/dev/null
-    AUDIO_CARD_NAME="$(. "$RECORDED"; printf '%s' "${AUDIO_CARD_NAME:-}")"
+    AUDIO_CARD_NAME="$(recorded AUDIO_CARD_NAME)"
 else
     AUDIO_CARD_NAME=""
 fi
@@ -443,7 +503,171 @@ if [ -n "$AUDIO_CARD_NAME" ]; then
     export AUDIO_CARD_NAME
 fi
 
-STAMP="$INSTANCE_DIR/.rootfs.complete"
+### build plan ################################################################
+# The profile, MONTERO and its mods, and the overlay, resolved before anything
+# is built; see build_profile.sh for the rules, which are kept there alone.
+# shellcheck source=build_profile.sh
+. "$SCRIPT_DIR/build_profile.sh"
+# shellcheck source=detect_guest.sh
+. "$SCRIPT_DIR/detect_guest.sh"
+
+ARG_PROFILE="$PROFILE_ARG"
+ARG_MONTERO="$MONTERO_ARG"
+ARG_MODS="$MODS_ARG"
+ARG_MODS_GIVEN="$MODS_ARG_GIVEN"
+REC_EXISTS=0
+[ ! -f "$RECORDED" ] || REC_EXISTS=1
+REC_PROFILE="$(recorded BUILD_PROFILE)"
+REC_OVERRIDE="$(recorded MONTERO_OVERRIDE)"
+REC_MONTERO="$(recorded MONTERO)"
+REC_CI_MODS="$(recorded CI_MODS)"
+MODS_ROOT="$REPO_ROOT/shims/montero/mods"
+case "$ROOTFS_BUILDER" in
+    build_arm64_rootfs.sh|build_armv7_engine_rootfs.sh) ENGINE_BUILDER=1 ;;
+    *) ENGINE_BUILDER=0 ;;
+esac
+
+PLAN_FILE="$QENGINE_BUILD_DIR/plan.env"
+# Everything the plan decided, as instance.env records it, with where each
+# value came from and anything it refused. Values are quoted for the shell and
+# read as data by the qengine CLI.
+write_plan() {
+    {
+        echo "# Build plan for $NAME, from new_instance.sh; build $QENGINE_BUILD_ID."
+        for _k in BUILD_PROFILE BUILD_PROFILE_SOURCE MONTERO_OVERRIDE MONTERO_OVERRIDE_SOURCE \
+                  MONTERO_REQUESTED MONTERO_SOURCE MONTERO MONTERO_UNAVAILABLE GUEST_QT \
+                  ENGINE_RELEASE INSTALLED_MODS MONTERO_MODS_DIR MONTERO_MODS_ONLY CI_MODS \
+                  OVERLAY OVERLAY_DIGEST KEEP_ROOTFS PLAN_ERROR_CODE PLAN_ERROR; do
+            # The reason MONTERO is out of this build, not every reason it
+            # could not go into this rootfs.
+            if [ "$_k" = MONTERO_UNAVAILABLE ]; then
+                _v="${MONTERO_UNAVAILABLE_REASON:-}"
+            else
+                eval "_v=\"\${$_k:-}\""
+            fi
+            # shellcheck disable=SC2154 # set by the eval
+            printf '%s=%s\n' "$_k" "$(printf '%q' "$_v")"
+        done
+        _n=0
+        while IFS= read -r _w; do
+            [ -n "$_w" ] || continue
+            _n=$((_n + 1))
+            printf 'PLAN_WARNING_%s=%s\n' "$_n" "$(printf '%q' "$_w")"
+        done <<EOF
+${PLAN_WARNINGS:-}
+EOF
+    } > "$PLAN_FILE"
+    [ "$DRY_RUN" != 1 ] || cat "$PLAN_FILE" >&3
+}
+reject_plan() {
+    echo "ERROR: $PLAN_ERROR" >&2
+    write_plan
+    exit 1
+}
+
+GUEST_QT=""
+ENGINE_RELEASE=""
+MONTERO_CAPABLE=0
+MONTERO_UNAVAILABLE=""
+OVERLAY=""
+OVERLAY_DIGEST=""
+resolve_build_profile || reject_plan
+# The rootfs is looked at only when the answer matters: a profile reports what
+# its target can take, and MONTERO asked for at all has to be checked. An
+# unprofiled build without MONTERO stays as it was, extraction and all.
+if [ "$ENGINE_BUILDER" = 1 ] &&
+   { [ "$MONTERO_REQUESTED" = 1 ] || [ -n "$BUILD_PROFILE" ] || [ "$DRY_RUN" = 1 ]; }; then
+    ensure_probe
+    detect_guest "$PROBE_IMG"
+fi
+[ -z "$PROBE_IMG" ] || [ "$PROBE_IMG" = "$ROOTFS_IMG" ] || rm -f "$PROBE_IMG"
+finish_build_plan || reject_plan
+
+# The overlay: the one given, none with --no-overlay, else the one recorded.
+if [ -n "$OVERLAY_ARG" ]; then
+    OVERLAY="$OVERLAY_ARG"
+elif [ "$NO_OVERLAY" = 0 ]; then
+    OVERLAY="$(recorded OVERLAY)"
+fi
+OVERLAY_DIR=""
+if [ -n "$OVERLAY" ]; then
+    if [ "$ENGINE_BUILDER" != 1 ]; then
+        PLAN_ERROR_CODE=overlay_unsupported
+        PLAN_ERROR="an overlay goes into Engine rootfs images, and this firmware builds with $ROOTFS_BUILDER."
+        reject_plan
+    fi
+    if [ ! -d "$OVERLAY" ]; then
+        PLAN_ERROR_CODE=overlay_missing
+        PLAN_ERROR="the overlay $OVERLAY is not a directory; pass --overlay again or --no-overlay."
+        reject_plan
+    fi
+    # Checked and taken as it is now, so the digest is of what goes in.
+    _overlay_args=("$OVERLAY")
+    if [ "$KEEP_ROOTFS" != 1 ] && [ "$DRY_RUN" != 1 ]; then
+        OVERLAY_DIR="$WORK/overlay"
+        _overlay_args+=(--snapshot "$OVERLAY_DIR")
+    fi
+    _overlay_err="$(build_tmp overlay-check)"
+    if ! OVERLAY_DIGEST="$(python3 -I "$SCRIPT_DIR/overlay.py" "${_overlay_args[@]}" 2>"$_overlay_err")"; then
+        grep -v '^ERROR' "$_overlay_err" >&2 || true
+        PLAN_ERROR_CODE=overlay_refused
+        PLAN_ERROR="the overlay $OVERLAY was refused: $(sed -n 's/^ERROR: the overlay was refused: //p; s/^ERROR: //p' "$_overlay_err" | sed -n 1p)"
+        reject_plan
+    fi
+fi
+
+# A kept rootfs has what it was built with. Settings that would put something
+# else in it need it rebuilt, rather than an instance.env that says otherwise.
+if [ "$KEEP_ROOTFS" = 1 ] && [ "$REC_EXISTS" != 1 ] &&
+   { [ -n "$BUILD_PROFILE" ] || [ "$MONTERO" = 1 ] || [ -n "$OVERLAY" ]; }; then
+    # Nothing says what the kept rootfs was built with, so it cannot be
+    # labelled with a profile, MONTERO or an overlay it may not have.
+    # shellcheck disable=SC2034 # written into the plan by write_plan
+    PLAN_ERROR_CODE=rebuild_required
+    PLAN_ERROR="the instance's rootfs is kept and no instance.env says what it was built with; pass --force to rebuild it."
+    reject_plan
+fi
+if [ "$KEEP_ROOTFS" = 1 ] && [ "$REC_EXISTS" = 1 ]; then
+    _changed=""
+    [ "$BUILD_PROFILE" = "$REC_PROFILE" ] || _changed="$_changed, profile"
+    [ "$MONTERO" = "${REC_MONTERO:-0}" ] || _changed="$_changed, MONTERO"
+    if grep -q '^INSTALLED_MODS=' "$RECORDED" &&
+       [ "$INSTALLED_MODS" != "$(recorded INSTALLED_MODS)" ]; then
+        _changed="$_changed, mods"
+    fi
+    [ "$OVERLAY_DIGEST" = "$(recorded OVERLAY_DIGEST)" ] || _changed="$_changed, overlay"
+    if [ -n "$_changed" ]; then
+        # shellcheck disable=SC2034 # written into the plan by write_plan
+        PLAN_ERROR_CODE=rebuild_required
+        PLAN_ERROR="this changes what the instance's kept rootfs holds (${_changed#, }); pass --force to rebuild it."
+        reject_plan
+    fi
+fi
+
+# On RK3288 the writable disk is also /etc's overlay, and --force keeps it:
+# whatever the guest wrote there hides the rebuilt rootfs's file of the same
+# name, /etc/hosts and the unit's drop-ins included, and nothing here reads it.
+if [ "$DISK_LAYOUT" = mpc ] && [ "$DEVICE" = engine ] && [ -e "$DATA_IMG" ] &&
+   { [ -n "$BUILD_PROFILE" ] || [ -n "$OVERLAY" ]; }; then
+    _plan_warn "$DATA_NAME is kept, and on RK3288 it holds /etc's overlay, which can hide the rebuilt /etc/hosts and unit drop-ins and is not checked. Delete it for a guest built only from this rootfs."
+fi
+
+write_plan
+for _w in ${PLAN_WARNINGS:+"$PLAN_WARNINGS"}; do
+    printf '%s\n' "$_w" | sed 's/^/WARNING: /' >&2
+done
+echo "=== profile  : ${BUILD_PROFILE:-none}, MONTERO $MONTERO (${MONTERO_SOURCE}${MONTERO_UNAVAILABLE_REASON:+; unavailable: $MONTERO_UNAVAILABLE_REASON})"
+if [ "$DRY_RUN" = 1 ]; then
+    exit 0
+fi
+
+# Exported for the builders, which read these from the environment.
+export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR
+if [ "$MONTERO" = 1 ]; then export MONTERO_MODS_LIST; fi
+REQUIRE_UNINSTRUMENTED=0
+[ "$BUILD_PROFILE" != ci-minimal ] || REQUIRE_UNINSTRUMENTED=1
+export REQUIRE_UNINSTRUMENTED
+
 # Written before the first file of the instance is replaced and removed once
 # instance.env is, so an instance a build stopped partway through committing says
 # which build it was, inspect reports it incomplete, and the next run builds with
@@ -452,7 +676,7 @@ MARKER="$INSTANCE_DIR/.build"
 MARKER_WRITTEN=0
 
 BUILT_ROOTFS=""
-if [ -e "$ROOTFS_IMG" ] && [ -e "$STAMP" ] && [ "$FORCE" -ne 1 ]; then
+if [ "$KEEP_ROOTFS" = 1 ]; then
     echo "--- rootfs.img exists, keeping it (pass --force to rebuild) ---"
     CANDIDATE_ROOTFS="$ROOTFS_IMG"
 else
@@ -465,6 +689,25 @@ else
     CANDIDATE_ROOTFS="$WORK_ROOTFS"
 fi
 
+# The plan's settings as instance.env and .build record them, after MONTERO.
+# Only once there is something beyond MONTERO to say: an unprofiled build
+# without an override or overlay records what it did before profiles.
+plan_settings() {
+    if [ -z "$BUILD_PROFILE" ] && [ "$RECORD_OVERRIDE" != 1 ] && [ -z "$OVERLAY" ]; then
+        return 0
+    fi
+    printf 'BUILD_PROFILE=%s\n' "$BUILD_PROFILE"
+    [ "$RECORD_OVERRIDE" != 1 ] || printf 'MONTERO_OVERRIDE=%s\n' "$MONTERO_OVERRIDE"
+    printf 'MONTERO_REQUESTED=%s\n' "$MONTERO_REQUESTED"
+    printf 'MONTERO_SOURCE=%s\n' "$MONTERO_SOURCE"
+    printf 'MONTERO_UNAVAILABLE=%s\n' "$(printf '%q' "$MONTERO_UNAVAILABLE_REASON")"
+    printf 'GUEST_QT=%s\nENGINE_RELEASE=%s\n' "$GUEST_QT" "$ENGINE_RELEASE"
+    printf 'INSTALLED_MODS=%s\n' "$(printf '%q' "$INSTALLED_MODS")"
+    printf 'MONTERO_MODS_DIR=%s\n' "$MONTERO_MODS_DIR"
+    [ "$BUILD_PROFILE" != ci ] || printf 'CI_MODS=%s\n' "$(printf '%q' "$CI_MODS")"
+    printf 'OVERLAY=%s\nOVERLAY_DIGEST=%s\n' "$(printf '%q' "$OVERLAY")" "$OVERLAY_DIGEST"
+}
+
 # Renames into the instance happen with INT and TERM held back, so a cancel
 # arriving meanwhile takes effect between them rather than halfway through one.
 CANCEL_PENDING=""
@@ -472,9 +715,11 @@ commit() {
     trap 'CANCEL_PENDING=130' INT
     trap 'CANCEL_PENDING=143' TERM
     if [ "$MARKER_WRITTEN" = 0 ]; then
-        printf 'BUILD_ID=%s\nDEVICE=%s\nPRODUCT_CODE=%s\nMONTERO=%s\nAUDIO_CARD_NAME=%s\n' \
-            "$QENGINE_BUILD_ID" "$DEVICE" "$PRODUCT_CODE" "$MONTERO" "$(printf '%q' "$AUDIO_CARD_NAME")" \
-            > "$MARKER.$QENGINE_BUILD_ID"
+        {
+            printf 'BUILD_ID=%s\nDEVICE=%s\nPRODUCT_CODE=%s\nMONTERO=%s\nAUDIO_CARD_NAME=%s\n' \
+                "$QENGINE_BUILD_ID" "$DEVICE" "$PRODUCT_CODE" "$MONTERO" "$(printf '%q' "$AUDIO_CARD_NAME")"
+            plan_settings
+        } > "$MARKER.$QENGINE_BUILD_ID"
         mv -f "$MARKER.$QENGINE_BUILD_ID" "$MARKER"
         MARKER_WRITTEN=1
     fi
@@ -645,6 +890,7 @@ fi
 # QEngine itself chooses.
 # Written beside it and renamed over it, so an instance never has half a file.
 ENV_NEXT="$INSTANCE_DIR/.instance.env.$QENGINE_BUILD_ID"
+PLAN_SETTINGS="$(plan_settings)"
 cat > "$ENV_NEXT" <<EOF
 # Generated by new_instance.sh — read by scripts/qemu/run_instance.sh.
 # Edit freely; nothing regenerates this file unless you delete it.
@@ -658,7 +904,8 @@ SD_IMG=$SD_IMG
 ROOT_UUID=$ROOT_UUID
 ARCH=$ARCH
 PRODUCT_CODE=$PRODUCT_CODE
-MONTERO=$MONTERO
+MONTERO=$MONTERO${PLAN_SETTINGS:+
+$PLAN_SETTINGS}
 AUDIO_CARD_NAME=$(printf '%q' "$AUDIO_CARD_NAME")
 KERNEL_IMG=$KERNEL_IMG
 INITRD_IMG=$INITRD_IMG

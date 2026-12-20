@@ -15,7 +15,7 @@ QEngine runs Engine through EGLFS/KMS on virtio-gpu. These builds have no Qt VNC
 | `teeshim` | Answers the TEE check on RK3588 Engine 5.1.0 and later |
 | `quitshim` | Turns service shutdown into Engine's own clean exit |
 
-QEngine keeps the vendor Qt runtime. MONTERO can load QML mods on Qt 6; enable it with `new_instance.sh --montero`.
+QEngine keeps the vendor Qt runtime. MONTERO can load QML mods on Qt 6; enable it with `new_instance.sh --montero` or `--profile desktop`.
 
 ## Architecture
 | Target | Firmware layout | QEngine handling |

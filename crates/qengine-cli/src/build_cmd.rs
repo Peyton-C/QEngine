@@ -38,18 +38,38 @@ pub struct StartArgs {
     /// The sound card name Engine is shown; armv7 Engine only.
     #[arg(long, value_name = "NAME")]
     pub audio_card_name: Option<String>,
-    /// Build MONTERO into a Qt 6 Engine and record the choice.
-    #[arg(long, conflicts_with = "no_montero")]
+    /// What QEngine adds to the guest: minimal, desktop, ci or ci-minimal.
+    /// Recorded for later rebuilds; without one the build is unprofiled.
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<String>,
+    /// Build MONTERO into a Qt 6 Engine whatever the profile says, and record
+    /// the override.
+    #[arg(long, conflicts_with_all = ["no_montero", "montero_auto"])]
     pub montero: bool,
-    /// Leave MONTERO out and record the choice.
-    #[arg(long)]
+    /// Leave MONTERO out whatever the profile says, and record the override.
+    #[arg(long, conflicts_with = "montero_auto")]
     pub no_montero: bool,
+    /// Drop a recorded MONTERO override and take the profile's default.
+    #[arg(long)]
+    pub montero_auto: bool,
+    /// A ci build's mods, comma separated; empty for the loader alone.
+    #[arg(long, value_name = "NAMES")]
+    pub mods: Option<String>,
+    /// A directory copied into the rootfs; recorded for later rebuilds.
+    #[arg(long, value_name = "DIR", conflicts_with = "no_overlay")]
+    pub overlay: Option<PathBuf>,
+    /// Drop a recorded overlay.
+    #[arg(long)]
+    pub no_overlay: bool,
     /// Extract with binwalk, unverified.
     #[arg(long)]
     pub binwalk: bool,
     /// Rebuild the rootfs of an instance that has one; its data disk is kept.
     #[arg(long)]
     pub force: bool,
+    /// Print the resolved build plan and build nothing.
+    #[arg(long, conflicts_with = "wait")]
+    pub dry_run: bool,
     /// Wait for the build to end and report its outcome, rather than return
     /// once it is running.
     #[arg(long)]
@@ -100,27 +120,36 @@ fn record_value(r: &build::Record, detail: bool) -> Value {
 
 fn start(ctx: &Ctx, a: StartArgs) -> Result<Value> {
     let repo = ctx.repo()?;
-    let program = std::env::current_exe().map_err(|e| Error::internal("no_executable", e.to_string()))?;
     let instance = a.instance.unwrap_or_default();
+    let request = BuildRequest {
+        firmware: a.firmware.unwrap_or_default(),
+        device: a.device,
+        size: a.size,
+        product_code: a.product_code,
+        audio_card_name: a.audio_card_name,
+        montero: if a.montero {
+            Some(true)
+        } else if a.no_montero {
+            Some(false)
+        } else {
+            None
+        },
+        montero_auto: a.montero_auto,
+        profile: a.profile,
+        mods: a.mods,
+        overlay: a.overlay,
+        no_overlay: a.no_overlay,
+        binwalk: a.binwalk,
+        force: a.force,
+    };
+    if a.dry_run {
+        return build::plan(&repo, &instance, request);
+    }
+    let program = std::env::current_exe().map_err(|e| Error::internal("no_executable", e.to_string()))?;
     let r = build::start(StartRequest {
         repo: &repo,
         instance: &instance,
-        request: BuildRequest {
-            firmware: a.firmware.unwrap_or_default(),
-            device: a.device,
-            size: a.size,
-            product_code: a.product_code,
-            audio_card_name: a.audio_card_name,
-            montero: if a.montero {
-                Some(true)
-            } else if a.no_montero {
-                Some(false)
-            } else {
-                None
-            },
-            binwalk: a.binwalk,
-            force: a.force,
-        },
+        request,
         program,
         wait: Duration::from_secs(10),
     })?;
@@ -134,7 +163,16 @@ pub fn run(ctx: &Ctx, a: BuildArgs) -> Outcome {
     match a.command {
         None => {
             let wait = a.start.wait;
+            let dry_run = a.start.dry_run;
+            let instance = a.start.instance.clone();
             let result = start(ctx, a.start);
+            if dry_run {
+                return Outcome {
+                    operation: "build.plan",
+                    id: instance,
+                    result,
+                };
+            }
             let id = match &result {
                 Ok(v) => v["id"].as_str().map(str::to_string),
                 Err(e) => e

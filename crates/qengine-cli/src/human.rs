@@ -231,6 +231,18 @@ pub fn print(env: &Envelope) {
         ),
         "session.supervise" | "build.supervise" => {}
         "build.start" => println!("{}", s(&r["id"])),
+        "build.plan" => {
+            println!("instance  {}", s(&r["instance"]));
+            println!(
+                "rootfs    {}",
+                if r["rebuilds_rootfs"] == true {
+                    "rebuilt"
+                } else {
+                    "kept"
+                }
+            );
+            plan(r);
+        }
         "build.inspect" | "build.wait" | "build.cancel" => build(r),
         "build.list" => {
             for b in r["builds"].as_array().into_iter().flatten() {
@@ -255,6 +267,63 @@ pub fn print(env: &Envelope) {
             }
         }
         _ => println!("{}", serde_json::to_string_pretty(r).unwrap()),
+    }
+}
+
+/// A build plan, as `build --dry-run`, `build inspect` and `inspect` report it.
+fn plan(p: &Value) {
+    if p.is_null() {
+        return;
+    }
+    let profile = p["profile"]["value"].as_str().unwrap_or("none");
+    println!("profile   {profile} ({})", s(&p["profile"]["source"]));
+    let m = &p["montero"];
+    let o = &m["override"];
+    println!(
+        "montero   {} ({}{}){}",
+        if m["effective"] == true { "on" } else { "off" },
+        s(&m["source"]),
+        o["value"]
+            .as_str()
+            .map(|v| format!(", override {v} from {}", s(&o["source"])))
+            .unwrap_or_default(),
+        m["unavailable"]
+            .as_str()
+            .map(|u| format!("; unavailable: {u}"))
+            .unwrap_or_default()
+    );
+    let t = &p["target"];
+    if !t["qt"].is_null() || !t["engine_release"].is_null() {
+        println!("target    Qt {}, Engine {}", s(&t["qt"]), s(&t["engine_release"]));
+    }
+    let mods: Vec<String> = p["mods"]["installed"].as_array().into_iter().flatten().map(s).collect();
+    if m["effective"] == true {
+        println!(
+            "mods      {} in {}{}",
+            if mods.is_empty() {
+                "none".into()
+            } else {
+                mods.join(", ")
+            },
+            s(&p["mods"]["directory"]),
+            if p["mods"]["only"] == true { ", alone" } else { "" }
+        );
+    }
+    if let Some(ov) = p["overlay"].as_object() {
+        println!("overlay   {} {}", s(&ov["path"]), s(&ov["digest"]));
+    }
+    for f in p["features"].as_array().into_iter().flatten() {
+        if f["requested"] == true {
+            println!(
+                "feature   {} {}{}",
+                s(&f["feature"]),
+                if f["effective"] == true { "on" } else { "off" },
+                f["reason"].as_str().map(|r| format!(": {r}")).unwrap_or_default()
+            );
+        }
+    }
+    for w in p["warnings"].as_array().into_iter().flatten() {
+        println!("warning   {}", s(w));
     }
 }
 
@@ -338,6 +407,7 @@ fn instance(r: &Value) {
             }
         );
     }
+    plan(&r["build"]["plan"]);
     let a = &l["audio"];
     println!(
         "audio     {} via {}",
@@ -448,6 +518,7 @@ fn build(r: &Value) {
     println!("firmware  {}", s(&r["request"]["firmware"]));
     println!("started   {}", s(&r["created_at"]));
     println!("log       {}", s(&r["paths"]["log"]));
+    plan(&o["plan"]);
     if let Some(f) = r["failure"].as_object() {
         println!("failure   {}: {}", s(&f["code"]), s(&f["message"]));
     }

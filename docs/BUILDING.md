@@ -35,14 +35,46 @@ The launcher prints the serial, SSH and VNC connection details. Log in as `root`
 | `--firmware PATH` | Supplies the firmware, required on every invocation |
 | `--device FAMILY` | Selects a family explicitly; QEngine checks it against the rootfs |
 | `--product-code CODE` | Selects the product identity and records it for later rebuilds |
-| `--montero` / `--no-montero` | Enables or removes MONTERO on Qt 6 Engine; records the choice |
+| `--profile PROFILE` | Selects what QEngine adds to the guest, `minimal`, `desktop`, `ci` or `ci-minimal`; see [Profiles](#profiles) |
+| `--montero` / `--no-montero` | Builds MONTERO into Qt 6 Engine, or leaves it out, whatever the profile says; records the override |
+| `--montero-auto` | Drops a recorded MONTERO override, so the profile decides |
+| `--mods NAMES` | A `ci` build's mods, comma separated; empty for the loader alone |
+| `--overlay DIR` / `--no-overlay` | Copies a directory into the rootfs and records it, or drops a recorded one; see [Overlay](#overlay) |
 | `--size BYTES` | Sets the rootfs image size, normally 4294967296 bytes, or 4 GiB |
 | `--force` | Rebuilds the rootfs and keeps the writable disks |
 | `--binwalk` | Uses unverified binwalk extraction for this invocation |
+| `--dry-run` | Prints the resolved build plan and builds nothing |
 
 Use a new instance name for another device or firmware version. Use `--force` to apply changed shims, firmware or build options to an existing instance. Without it, QEngine keeps a completed rootfs. `new_instance.sh` refuses an instance that a session, `run_instance.sh` or another build is using. A `--force` rebuild needs room for a second rootfs until it replaces the first.
 
-`new_instance.sh` rewrites `instance.env` when it runs. It carries forward recorded product-code and MONTERO choices, but custom launch settings should be saved and reapplied after a rebuild. Pass `--size` again when rebuilding a non-default image size.
+`new_instance.sh` rewrites `instance.env` when it runs. It carries forward the recorded product code, profile, MONTERO override, mods and overlay, but custom launch settings should be saved and reapplied after a rebuild. Pass `--size` again when rebuilding a non-default image size. A run without `--force` that would change what a kept rootfs holds, its profile, MONTERO, mods or overlay, is refused with `rebuild_required`, as is one that would give a profile, MONTERO or an overlay to a kept rootfs no `instance.env` describes.
+
+## Profiles
+A profile chooses what QEngine adds to the guest beyond the shims every instance gets. Without one, a build is what it was before profiles: MONTERO off unless `--montero` asks for it, and then with every mod in `shims/montero/mods`.
+
+| Profile | MONTERO | Mods with MONTERO | Probes |
+| --- | --- | --- | --- |
+| `minimal` | Off | None, the loader alone | None |
+| `desktop` | On | Every mod, in `/root/montero/mods` | UI heartbeat and initialization, not built yet |
+| `ci` | On, required | Only those named with `--mods`, in `/usr/share/qengine/montero-mods`, which `MONTERO_MODS` names alone | Desktop's plus device state, not built yet |
+| `ci-minimal` | Off, refused | None | None; the uninstrumented reference |
+
+`--montero` and `--no-montero` record an override, `MONTERO_OVERRIDE`, which a profile change keeps; the profile's own default goes with it. `new_instance.sh` reads the Qt and Engine release the rootfs ships before enabling MONTERO, and builds it only into Engine with Qt 6 whose release the rootfs states. A profile that wants MONTERO on another target builds without it and says why, an explicit `--montero` there is refused, and a `ci` build is refused, since its instrumentation cannot go in. `ci-minimal` refuses an override of on, and the finished rootfs is checked for MONTERO, its mods and any unit naming them.
+
+An instance built before profiles records only `MONTERO`. A plain rebuild keeps it as it is. The first time you select a profile, `MONTERO=1` becomes the override on and `MONTERO=0` becomes auto, with a warning, since an earlier `--no-montero` looks the same as the old default; pass `--no-montero` with the profile to keep it off.
+
+`--dry-run` prints the plan: the profile, the override, MONTERO and where each came from, the target's Qt and Engine release, the mods and the overlay, and anything left out with the reason. It locks and writes nothing, and extracts the firmware only when the rootfs would be rebuilt. The plan is kept as `plan.env` in the build's directory and its settings in `instance.env`.
+
+The profile is fixed at build time. `qengine start --profile` chooses launch settings only, so a `desktop` build can run headless under `boot`.
+
+## Overlay
+`--overlay DIR` copies a directory, laid out like the rootfs, into it as files owned by root. `new_instance.sh` checks it and takes a copy before building, and records its path and a digest of its contents; a `--force` rebuild takes the directory again as it is then. The builders apply it after mounting the rootfs and before `-skipFirmwareUpdate` is added to Engine's launcher, so a launcher script from the overlay gets the flag, then apply telemetry blocking again and check it. An overlay that points a telemetry host elsewhere fails the build.
+
+An overlay may not replace or add an executable or library under `/usr/Engine` or the other application directories, QML or Qt resources anywhere, `/root/montero` or `/usr/share/qengine`, or QEngine's own `qengine.conf` drop-ins. It may not put a link where the builders write after it, `/etc/hosts`, `/etc/systemd`, `/root`, `/usr/lib`, `/usr/qt` and the application's tree among them, since the builders run as root outside the guest and would follow it, nor have a name with `|` in it. Directory links in the rootfs are followed as the guest would follow them, every destination is worked out before anything is copied, and two entries that land on one file, as `lib/x` and `usr/lib/x` do where `/lib` is a link, are refused. A file meant for a link replaces the link. A refused overlay copies nothing. Overlays go into Engine images only.
+
+`-skipFirmwareUpdate` goes in as the first argument on every line of the launcher that runs `/usr/Engine/Engine`, at its start, in either quotes or none, after `exec` or not. A launcher that runs Engine any other way fails the build.
+
+On RK3288 the writable disk also holds `/etc`'s overlay, which `--force` keeps. Files the guest wrote there hide the rebuilt rootfs's, `/etc/hosts` and the unit's drop-ins included, and no build step reads that disk, so a profiled build of such an instance warns. Delete `emmc.img` for a guest built only from the new rootfs.
 
 ## Isolation
 Builds of different instances can run at once, on any mix of architectures, and one can be cancelled without touching the others. Each run of `new_instance.sh` is a build job with an ID and a directory, `build/builds/<ID>`. Everything the build makes goes under the job's `work/`: extracted firmware, compiled shims, staging and the rootfs itself. No builder writes into `shims/` or a fixed path under `/tmp`. Every container is named `qengine-<ID>-<step>.<suffix>` and labelled `org.qengine.build=<ID>`, and runs from an image pinned by ID as the build pulls it. The scripts record the build's phases, images, containers, and the privileged container's loop device and mount in the job's `events.jsonl` as they make them.
@@ -88,6 +120,8 @@ The readers live in [scripts/build_scripts/](../scripts/build_scripts/). Use `--
 The family registry in `new_instance.sh` selects a builder from rootfs markers and the dynamic loader's architecture. `ld-linux-aarch64.so.1` selects arm64; `ld-linux-armhf.so.3` selects armhf. The firmware filename and product code do not determine the architecture.
 
 The builder grows the raw image with `qemu-img`, checks the filesystem with `e2fsck`, and grows it with `resize2fs`. It compiles shims from source, installs the matching graphics libraries, and configures the application service and hardware stand-ins. Every builder runs the shared telemetry-blocking step. The firmware's application binary stays unmodified.
+
+The Engine builders put QEngine's settings for the application's unit in a drop-in of its own, `/etc/systemd/system/engine.service.d/qengine.conf`, and leave any drop-in the firmware ships. Its `LD_PRELOAD` is the one Engine gets: the product's shims, then anything the firmware's unit preloads, then MONTERO, last, when the build has it. The name sorts after `override.conf`, so an older or hand-written `override.conf`, which RK3288's `/etc` overlay can keep across `--force`, cannot bring its preload back. A drop-in that sorts later, or one in `service.d` for every service, that sets `LD_PRELOAD` or `MONTERO_MODS` or clears the environment with an empty `Environment=`, an `UnsetEnvironment=` of either, or an `EnvironmentFile=` that sets them or is not in the image fails the build, as does `/etc/ld.so.preload` on any Engine build; the preload is never global. Legacy Engine's unit is QEngine's own and carries its preload itself, and the same checks apply to its drop-ins.
 
 Shared steps live in [rootfs_steps/](../scripts/build_scripts/rootfs_steps/). Builders source them inside the privileged container; they are safe to apply again to the same image. See [Identity](engine/IDENTITY.md), [Display and input](engine/DISPLAY.md) and [Audio and MIDI](engine/AUDIO_MIDI.md) for Engine's shim mechanisms.
 

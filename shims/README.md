@@ -26,7 +26,7 @@ Renders the statically linked Mali backend of Looper X, Looperboard and Evil 2.7
 An emulated control surface for MPC, Force and MPC Sample: pads, buttons, the dial, Q-Links and the Sample's knobs. Preloaded into the app, which finds it as its panel's USB MIDI card, or on MPC Sample as its serial "Control Surface" card, and driven through `/run/mpcsurface.fifo`. See [mpcsurface](mpcsurface/README.md) for commands.
 
 ## montero
-Loads QML mods into Engine's UI, replacing its own files or adding new ones beside them. Built into Engine rootfs images, arm64 or armv7, with `new_instance.sh --montero`.
+Loads QML mods into Engine's UI, replacing its own files or adding new ones beside them. Built into Qt 6 Engine rootfs images, arm64 or armv7, with `new_instance.sh --montero` or a profile that includes it.
 
 ## pcmhold
 Gives the kernel's loopback sound card the channel counts of the card it stands in for, by holding its partner device open. Sheeran Looper X uses 8 out and 2 in.

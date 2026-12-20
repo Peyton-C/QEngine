@@ -100,6 +100,9 @@ pub struct BuildRecord {
     pub rootfs_complete: bool,
     pub montero: Option<Sourced<String>>,
     pub audio_card_name: Option<String>,
+    /// The build plan instance.env records: profile, MONTERO and where it came
+    /// from, the target's Qt and Engine release, mods and overlay.
+    pub plan: Value,
     /// build-info.json beside instance.env, or unknown for instances built
     /// before it existed.
     pub build_info: Value,
@@ -142,7 +145,7 @@ fn key_kind(key: &str) -> &'static str {
         "session"
     } else if launch::LAUNCH_KEYS.contains(&key) || key == "VIRGL" {
         "launch"
-    } else if launch::RECORD_KEYS.contains(&key) {
+    } else if launch::is_record_key(key) {
         "record"
     } else if launch::LEGACY_KEYS.contains(&key) {
         "legacy"
@@ -330,6 +333,7 @@ pub fn inspect(
             source: Source::Instance,
         }),
         audio_card_name: get("AUDIO_CARD_NAME"),
+        plan: crate::profile::report(&file, crate::profile::Origin::Instance),
         build_info,
     };
 

@@ -37,6 +37,10 @@ pub struct StartArgs {
     /// session's own directory and go with it.
     #[arg(long)]
     pub ephemeral: bool,
+    /// Launch settings for this run: default, or boot, which keeps the guest's
+    /// sound card with no host audio device. Never changes what is in the guest.
+    #[arg(long, value_name = "PROFILE")]
+    pub profile: Option<String>,
     /// Host audio backend for this run, as AUDIODEV_BACKEND; `none` keeps the
     /// guest's sound card without a host device.
     #[arg(long, value_name = "BACKEND")]
@@ -170,6 +174,7 @@ fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
             require_accel: a.require_accel.clone(),
             start_timeout: a.start_timeout,
             lease,
+            profile: a.profile.clone(),
         },
         program,
         wait: Duration::from_secs(a.timeout),

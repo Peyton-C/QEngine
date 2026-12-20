@@ -3,8 +3,11 @@
 # shims/montero/mods, for one guest architecture. Called by the Engine rootfs
 # builders when MONTERO=1; rootfs_steps/install_montero.sh installs the result.
 #
-# Usage: build_montero.sh --arch <arm64|armhf> --stage <dir>
+# Usage: build_montero.sh --arch <arm64|armhf> --stage <dir> [--mods <names>]
 #   --arch   the guest architecture to build for
+#   --mods   which mods to build, by directory name, separated by spaces or
+#            commas; "all", the default, is every one, and an empty list none,
+#            for the loader alone. A ci build passes the ones it asked for.
 #   --stage  the builder's staging directory. The mods are written under
 #            <stage>/montero-mods/<mod>/*.rcc, as MONTERO looks for them, and
 #            the loader as <stage>/montero_<arch>.so, named like the other
@@ -26,11 +29,13 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 . "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
 ARCH=""
 STAGE=""
+MODS=all
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --arch) ARCH="$2"; shift 2 ;;
         --stage) STAGE="$2"; shift 2 ;;
+        --mods) MODS="$(printf '%s' "$2" | tr ',' ' ')"; shift 2 ;;
         *) echo "ERROR: unrecognized argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -41,6 +46,12 @@ case "$ARCH" in
     *) echo "ERROR: --arch must be arm64 or armhf." >&2; exit 1 ;;
 esac
 [ -d "$STAGE" ] || { echo "ERROR: --stage must be an existing directory." >&2; exit 1; }
+if [ "$MODS" != all ]; then
+    for mod in $MODS; do
+        ls "$REPO_ROOT/shims/montero/mods/$mod/"*.qrc >/dev/null 2>&1 || {
+            echo "ERROR: no mod named $mod in shims/montero/mods." >&2; exit 1; }
+    done
+fi
 
 build_job_init
 trap 'build_job_finish $?' EXIT
@@ -51,6 +62,7 @@ IMAGE="$(build_image "$PLATFORM" debian:bookworm)"
 build_docker_run montero --rm --platform "$PLATFORM" \
     -e SHIM_ARCH="$ARCH" \
     -e EXPECT="$EXPECT" \
+    -e MODS="$MODS" \
     -v "$REPO_ROOT/shims:/shims:ro" \
     -v "$STAGE:/stage" \
     "$IMAGE" bash -c '
@@ -79,6 +91,7 @@ build_docker_run montero --rm --platform "$PLATFORM" \
         for qrc in /shims/montero/mods/*/*.qrc; do
             [ -e "$qrc" ] || continue
             mod="$(basename "$(dirname "$qrc")")"
+            case " $MODS " in " all "|*" $mod "*) ;; *) continue ;; esac
             mkdir -p "/stage/montero-mods/$mod"
             "$QT_LIBEXEC/rcc" -binary "$qrc" -o "/stage/montero-mods/$mod/$(basename "$qrc" .qrc).rcc"
             echo "    mod: $mod/$(basename "$qrc" .qrc).rcc"

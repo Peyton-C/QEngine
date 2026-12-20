@@ -17,7 +17,11 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 | `--firmware PATH` | Supplies firmware, required on every invocation |
 | `--device FAMILY` | Selects `engine`, `mpc`, `mpc-sample`, `drummodule` or `headrush`; QEngine checks the rootfs matches |
 | `--product-code CODE` | Selects the identity built into the rootfs |
-| `--montero` / `--no-montero` | Enables or removes MONTERO for Qt 6 Engine |
+| `--profile PROFILE` | Selects `minimal`, `desktop`, `ci` or `ci-minimal`; see [Profiles](../../docs/BUILDING.md#profiles) |
+| `--montero` / `--no-montero` / `--montero-auto` | Overrides the profile's MONTERO choice, or drops the override |
+| `--mods NAMES` | A `ci` build's mods |
+| `--overlay DIR` / `--no-overlay` | Copies a directory into the rootfs, or drops a recorded one |
+| `--dry-run` | Prints the resolved build plan and builds nothing |
 | `--size BYTES` | Sets rootfs capacity, normally 4 GiB |
 | `--force` | Rebuilds the rootfs while keeping writable disks |
 | `--binwalk` | Uses unverified extraction for this invocation |
@@ -64,7 +68,15 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `FIRMWARE_IMG` | Recorded source firmware path |
 | `ARCH` | Detected architecture, `arm64` or `armhf` |
 | `PRODUCT_CODE` | Requested build identity; blank uses the builder's default |
-| `MONTERO` | Recorded MONTERO build choice |
+| `MONTERO` | Whether the rootfs has MONTERO, 1 or 0 |
+| `BUILD_PROFILE` | The build profile, empty for none |
+| `MONTERO_OVERRIDE` | `on`, `off` or `auto`, kept across a profile change |
+| `MONTERO_SOURCE` | What decided `MONTERO`: `override`, `profile` or `builder` |
+| `MONTERO_UNAVAILABLE` | Why MONTERO was left out of a build that wanted it |
+| `GUEST_QT`, `ENGINE_RELEASE` | The Qt and Engine release read from the rootfs |
+| `INSTALLED_MODS`, `MONTERO_MODS_DIR` | The QEngine mods in the rootfs and where |
+| `CI_MODS` | The mods a `ci` build asked for |
+| `OVERLAY`, `OVERLAY_DIGEST` | The overlay directory and a digest of what went in |
 | `ROOTFS_IMG` | Application rootfs image |
 | `DATA_IMG` | Writable data disk |
 | `SD_IMG` | Extra drum module disk, `sdcard.img` or `content.img`, empty for families without one |
@@ -77,7 +89,7 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `SMP` | CPU count; the launcher defaults to 4 for armv7 and 8 for arm64, and legacy instances record 4 |
 | `GPU_MAX_OUTPUTS` | Display count; `new_instance.sh` records 3 for JP22 from the product registry |
 
-Changing `PRODUCT_CODE` or `MONTERO` in this file does not modify an existing rootfs. Rebuild with the corresponding options. `DEVICE` and `ARCH` must agree with the built firmware; use another instance for a different target.
+Changing `PRODUCT_CODE`, `MONTERO` or the build plan's keys in this file does not modify an existing rootfs. Rebuild with the corresponding options. Only builds with a profile, a MONTERO override or an overlay record the keys after `MONTERO`; an unprofiled build writes the file as it did before profiles. `DEVICE` and `ARCH` must agree with the built firmware; use another instance for a different target.
 
 Pass other QEMU overrides through the environment:
 
@@ -109,7 +121,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
     --firmware /path/to/SYSTEMONE-5.0.4-Update.img --force
 ```
 
-QEngine keeps the recorded product-code and MONTERO choices unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
+QEngine keeps the recorded product code, profile, MONTERO override, mods and overlay unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
 
 Every creation run rewrites `instance.env`, even when it reuses a completed rootfs. Save custom ports, display settings and other overrides before running it, then reapply them. Without `--force`, changed firmware or build options do not replace an existing completed rootfs. A build that fails or is cancelled leaves the instance as it was, unless it stopped while replacing files, which `.build` marks; rerun it.
 

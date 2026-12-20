@@ -1,0 +1,1212 @@
+//! Build profiles, MONTERO's override and the overlay, without building
+//! anything. build_profile.sh's rules run on their own over a table of cases;
+//! the real new_instance.sh runs as far as its plan against fixture instances
+//! whose rootfs is a directory a stand-in debugfs reads; and the rootfs steps
+//! run over scratch directories laid out like a rootfs.
+
+mod common;
+
+use common::{S, repo};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+const OUTPUTS: &[&str] = &[
+    "BUILD_PROFILE",
+    "BUILD_PROFILE_SOURCE",
+    "MONTERO_OVERRIDE",
+    "MONTERO_OVERRIDE_SOURCE",
+    "RECORD_OVERRIDE",
+    "MONTERO_REQUESTED",
+    "MONTERO_SOURCE",
+    "MONTERO",
+    "MONTERO_UNAVAILABLE_REASON",
+    "CI_MODS",
+    "INSTALLED_MODS",
+    "MONTERO_MODS_LIST",
+    "MONTERO_MODS_DIR",
+    "MONTERO_MODS_ONLY",
+    "PLAN_ERROR_CODE",
+    "PLAN_WARNINGS",
+];
+
+/// build_profile.sh's two calls, under the shell new_instance.sh runs in, with
+/// `inputs` as its variables. MONTERO_CAPABLE defaults to 1, ENGINE_BUILDER
+/// to 1 and MODS_ROOT to the checkout's mods.
+fn resolve(inputs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    let script = repo().join("scripts/build_scripts/build_profile.sh");
+    let mut env: BTreeMap<String, String> = [
+        ("MONTERO_CAPABLE", "1"),
+        ("ENGINE_BUILDER", "1"),
+        ("MODS_ROOT", &repo().join("shims/montero/mods").display().to_string()),
+    ]
+    .iter()
+    .map(|(k, v)| (k.to_string(), v.to_string()))
+    .collect();
+    for (k, v) in inputs {
+        env.insert(k.to_string(), v.to_string());
+    }
+    let body = format!(
+        r#"set -eu
+. "$1"
+rc=0
+if resolve_build_profile; then finish_build_plan || rc=$?; else rc=$?; fi
+echo "rc=$rc"
+for k in {}; do eval "v=\"\${{$k:-}}\""; printf '%s=%s\n' "$k" "$v" | tr '\n' '|'; echo; done"#,
+        OUTPUTS.join(" ")
+    );
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(body)
+        .arg("bash")
+        .arg(&script)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .envs(&env)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    String::from_utf8(out.stdout)
+        .unwrap()
+        .lines()
+        .filter_map(|l| {
+            let l = l.trim_end_matches('|');
+            l.split_once('=').map(|(k, v)| (k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// The migration and precedence table, case by case: the inputs, then what
+/// must come out. `E` is PLAN_ERROR_CODE and `W` a word the warnings carry.
+#[test]
+fn precedence_and_migration_table() {
+    type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]);
+    let cases: &[Case] = &[
+        // New instances.
+        (
+            "unprofiled default",
+            &[],
+            &[
+                ("rc", "0"),
+                ("BUILD_PROFILE", ""),
+                ("MONTERO_OVERRIDE", "auto"),
+                ("MONTERO_OVERRIDE_SOURCE", "default"),
+                ("RECORD_OVERRIDE", "0"),
+                ("MONTERO_SOURCE", "builder"),
+                ("MONTERO", "0"),
+            ],
+        ),
+        (
+            "unprofiled --montero",
+            &[("ARG_MONTERO", "on")],
+            &[
+                ("MONTERO_OVERRIDE_SOURCE", "argument"),
+                ("RECORD_OVERRIDE", "1"),
+                ("MONTERO_SOURCE", "override"),
+                ("MONTERO", "1"),
+                ("MONTERO_MODS_LIST", "all"),
+                ("INSTALLED_MODS", "flx10"),
+                ("MONTERO_MODS_DIR", "/root/montero/mods"),
+                ("MONTERO_MODS_ONLY", "0"),
+            ],
+        ),
+        (
+            "desktop",
+            &[("ARG_PROFILE", "desktop")],
+            &[
+                ("BUILD_PROFILE_SOURCE", "argument"),
+                ("MONTERO_OVERRIDE", "auto"),
+                ("RECORD_OVERRIDE", "1"),
+                ("MONTERO_SOURCE", "profile"),
+                ("MONTERO", "1"),
+                ("INSTALLED_MODS", "flx10"),
+            ],
+        ),
+        (
+            "desktop on a target without Qt 6 leaves MONTERO out",
+            &[
+                ("ARG_PROFILE", "desktop"),
+                ("MONTERO_CAPABLE", "0"),
+                ("MONTERO_UNAVAILABLE", "Qt 5"),
+            ],
+            &[
+                ("rc", "0"),
+                ("MONTERO_REQUESTED", "1"),
+                ("MONTERO", "0"),
+                ("MONTERO_UNAVAILABLE_REASON", "Qt 5"),
+                ("W", "left out"),
+            ],
+        ),
+        (
+            "explicit --montero on a target without Qt 6 is refused",
+            &[
+                ("ARG_PROFILE", "desktop"),
+                ("ARG_MONTERO", "on"),
+                ("MONTERO_CAPABLE", "0"),
+                ("MONTERO_UNAVAILABLE", "Qt 5"),
+            ],
+            &[("rc", "1"), ("E", "montero_unsupported")],
+        ),
+        (
+            "ci fails its preflight without MONTERO",
+            &[("ARG_PROFILE", "ci"), ("MONTERO_CAPABLE", "0")],
+            &[("rc", "1"), ("E", "instrumentation_unavailable")],
+        ),
+        (
+            "ci with no mods: the loader and an empty directory of its own",
+            &[("ARG_PROFILE", "ci")],
+            &[
+                ("MONTERO", "1"),
+                ("CI_MODS", ""),
+                ("MONTERO_MODS_LIST", ""),
+                ("INSTALLED_MODS", ""),
+                ("MONTERO_MODS_DIR", "/usr/share/qengine/montero-mods"),
+                ("MONTERO_MODS_ONLY", "1"),
+            ],
+        ),
+        (
+            "ci with the mods asked for",
+            &[("ARG_PROFILE", "ci"), ("ARG_MODS_GIVEN", "1"), ("ARG_MODS", "flx10")],
+            &[
+                ("CI_MODS", "flx10"),
+                ("MONTERO_MODS_LIST", "flx10"),
+                ("INSTALLED_MODS", "flx10"),
+            ],
+        ),
+        (
+            "ci --no-montero",
+            &[("ARG_PROFILE", "ci"), ("ARG_MONTERO", "off")],
+            &[("rc", "1"), ("E", "ci_needs_montero")],
+        ),
+        (
+            "ci-minimal",
+            &[("ARG_PROFILE", "ci-minimal")],
+            &[("rc", "0"), ("MONTERO", "0"), ("MONTERO_SOURCE", "profile")],
+        ),
+        (
+            "ci-minimal --montero",
+            &[("ARG_PROFILE", "ci-minimal"), ("ARG_MONTERO", "on")],
+            &[("rc", "1"), ("E", "ci_minimal_instrumented")],
+        ),
+        (
+            "minimal --montero: the loader alone",
+            &[("ARG_PROFILE", "minimal"), ("ARG_MONTERO", "on")],
+            &[
+                ("MONTERO", "1"),
+                ("MONTERO_MODS_LIST", ""),
+                ("INSTALLED_MODS", ""),
+                ("MONTERO_MODS_DIR", "/root/montero/mods"),
+            ],
+        ),
+        (
+            "minimal",
+            &[("ARG_PROFILE", "minimal")],
+            &[("MONTERO", "0"), ("MONTERO_SOURCE", "profile")],
+        ),
+        (
+            "--mods without ci",
+            &[("ARG_MODS_GIVEN", "1"), ("ARG_MODS", "flx10")],
+            &[("rc", "1"), ("E", "mods_need_ci")],
+        ),
+        (
+            "an unknown mod",
+            &[
+                ("ARG_PROFILE", "ci"),
+                ("ARG_MODS_GIVEN", "1"),
+                ("ARG_MODS", "flx10,nope"),
+            ],
+            &[("rc", "1"), ("E", "unknown_mod")],
+        ),
+        (
+            "an unknown profile",
+            &[("ARG_PROFILE", "boot")],
+            &[("rc", "1"), ("E", "unknown_profile")],
+        ),
+        (
+            "not an Engine builder, unprofiled",
+            &[("ENGINE_BUILDER", "0")],
+            &[("rc", "0"), ("MONTERO", "0")],
+        ),
+        (
+            "not an Engine builder, --montero",
+            &[("ENGINE_BUILDER", "0"), ("ARG_MONTERO", "on")],
+            &[("rc", "1"), ("E", "montero_unsupported")],
+        ),
+        (
+            "not an Engine builder, desktop",
+            &[("ENGINE_BUILDER", "0"), ("ARG_PROFILE", "desktop")],
+            &[
+                ("rc", "0"),
+                ("MONTERO", "0"),
+                (
+                    "MONTERO_UNAVAILABLE_REASON",
+                    "this firmware is not built by an Engine builder",
+                ),
+            ],
+        ),
+        // Instances from before profiles: MONTERO alone.
+        (
+            "old MONTERO=1, plain rebuild keeps it and writes no override",
+            &[("REC_EXISTS", "1"), ("REC_MONTERO", "1")],
+            &[
+                ("MONTERO_OVERRIDE", "on"),
+                ("MONTERO_OVERRIDE_SOURCE", "legacy"),
+                ("RECORD_OVERRIDE", "0"),
+                ("MONTERO", "1"),
+                ("PLAN_WARNINGS", ""),
+            ],
+        ),
+        (
+            "old MONTERO=0, plain rebuild",
+            &[("REC_EXISTS", "1"), ("REC_MONTERO", "0")],
+            &[
+                ("MONTERO_OVERRIDE", "auto"),
+                ("MONTERO_OVERRIDE_SOURCE", "legacy"),
+                ("RECORD_OVERRIDE", "0"),
+                ("MONTERO_SOURCE", "builder"),
+                ("MONTERO", "0"),
+                ("PLAN_WARNINGS", ""),
+            ],
+        ),
+        (
+            "old MONTERO=1, first profile: on",
+            &[("REC_EXISTS", "1"), ("REC_MONTERO", "1"), ("ARG_PROFILE", "minimal")],
+            &[
+                ("MONTERO_OVERRIDE", "on"),
+                ("MONTERO_OVERRIDE_SOURCE", "migrated"),
+                ("RECORD_OVERRIDE", "1"),
+                ("MONTERO_SOURCE", "override"),
+                ("MONTERO", "1"),
+                ("W", "kept as the override on"),
+            ],
+        ),
+        (
+            "old MONTERO=0, first profile: auto, with the warning",
+            &[("REC_EXISTS", "1"), ("REC_MONTERO", "0"), ("ARG_PROFILE", "desktop")],
+            &[
+                ("MONTERO_OVERRIDE", "auto"),
+                ("MONTERO_OVERRIDE_SOURCE", "migrated"),
+                ("MONTERO_SOURCE", "profile"),
+                ("MONTERO", "1"),
+                ("W", "cannot be told from the old default"),
+            ],
+        ),
+        (
+            "old MONTERO=0, first profile with --no-montero keeps it off",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_MONTERO", "0"),
+                ("ARG_PROFILE", "desktop"),
+                ("ARG_MONTERO", "off"),
+            ],
+            &[
+                ("MONTERO_OVERRIDE", "off"),
+                ("MONTERO_OVERRIDE_SOURCE", "argument"),
+                ("MONTERO", "0"),
+                ("PLAN_WARNINGS", ""),
+            ],
+        ),
+        (
+            "old MONTERO=1 to ci-minimal is refused, whatever the label says",
+            &[("REC_EXISTS", "1"), ("REC_MONTERO", "1"), ("ARG_PROFILE", "ci-minimal")],
+            &[("rc", "1"), ("E", "ci_minimal_instrumented")],
+        ),
+        (
+            "old MONTERO=1 on a target that cannot take it",
+            &[("REC_EXISTS", "1"), ("REC_MONTERO", "1"), ("MONTERO_CAPABLE", "0")],
+            &[("rc", "1"), ("E", "montero_unsupported")],
+        ),
+        // Profiled instances: a profile change drops the old default and keeps
+        // an override.
+        (
+            "desktop's default goes with it",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "desktop"),
+                ("REC_OVERRIDE", "auto"),
+                ("REC_MONTERO", "1"),
+                ("ARG_PROFILE", "minimal"),
+            ],
+            &[
+                ("MONTERO_OVERRIDE", "auto"),
+                ("MONTERO_OVERRIDE_SOURCE", "instance"),
+                ("MONTERO_SOURCE", "profile"),
+                ("MONTERO", "0"),
+            ],
+        ),
+        (
+            "an override stays across a profile change",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "minimal"),
+                ("REC_OVERRIDE", "on"),
+                ("REC_MONTERO", "1"),
+                ("ARG_PROFILE", "desktop"),
+            ],
+            &[
+                ("MONTERO_OVERRIDE", "on"),
+                ("MONTERO_OVERRIDE_SOURCE", "instance"),
+                ("MONTERO_SOURCE", "override"),
+                ("MONTERO", "1"),
+            ],
+        ),
+        (
+            "an off override stays and ci refuses it",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "desktop"),
+                ("REC_OVERRIDE", "off"),
+                ("REC_MONTERO", "0"),
+                ("ARG_PROFILE", "ci"),
+            ],
+            &[("rc", "1"), ("E", "ci_needs_montero")],
+        ),
+        (
+            "--montero-auto drops the override",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "desktop"),
+                ("REC_OVERRIDE", "off"),
+                ("REC_MONTERO", "0"),
+                ("ARG_MONTERO", "auto"),
+            ],
+            &[
+                ("MONTERO_OVERRIDE", "auto"),
+                ("MONTERO_OVERRIDE_SOURCE", "argument"),
+                ("MONTERO_SOURCE", "profile"),
+                ("MONTERO", "1"),
+            ],
+        ),
+        (
+            "the profile is kept by a plain rebuild",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "ci-minimal"),
+                ("REC_OVERRIDE", "auto"),
+                ("REC_MONTERO", "0"),
+            ],
+            &[
+                ("BUILD_PROFILE", "ci-minimal"),
+                ("BUILD_PROFILE_SOURCE", "instance"),
+                ("MONTERO", "0"),
+            ],
+        ),
+        (
+            "ci keeps its mods",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "ci"),
+                ("REC_OVERRIDE", "auto"),
+                ("REC_MONTERO", "1"),
+                ("REC_CI_MODS", "flx10"),
+            ],
+            &[("CI_MODS", "flx10"), ("INSTALLED_MODS", "flx10")],
+        ),
+        (
+            "ci's mods go when the profile does",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "ci"),
+                ("REC_OVERRIDE", "auto"),
+                ("REC_MONTERO", "1"),
+                ("REC_CI_MODS", "flx10"),
+                ("ARG_PROFILE", "desktop"),
+            ],
+            &[("CI_MODS", ""), ("MONTERO_MODS_ONLY", "0"), ("W", "is dropped")],
+        ),
+        (
+            "--mods '' asks for none",
+            &[
+                ("REC_EXISTS", "1"),
+                ("REC_PROFILE", "ci"),
+                ("REC_OVERRIDE", "auto"),
+                ("REC_MONTERO", "1"),
+                ("REC_CI_MODS", "flx10"),
+                ("ARG_MODS_GIVEN", "1"),
+                ("ARG_MODS", ""),
+            ],
+            &[("CI_MODS", ""), ("INSTALLED_MODS", "")],
+        ),
+    ];
+    for (name, inputs, want) in cases {
+        let got = resolve(inputs);
+        for (k, v) in *want {
+            match *k {
+                "E" => assert_eq!(got["PLAN_ERROR_CODE"], *v, "{name}: {got:?}"),
+                "W" => assert!(
+                    got["PLAN_WARNINGS"].contains(v),
+                    "{name}: warnings {:?}",
+                    got["PLAN_WARNINGS"]
+                ),
+                k => assert_eq!(got.get(k).map(String::as_str), Some(*v), "{name}: {k} in {got:?}"),
+            }
+        }
+        if !want.iter().any(|(k, _)| *k == "rc") {
+            assert_eq!(got["rc"], "0", "{name}: {got:?}");
+        }
+    }
+}
+
+/// A scratch root that runs the real new_instance.sh as far as its plan.
+struct P {
+    s: S,
+}
+
+const SCRIPTS: &[&str] = &[
+    "new_instance.sh",
+    "build_job.sh",
+    "cancel_build.sh",
+    "extract_rootfs.sh",
+    "build_profile.sh",
+    "detect_guest.sh",
+    "overlay.py",
+];
+
+impl P {
+    fn new() -> P {
+        let s = S::new();
+        let root = s.root.path();
+        let real = repo().join("scripts/build_scripts");
+        for f in SCRIPTS {
+            fs::copy(real.join(f), root.join("scripts/build_scripts").join(f)).unwrap();
+        }
+        let mods = root.join("shims/montero/mods/flx10");
+        fs::create_dir_all(&mods).unwrap();
+        for e in fs::read_dir(repo().join("shims/montero/mods/flx10")).unwrap() {
+            let e = e.unwrap();
+            fs::copy(e.path(), mods.join(e.file_name())).unwrap();
+        }
+        let debugfs = root.join("bin/debugfs");
+        fs::copy(repo().join("crates/qengine-cli/tests/support/debugfs"), &debugfs).unwrap();
+        fs::set_permissions(&debugfs, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(root.join("fw.img"), b"firmware\n").unwrap();
+        P { s }
+    }
+
+    fn root(&self) -> PathBuf {
+        self.s.root.path()
+    }
+
+    /// The modern-arm64 fixture, MONTERO=1, with a rootfs of `qt` and the
+    /// given extra instance.env lines in place of its MONTERO line.
+    fn instance(&self, name: &str, qt: &str, record: &str) -> PathBuf {
+        self.s.root.add_fixture("modern-arm64", name);
+        let dir = self.s.root.instance_dir(name);
+        let env = dir.join("instance.env");
+        let text = fs::read_to_string(&env).unwrap().replace("MONTERO=1\n", record);
+        fs::write(&env, text).unwrap();
+        let tree = dir.join("rootfs.img.tree");
+        for d in ["lib", "usr/lib", "usr/Engine/Scripts"] {
+            fs::create_dir_all(tree.join(d)).unwrap();
+        }
+        fs::write(tree.join("lib/ld-linux-aarch64.so.1"), b"").unwrap();
+        if qt.starts_with('6') {
+            fs::write(tree.join(format!("usr/lib/libQt6Core.so.{qt}")), b"").unwrap();
+            fs::write(
+                tree.join("usr/Engine/Scripts/publish_manifest.yml"),
+                "version: 1\nrelease:\n  version: 5.3.0\n  commit: df4eb4ab4688\n",
+            )
+            .unwrap();
+            fs::write(tree.join("usr/Engine/Engine"), b"\x7fELF").unwrap();
+        } else {
+            fs::write(tree.join(format!("usr/lib/libQt5Core.so.{qt}")), b"").unwrap();
+            fs::write(tree.join("usr/Engine/Engine"), b"\x7fELF\0\x014.3.4.8e09db28ef\0\x02").unwrap();
+        }
+        dir
+    }
+
+    fn q(&self, args: &[&str]) -> (i32, Value) {
+        self.s.q(args)
+    }
+
+    fn plan(&self, name: &str, extra: &[&str]) -> (i32, Value) {
+        let fw = self.root().join("fw.img").display().to_string();
+        let mut args = vec!["build", name, "--firmware", &fw, "--dry-run"];
+        args.extend_from_slice(extra);
+        self.q(&args)
+    }
+}
+
+const DESKTOP: &str = "MONTERO=1\nBUILD_PROFILE=desktop\nMONTERO_OVERRIDE=auto\nMONTERO_SOURCE=profile\n\
+    MONTERO_UNAVAILABLE=''\nGUEST_QT=6.7.2\nENGINE_RELEASE=5.3.0\nINSTALLED_MODS=flx10\n\
+    MONTERO_MODS_DIR=/root/montero/mods\nOVERLAY=''\nOVERLAY_DIGEST=\n";
+
+#[test]
+fn dry_run_reports_the_plan_and_changes_nothing() {
+    let p = P::new();
+    let dir = p.instance("old", "6.7.2", "MONTERO=1\n");
+    let before = common::snapshot(&dir);
+    let (code, v) = p.plan("old", &[]);
+    assert_eq!(code, 0, "{v}");
+    let r = &v["result"];
+    assert_eq!(v["operation"], "build.plan");
+    assert_eq!(r["profile"]["value"], Value::Null);
+    assert_eq!(r["montero"]["effective"], true);
+    assert_eq!(r["montero"]["override"]["source"], "legacy");
+    assert_eq!(r["target"]["qt"], "6.7.2");
+    assert_eq!(r["target"]["engine_release"], "5.3.0");
+    assert_eq!(r["mods"]["installed"][0], "flx10");
+    assert_eq!(r["rebuilds_rootfs"], false);
+    assert_eq!(common::snapshot(&dir), before, "a dry run wrote into the instance");
+    // No lock taken, no build directory left.
+    assert!(!dir.join(".run.lock").exists());
+    let builds = p.root().join("build/builds");
+    assert!(!builds.exists() || fs::read_dir(&builds).unwrap().next().is_none());
+
+    // Run by hand inside another build's environment, a dry run leaves that
+    // build's workspace alone.
+    let other = p.root().join("build/builds/otherbuild1");
+    fs::create_dir_all(other.join("work")).unwrap();
+    fs::write(other.join("work/keep"), b"x").unwrap();
+    let out = Command::new(p.root().join("scripts/build_scripts/new_instance.sh"))
+        .args(["--name", "old", "--firmware"])
+        .arg(p.root().join("fw.img"))
+        .arg("--dry-run")
+        .env_clear()
+        .envs(p.s.root.base_env())
+        .env("QENGINE_BUILD_ID", "otherbuild1")
+        .env("QENGINE_BUILD_DIR", &other)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(other.join("work/keep").exists());
+    fs::remove_dir_all(&other).unwrap();
+
+    // Selecting a profile on a kept rootfs that would change it needs --force.
+    let (code, v) = p.plan("old", &["--profile", "desktop"]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["code"], "rebuild_required");
+    let plan = &v["error"]["details"]["plan"];
+    assert_eq!(plan["profile"]["value"], "desktop");
+    assert_eq!(plan["montero"]["override"]["source"], "migrated");
+    assert!(
+        plan["warnings"][0]
+            .as_str()
+            .unwrap()
+            .contains("kept as the override on")
+    );
+    assert_eq!(common::snapshot(&dir), before);
+}
+
+#[test]
+fn dry_run_and_inspect_agree_on_a_profiled_instance() {
+    let p = P::new();
+    p.instance("desk", "6.7.2", DESKTOP);
+    let (code, v) = p.plan("desk", &[]);
+    assert_eq!(code, 0, "{v}");
+    let planned = &v["result"];
+    let (code, v) = p.q(&["inspect", "desk", "--no-host-probe"]);
+    assert_eq!(code, 0, "{v}");
+    let inspected = &v["result"]["build"]["plan"];
+    for path in [
+        &["profile", "value"][..],
+        &["montero", "effective"],
+        &["montero", "source"],
+        &["montero", "override", "value"],
+        &["target", "qt"],
+        &["target", "engine_release"],
+        &["mods", "installed"],
+        &["mods", "directory"],
+        &["features"],
+    ] {
+        let get = |v: &Value| path.iter().fold(v.clone(), |v, k| v[*k].clone());
+        assert_eq!(get(planned), get(inspected), "{path:?}");
+    }
+    assert_eq!(planned["profile"]["source"], "instance");
+    // The plan's keys are build records, not unknown keys.
+    let config = v["result"]["config"].as_array().unwrap();
+    for key in ["BUILD_PROFILE", "MONTERO_OVERRIDE", "INSTALLED_MODS", "OVERLAY_DIGEST"] {
+        let k = config.iter().find(|c| c["key"] == key).unwrap();
+        assert_eq!(k["kind"], "record", "{key}");
+    }
+    // A change of profile on the kept rootfs: the old default goes.
+    let (code, v) = p.plan("desk", &["--profile", "minimal"]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["details"]["plan"]["montero"]["effective"], false);
+}
+
+#[test]
+fn a_kept_rootfs_without_a_record_is_not_relabelled() {
+    let p = P::new();
+    let dir = p.instance("bare", "6.7.2", "MONTERO=0\n");
+    fs::remove_file(dir.join("instance.env")).unwrap();
+    let fw = p.root().join("fw.img").display().to_string();
+    let (code, v) = p.q(&["build", "bare", "--firmware", &fw, "--device", "engine", "--dry-run"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = p.q(&[
+        "build",
+        "bare",
+        "--firmware",
+        &fw,
+        "--device",
+        "engine",
+        "--profile",
+        "ci-minimal",
+        "--dry-run",
+    ]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["code"], "rebuild_required");
+}
+
+#[test]
+fn unsupported_requests_are_refused() {
+    let p = P::new();
+    p.instance("qt5", "5.15.2", "MONTERO=0\n");
+    let (code, v) = p.plan("qt5", &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["target"]["qt"], "5.15.2");
+    assert_eq!(v["result"]["target"]["engine_release"], "4.3.4");
+
+    let (code, v) = p.plan("qt5", &["--montero"]);
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["error"]["code"], "montero_unsupported");
+    assert!(v["error"]["message"].as_str().unwrap().contains("Qt 5.15.2"));
+
+    let (code, v) = p.plan("qt5", &["--profile", "ci"]);
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["error"]["code"], "instrumentation_unavailable");
+
+    let (code, v) = p.plan("qt5", &["--profile", "ci-minimal", "--montero"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "ci_minimal_instrumented");
+
+    let (code, v) = p.plan("qt5", &["--mods", "flx10"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "mods_need_ci");
+
+    // Checked before new_instance.sh runs.
+    let (code, v) = p.plan("qt5", &["--profile", "boot"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "unknown_profile");
+    assert!(v["error"]["message"].as_str().unwrap().contains("launch profile"));
+
+    // desktop on Qt 5: MONTERO reported unavailable, the profile still applies.
+    let (code, v) = p.plan("qt5", &["--profile", "desktop"]);
+    assert_eq!(code, 4, "the kept rootfs would change profile: {v}");
+    let plan = &v["error"]["details"]["plan"];
+    assert_eq!(plan["montero"]["requested"], true);
+    assert_eq!(plan["montero"]["effective"], false);
+    assert!(plan["montero"]["unavailable"].as_str().unwrap().contains("needs Qt 6"));
+    assert_eq!(
+        plan["features"][0]["reason"],
+        "needs MONTERO, which this build does not have"
+    );
+
+    // An instance that asked for MONTERO off is reported so, though its target
+    // could not have taken it anyway.
+    p.instance(
+        "qt5off",
+        "5.15.2",
+        "MONTERO=0\nBUILD_PROFILE=desktop\nMONTERO_OVERRIDE=off\nMONTERO_REQUESTED=0\nMONTERO_SOURCE=override\n\
+         MONTERO_UNAVAILABLE=Qt\\ 5\nGUEST_QT=5.15.2\nENGINE_RELEASE=4.3.4\nINSTALLED_MODS=''\nMONTERO_MODS_DIR=\n\
+         OVERLAY=''\nOVERLAY_DIGEST=\n",
+    );
+    let (code, v) = p.plan("qt5off", &[]);
+    assert_eq!(code, 0, "{v}");
+    let (_, i) = p.q(&["inspect", "qt5off", "--no-host-probe"]);
+    assert_eq!(v["result"]["montero"]["requested"], false);
+    assert_eq!(i["result"]["build"]["plan"]["montero"]["requested"], false);
+}
+
+#[test]
+fn a_refused_build_fails_before_anything_is_built() {
+    let p = P::new();
+    let dir = p.instance("ref", "6.7.2", DESKTOP);
+    let before = common::snapshot(&dir);
+    let fw = p.root().join("fw.img").display().to_string();
+    let (code, v) = p.q(&[
+        "build",
+        "ref",
+        "--firmware",
+        &fw,
+        "--profile",
+        "ci-minimal",
+        "--montero",
+        "--wait",
+        "--timeout",
+        "60",
+    ]);
+    assert_eq!(code, 5, "{v}");
+    assert_eq!(v["error"]["code"], "build_failed");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("uninstrumented reference"),
+        "{v}"
+    );
+    let id = v["id"].as_str().unwrap();
+    // The plan it refused is in the build's record.
+    let (_, b) = p.q(&["build", "inspect", id]);
+    assert_eq!(
+        b["result"]["observed"]["plan"]["error"]["code"],
+        "ci_minimal_instrumented"
+    );
+    assert_eq!(
+        b["result"]["observed"]["resources"]["containers"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
+    );
+    let mut after = common::snapshot(&dir);
+    after.remove(&dir.join(".run.lock"));
+    assert_eq!(after, before);
+}
+
+#[test]
+fn the_overlay_is_checked_and_recorded() {
+    let p = P::new();
+    p.instance("ov", "6.7.2", DESKTOP);
+    let ok = p.root().join("overlay-ok");
+    fs::create_dir_all(ok.join("etc/qengine")).unwrap();
+    fs::write(ok.join("etc/qengine/hello"), b"hi\n").unwrap();
+    let (code, v) = p.plan("ov", &["--overlay", ok.to_str().unwrap()]);
+    // A new overlay changes a kept rootfs.
+    assert_eq!(code, 4, "{v}");
+    let plan = &v["error"]["details"]["plan"];
+    assert_eq!(plan["overlay"]["path"], ok.display().to_string());
+    let digest = plan["overlay"]["digest"].as_str().unwrap().to_string();
+    assert!(digest.starts_with("sha256:"));
+    // The same content gives the same digest.
+    let (_, v) = p.plan("ov", &["--overlay", ok.to_str().unwrap()]);
+    assert_eq!(v["error"]["details"]["plan"]["overlay"]["digest"], digest);
+
+    // An instance from before overlays records no digest, which is not the
+    // one just worked out.
+    p.instance("old", "6.7.2", "MONTERO=1\n");
+    let (code, v) = p.plan("old", &["--overlay", ok.to_str().unwrap()]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["code"], "rebuild_required");
+    assert!(v["error"]["message"].as_str().unwrap().contains("overlay"), "{v}");
+
+    let bad = p.root().join("overlay-bad");
+    fs::create_dir_all(bad.join("usr/Engine/qml")).unwrap();
+    fs::write(bad.join("usr/Engine/Engine"), b"\x7fELF...").unwrap();
+    fs::write(bad.join("usr/Engine/qml/Main.qml"), b"Item {}").unwrap();
+    let (code, v) = p.plan("ov", &["--overlay", bad.to_str().unwrap()]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "overlay_refused");
+
+    let (code, v) = p.plan("ov", &["--overlay", "/nonexistent/overlay"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "overlay_not_found");
+}
+
+#[test]
+fn start_profiles_choose_launch_settings_only() {
+    let s = S::new();
+    s.instance("rt");
+    let (code, v) = s.q(&["start", "rt", "--profile", "desktop"]);
+    assert_eq!(code, 2, "{v}");
+    assert_eq!(v["error"]["code"], "build_profile_at_start");
+    let (code, v) = s.q(&["start", "rt", "--profile", "boot"]);
+    assert_eq!(code, 0, "{v}");
+    let r = &v["result"];
+    assert_eq!(r["options"]["profile"], "boot");
+    assert_eq!(r["options"]["audio_backend"], "none");
+    // The build's own settings, which the launch profile cannot change.
+    assert_eq!(r["summary"]["montero"], true);
+    assert_eq!(r["summary"]["build_profile"], Value::Null);
+    let id = r["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["stop", &id, "--force"]);
+    assert_eq!(code, 0, "{v}");
+}
+
+/// Runs `script` with every rootfs step sourced, under the shell the
+/// privileged container uses, over `root`.
+fn steps(script: &str, root: &Path) -> (bool, String) {
+    let steps = repo().join("scripts/build_scripts/rootfs_steps");
+    let out = Command::new("/bin/bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\nfor f in \"$1\"/*.sh; do . \"$f\"; done\nR=\"$2\"\n{script}"
+        ))
+        .arg("bash")
+        .arg(&steps)
+        .arg(root)
+        .output()
+        .unwrap();
+    (
+        out.status.success(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+fn rootfs() -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    let r = t.path();
+    for d in [
+        "etc/systemd/system/engine.service.d",
+        "usr/lib/systemd/system",
+        "usr/Engine/Scripts",
+        "root",
+    ] {
+        fs::create_dir_all(r.join(d)).unwrap();
+    }
+    fs::write(r.join("etc/hosts"), "127.0.0.1 localhost\n").unwrap();
+    fs::write(r.join("etc/nsswitch.conf"), "hosts: files myhostname dns\n").unwrap();
+    fs::write(r.join("usr/Engine/Engine"), b"\x7fELF engine").unwrap();
+    fs::write(
+        r.join("usr/Engine/Scripts/engine"),
+        "#!/bin/sh\n/usr/Engine/Engine -x\n",
+    )
+    .unwrap();
+    std::os::unix::fs::symlink("Engine", r.join("usr/Engine/JC11")).unwrap();
+    std::os::unix::fs::symlink("../usr/Engine", r.join("etc/engine-link")).unwrap();
+    fs::write(
+        r.join("usr/lib/systemd/system/engine.service"),
+        "[Service]\nExecStart=/usr/Engine/Scripts/runengine\nEnvironment=LD_PRELOAD=/usr/lib/vendor.so\n",
+    )
+    .unwrap();
+    t
+}
+
+#[test]
+fn overlay_step_refuses_engine_binaries_and_qml() {
+    let t = rootfs();
+    let r = t.path();
+    let ov = tempfile::tempdir().unwrap();
+    let o = ov.path();
+    fs::create_dir_all(o.join("etc/engine-link")).unwrap();
+    fs::create_dir_all(o.join("usr/Engine")).unwrap();
+    // Not an ELF itself, but it would replace one, through a link in /etc.
+    fs::write(o.join("etc/engine-link/Engine"), b"#!/bin/sh\n").unwrap();
+    // A link that is itself the Engine binary, replaced.
+    fs::write(o.join("usr/Engine/JC11"), b"text").unwrap();
+    fs::write(o.join("etc/Main.qml"), b"Item {}").unwrap();
+    fs::write(o.join("etc/motd"), b"hello\n").unwrap();
+    let engine = fs::read(r.join("usr/Engine/Engine")).unwrap();
+    let (ok, out) = steps(&format!("apply_overlay \"$R\" {}", o.display()), r);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("/etc/engine-link/Engine would replace the application's executable"),
+        "{out}"
+    );
+    assert!(out.contains("/usr/Engine/JC11 would replace"), "{out}");
+    assert!(out.contains("/etc/Main.qml QML"), "{out}");
+    // Nothing of it went in.
+    assert!(!r.join("etc/motd").exists());
+    assert_eq!(fs::read(r.join("usr/Engine/Engine")).unwrap(), engine);
+
+    // Two names for one place, and links where the build writes later.
+    std::os::unix::fs::symlink("usr/lib", r.join("lib")).unwrap();
+    fs::create_dir_all(r.join("usr/lib/foo")).unwrap();
+    let ov = tempfile::tempdir().unwrap();
+    let o = ov.path();
+    fs::create_dir_all(o.join("lib/foo")).unwrap();
+    fs::create_dir_all(o.join("usr/lib/foo")).unwrap();
+    fs::create_dir_all(o.join("etc/systemd/system")).unwrap();
+    fs::write(o.join("lib/foo/x"), b"a").unwrap();
+    fs::write(o.join("usr/lib/foo/x"), b"b").unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", o.join("etc/hosts")).unwrap();
+    std::os::unix::fs::symlink("/out", o.join("etc/systemd/system/other.service.d")).unwrap();
+    let (ok, out) = steps(&format!("apply_overlay \"$R\" {}", o.display()), r);
+    assert!(!ok, "{out}");
+    assert!(out.contains("lands on /usr/lib/foo/x as /lib/foo/x does"), "{out}");
+    assert!(out.contains("/etc/hosts is a link at /etc/hosts"), "{out}");
+    assert!(out.contains("/etc/systemd/system/other.service.d is a link"), "{out}");
+    assert!(!r.join("usr/lib/foo/x").exists());
+
+    // | is refused; links under /usr/qt too.
+    let ov = tempfile::tempdir().unwrap();
+    let o = ov.path();
+    fs::create_dir_all(o.join("etc")).unwrap();
+    fs::create_dir_all(o.join("usr/qt/plugins")).unwrap();
+    fs::write(o.join("etc/a|b"), b"x").unwrap();
+    std::os::unix::fs::symlink("/tmp", o.join("usr/qt/plugins/scenegraph")).unwrap();
+    let (ok, out) = steps(&format!("apply_overlay \"$R\" {}", o.display()), r);
+    assert!(!ok && out.contains("has | in its name"), "{out}");
+    assert!(out.contains("/usr/qt/plugins/scenegraph is a link"), "{out}");
+
+    // A directory the rootfs has as an absolute link lands where its target
+    // names in the rootfs, never in the builder's own filesystem.
+    std::os::unix::fs::symlink("/usr/Engine/Scripts", r.join("etc/abs")).unwrap();
+    let ov = tempfile::tempdir().unwrap();
+    let o = ov.path();
+    fs::create_dir_all(o.join("etc/abs")).unwrap();
+    fs::write(o.join("etc/abs/extra.sh"), b"#!/bin/sh\n").unwrap();
+    let (ok, out) = steps(&format!("apply_overlay \"$R\" {}", o.display()), r);
+    assert!(ok, "{out}");
+    assert!(r.join("usr/Engine/Scripts/extra.sh").is_file());
+
+    // A launcher script may be replaced, and the step can run twice.
+    let ov = tempfile::tempdir().unwrap();
+    let o = ov.path();
+    fs::create_dir_all(o.join("usr/Engine/Scripts")).unwrap();
+    fs::create_dir_all(o.join("etc/qengine/new")).unwrap();
+    fs::write(
+        o.join("usr/Engine/Scripts/engine"),
+        "#!/bin/sh\n/usr/Engine/Engine -y\n",
+    )
+    .unwrap();
+    fs::write(o.join("etc/qengine/new/file"), "x\n").unwrap();
+    fs::set_permissions(o.join("etc/qengine/new/file"), fs::Permissions::from_mode(0o600)).unwrap();
+    for _ in 0..2 {
+        let (ok, out) = steps(&format!("apply_overlay \"$R\" {}", o.display()), r);
+        assert!(ok, "{out}");
+    }
+    assert!(
+        fs::read_to_string(r.join("usr/Engine/Scripts/engine"))
+            .unwrap()
+            .contains("-y")
+    );
+    let m = fs::metadata(r.join("etc/qengine/new/file")).unwrap();
+    assert_eq!(m.permissions().mode() & 0o777, 0o600);
+    assert_eq!(fs::read(r.join("usr/Engine/Engine")).unwrap(), engine);
+}
+
+#[test]
+fn preload_is_composed_once_and_sorts_last() {
+    let t = rootfs();
+    let r = t.path();
+    // An old drop-in that preloads MONTERO, as an /etc overlay could keep.
+    fs::write(
+        r.join("etc/systemd/system/engine.service.d/override.conf"),
+        "[Service]\nEnvironment=LD_PRELOAD=/root/dtshim.so:/root/montero.so:/usr/lib/extra.so\n",
+    )
+    .unwrap();
+    let dropin = r.join("etc/systemd/system/engine.service.d/qengine.conf");
+    fs::write(&dropin, "[Service]\nEnvironment=A=1\n").unwrap();
+    let compose = "set_unit_preload \"$R\" engine.service /root/dtshim.so /root/alsashim.so";
+    for _ in 0..2 {
+        let (ok, out) = steps(compose, r);
+        assert!(ok, "{out}");
+    }
+    let text = fs::read_to_string(&dropin).unwrap();
+    let lines: Vec<&str> = text.lines().filter(|l| l.contains("LD_PRELOAD")).collect();
+    // The leftover's QEngine entries go; what is not QEngine's is kept.
+    assert_eq!(
+        lines,
+        ["Environment=LD_PRELOAD=/root/dtshim.so:/root/alsashim.so:/usr/lib/extra.so"]
+    );
+    // MONTERO stays last, after the firmware's own.
+    let (ok, out) = steps(
+        "set_unit_preload \"$R\" engine.service /root/dtshim.so /root/montero.so /root/alsashim.so",
+        r,
+    );
+    assert!(ok, "{out}");
+    assert!(
+        fs::read_to_string(&dropin)
+            .unwrap()
+            .contains("LD_PRELOAD=/root/dtshim.so:/root/alsashim.so:/usr/lib/extra.so:/root/montero.so\n"),
+        "{out}"
+    );
+    assert!(text.starts_with("[Service]\nEnvironment=A=1\n"));
+
+    // One that would sort after QEngine's and replace it is refused.
+    fs::write(
+        r.join("etc/systemd/system/engine.service.d/zz-late.conf"),
+        "[Service]\nEnvironment=LD_PRELOAD=/x.so\n",
+    )
+    .unwrap();
+    let (ok, out) = steps(compose, r);
+    assert!(!ok && out.contains("zz-late.conf"), "{out}");
+    fs::remove_file(r.join("etc/systemd/system/engine.service.d/zz-late.conf")).unwrap();
+
+    // Nor may anything change MONTERO_MODS later, unset either variable, or
+    // read them from a file.
+    for (name, text, want) in [
+        (
+            "zz-mods.conf",
+            "[Service]\nEnvironment=MONTERO_MODS=\n",
+            "sets MONTERO_MODS",
+        ),
+        ("zz-clear.conf", "[Service]\nEnvironment=\n", "clears the environment"),
+        (
+            "zz-spaced.conf",
+            "[Service]\nEnvironment = A=1 \\\n  LD_PRELOAD=/x.so\n",
+            "sets LD_PRELOAD",
+        ),
+        (
+            "aa-unset.conf",
+            "[Service]\nUnsetEnvironment=LD_PRELOAD\n",
+            "unsets LD_PRELOAD",
+        ),
+        (
+            "aa-file.conf",
+            "[Service]\nEnvironmentFile=-/run/engine.env\n",
+            "does not hold",
+        ),
+    ] {
+        let f = r.join("etc/systemd/system/engine.service.d").join(name);
+        fs::write(&f, text).unwrap();
+        let (ok, out) = steps(compose, r);
+        assert!(!ok && out.contains(want), "{name}: {out}");
+        fs::remove_file(&f).unwrap();
+    }
+    // A drop-in every service takes, whatever its name.
+    fs::create_dir_all(r.join("etc/systemd/system/service.d")).unwrap();
+    let f = r.join("etc/systemd/system/service.d/00-all.conf");
+    fs::write(&f, "[Service]\nEnvironment=LD_PRELOAD=/x.so\n").unwrap();
+    let (ok, out) = steps(compose, r);
+    assert!(!ok && out.contains("00-all.conf sets LD_PRELOAD"), "{out}");
+    fs::remove_file(&f).unwrap();
+
+    fs::write(r.join("etc/engine.env"), "LD_PRELOAD=/x.so\n").unwrap();
+    let f = r.join("etc/systemd/system/engine.service.d/aa-file.conf");
+    fs::write(&f, "[Service]\nEnvironmentFile=/etc/engine.env\n").unwrap();
+    let (ok, out) = steps(compose, r);
+    assert!(!ok && out.contains("/etc/engine.env, read by"), "{out}");
+    fs::remove_file(&f).unwrap();
+
+    // The Legacy unit carries its preload itself: any drop-in setting it fails.
+    let legacy = r.join("etc/systemd/system/jp07.service");
+    fs::write(&legacy, "[Service]\nEnvironment=LD_PRELOAD=/root/dtshim.so\n").unwrap();
+    let (ok, out) = steps("guard_unit_env \"$R\" jp07.service", r);
+    assert!(ok, "{out}");
+    fs::create_dir_all(r.join("etc/systemd/system/jp07.service.d")).unwrap();
+    fs::write(
+        r.join("etc/systemd/system/jp07.service.d/a.conf"),
+        "[Service]\nEnvironment=LD_PRELOAD=/x.so\n",
+    )
+    .unwrap();
+    let (ok, out) = steps("guard_unit_env \"$R\" jp07.service", r);
+    assert!(!ok && out.contains("sets LD_PRELOAD"), "{out}");
+
+    // And a global preload, on every Engine build.
+    let (ok, out) = steps("refuse_global_preload \"$R\"", r);
+    assert!(ok, "{out}");
+    fs::write(r.join("etc/ld.so.preload"), "/root/dtshim.so\n").unwrap();
+    let (ok, out) = steps("refuse_global_preload \"$R\"", r);
+    assert!(!ok && out.contains("ld.so.preload"), "{out}");
+}
+
+#[test]
+fn telemetry_is_checked_after_everything() {
+    let t = rootfs();
+    let r = t.path();
+    let (ok, out) = steps(
+        "block_telemetry \"$R\"; block_telemetry \"$R\"; verify_telemetry_blocked \"$R\"",
+        r,
+    );
+    assert!(ok, "{out}");
+    let hosts = fs::read_to_string(r.join("etc/hosts")).unwrap();
+    assert_eq!(hosts.matches("127.0.0.1 analytics.inmusicbrands.com").count(), 1);
+
+    // An earlier line pointing a host elsewhere wins in the resolver.
+    fs::write(
+        r.join("etc/hosts"),
+        format!("10.0.0.1 analytics.inmusicbrands.com\n{hosts}"),
+    )
+    .unwrap();
+    let (ok, out) = steps("verify_telemetry_blocked \"$R\"", r);
+    assert!(!ok && out.contains("analytics.inmusicbrands.com(10.0.0.1)"), "{out}");
+    fs::write(r.join("etc/hosts"), &hosts).unwrap();
+
+    // Every line naming the host counts, in any case.
+    fs::write(
+        r.join("etc/hosts"),
+        format!("{hosts}10.0.0.2 Analytics.InMusicBrands.com\n"),
+    )
+    .unwrap();
+    let (ok, out) = steps("verify_telemetry_blocked \"$R\"", r);
+    assert!(!ok && out.contains("(10.0.0.2)"), "{out}");
+    fs::write(r.join("etc/hosts"), &hosts).unwrap();
+
+    for ns in [
+        "hosts: files [SUCCESS=continue] dns\n",
+        "hosts: files [!NOTFOUND=continue] dns\n",
+        "hosts: files [success=merge] dns\n",
+    ] {
+        fs::write(r.join("etc/nsswitch.conf"), ns).unwrap();
+        let (ok, out) = steps("verify_telemetry_blocked \"$R\"", r);
+        assert!(!ok && out.contains("can go on to DNS"), "{ns}: {out}");
+    }
+    fs::write(r.join("etc/nsswitch.conf"), "  hosts : dns files\n").unwrap();
+    let (ok, out) = steps("verify_telemetry_blocked \"$R\"", r);
+    assert!(!ok && out.contains("does not ask /etc/hosts first"), "{out}");
+    fs::write(r.join("etc/nsswitch.conf"), "hosts: files [NOTFOUND=return] dns\n").unwrap();
+    let (ok, out) = steps("verify_telemetry_blocked \"$R\"", r);
+    assert!(ok, "{out}");
+
+    fs::write(r.join("etc/nsswitch.conf"), "hosts: dns files\n").unwrap();
+    let (ok, out) = steps("verify_telemetry_blocked \"$R\"", r);
+    assert!(!ok && out.contains("does not ask /etc/hosts first"), "{out}");
+    fs::write(r.join("etc/nsswitch.conf"), "hosts: files dns\n").unwrap();
+
+    fs::remove_file(r.join("etc/hosts")).unwrap();
+    std::os::unix::fs::symlink("/etc/hosts", r.join("etc/hosts")).unwrap();
+    let (ok, out) = steps("verify_telemetry_blocked \"$R\"", r);
+    assert!(!ok && out.contains("not a plain file"), "{out}");
+}
+
+#[test]
+fn montero_goes_where_the_profile_says_and_ci_minimal_is_checked() {
+    let t = rootfs();
+    let r = t.path();
+    let stage = tempfile::tempdir().unwrap();
+    let st = stage.path();
+    fs::create_dir_all(st.join("montero-mods/flx10")).unwrap();
+    fs::write(st.join("montero_arm64.so"), b"lib").unwrap();
+    fs::write(st.join("montero-mods/flx10/flx10.rcc"), b"rcc").unwrap();
+    let (ok, out) = steps("check_uninstrumented \"$R\"", r);
+    assert!(ok, "{out}");
+
+    let ci = format!(
+        "install_montero \"$R\" arm64 {} /usr/share/qengine/montero-mods",
+        st.display()
+    );
+    for _ in 0..2 {
+        let (ok, out) = steps(&ci, r);
+        assert!(ok, "{out}");
+    }
+    assert!(r.join("root/montero.so").is_file());
+    assert!(r.join("usr/share/qengine/montero-mods/flx10/flx10.rcc").is_file());
+    assert_eq!(fs::read_dir(r.join("root/montero/mods")).unwrap().count(), 0);
+
+    let (ok, out) = steps("check_uninstrumented \"$R\"", r);
+    assert!(!ok, "{out}");
+    assert!(
+        out.contains("/root/montero.so") && out.contains("/usr/share/qengine/montero-mods"),
+        "{out}"
+    );
+
+    // A unit that names MONTERO is found too, with no library in sight.
+    let t = rootfs();
+    let r = t.path();
+    fs::write(
+        r.join("etc/systemd/system/engine.service.d/qengine.conf"),
+        "[Service]\nEnvironment=MONTERO_MODS=/data/mods\n",
+    )
+    .unwrap();
+    let (ok, out) = steps("check_uninstrumented \"$R\"", r);
+    assert!(!ok && out.contains("qengine.conf"), "{out}");
+}
+
+#[test]
+fn every_engine_invocation_gets_the_flag() {
+    let t = rootfs();
+    let r = t.path();
+    let launcher = r.join("usr/Engine/Scripts/engine");
+    fs::write(
+        &launcher,
+        "#!/bin/sh\n# runs /usr/Engine/Engine -skipFirmwareUpdate\n\t/usr/Engine/Engine -d0\n\
+         exec \"/usr/Engine/Engine\" \"$@\" # -skipFirmwareUpdate\nexec '/usr/Engine/Engine' -a\n\
+         /usr/Engine/Engine\n/usr/Engine/Engine -skipFirmwareUpdate -z\n",
+    )
+    .unwrap();
+    fs::set_permissions(&launcher, fs::Permissions::from_mode(0o755)).unwrap();
+    for _ in 0..2 {
+        let (ok, out) = steps("skip_firmware_update \"$R\"", r);
+        assert!(ok, "{out}");
+    }
+    assert_eq!(
+        fs::read_to_string(&launcher).unwrap(),
+        "#!/bin/sh\n# runs /usr/Engine/Engine -skipFirmwareUpdate\n\t/usr/Engine/Engine -skipFirmwareUpdate -d0\n\
+         exec \"/usr/Engine/Engine\" -skipFirmwareUpdate \"$@\" # -skipFirmwareUpdate\n\
+         exec '/usr/Engine/Engine' -skipFirmwareUpdate -a\n/usr/Engine/Engine -skipFirmwareUpdate\n\
+         /usr/Engine/Engine -skipFirmwareUpdate -z\n"
+    );
+    assert_eq!(fs::metadata(&launcher).unwrap().permissions().mode() & 0o777, 0o755);
+
+    fs::write(&launcher, "#!/bin/sh\nexec /usr/bin/env Engine\n").unwrap();
+    let (ok, out) = steps("skip_firmware_update \"$R\"", r);
+    assert!(!ok && out.contains("no line"), "{out}");
+}

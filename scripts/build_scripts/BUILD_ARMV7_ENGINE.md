@@ -14,7 +14,7 @@ For current firmware, use the same commands with its image and instance name. Ea
 | --- | --- |
 | `--product-code JP07` | Selects the device identity; QEngine records it across `--force` rebuilds |
 | `--force` | Rebuilds the rootfs and keeps the data disk |
-| `--montero` | Builds MONTERO for Qt 6 Engine; unavailable on the legacy Qt 5 path |
+| `--montero` | Builds MONTERO for Qt 6 Engine; refused on Qt 5, which armv7 Engine ships up to 4.3.4 |
 | `--size BYTES` | Changes the rootfs size from its 4 GiB default |
 
 ## Legacy firmware
@@ -69,7 +69,7 @@ Colored icons use shaders that the software renderer cannot draw. Loopback audio
 ## Later firmware
 Later Engine builds use EGLFS/KMS and Mesa with virgl in a GL display mode. QEngine replaces the Mali stack on Qt 5.15.2 firmware and adds the matching virgl driver on firmware that already ships Mesa. The shims and Mesa it installs are built on bookworm and need glibc 2.34 or later, so Mixstream Pro 2.3.x and SC LIVE 2 2.3.3, which pair Qt 5.15.2 with glibc 2.32, take the legacy path instead. Use `--no-gl` to rasterize on the guest CPU. HeadRush uses this builder too; see [BUILD_HEADRUSH.md](BUILD_HEADRUSH.md).
 
-QEngine installs `touchbridge`, `midisurface`, the devicetree shim and the application override. The data disk uses the single `az01-internal` partition, the same layout as Gen 1 MPC. Direct use of `build_armv7_engine_rootfs.sh` defaults to the shared `build/rootfs_out.img`; use instances to keep devices apart.
+QEngine installs `touchbridge`, `midisurface`, the devicetree shim and QEngine's drop-in for the application's unit. The data disk uses the single `az01-internal` partition, the same layout as Gen 1 MPC. Direct use of `build_armv7_engine_rootfs.sh` defaults to the shared `build/rootfs_out.img`; use instances to keep devices apart.
 
 Three units fail at boot without affecting Engine: `az0x-info`, which reads the devicetree without `dtshim`, `az0x-loadpin-trustpoints`, for a kernel security module the guest does not run, and `xmos-update`, which looks for the Prime 4 audio interface. Engine may also report "Incompatible Format" at start for one of QEngine's disks, such as the SC6000's `az01-data`; tap Ok.
 

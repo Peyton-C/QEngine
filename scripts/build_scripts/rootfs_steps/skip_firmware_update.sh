@@ -47,16 +47,31 @@ skip_firmware_update() {
         echo "ERROR: no /usr/Engine/Scripts/engine in this rootfs." >&2; return 1; }
     [ -f "$_launcher.stock" ] || cp -a "$_launcher" "$_launcher.stock"
 
-    # Idempotent: these builders get re-run against an already-built rootfs. The
-    # guard is on the sed itself as well as around it, because the substitution
-    # alone would happily insert the flag a second time.
-    if grep -q -- '-skipFirmwareUpdate' "$_launcher"; then
-        echo "    already present"
-        return 0
+    # Every line that runs Engine, as the stock launchers do or as a launcher
+    # from an overlay might: the path at the start of the line, in either
+    # quotes or none, after exec or not. Done is the flag as the first
+    # argument; a comment or a later word that mentions it does not count.
+    _q="[\"']?"
+    _inv="^[[:space:]]*(exec[[:space:]]+)?$_q/usr/Engine/Engine${_q}([[:space:]]|\$)"
+    _done="^[[:space:]]*(exec[[:space:]]+)?$_q/usr/Engine/Engine${_q}[[:space:]]+-skipFirmwareUpdate([[:space:]]|\$)"
+    if ! grep -Eq "$_inv" "$_launcher"; then
+        echo "ERROR: no line in $_launcher runs /usr/Engine/Engine;" >&2
+        echo "       a launcher that starts Engine some other way needs this step taught it." >&2
+        return 1
     fi
-    sed -i '/-skipFirmwareUpdate/!s|^\([[:space:]]*/usr/Engine/Engine\) |\1 -skipFirmwareUpdate |' "$_launcher"
-    grep -q -- '-skipFirmwareUpdate' "$_launcher" || {
-        echo "ERROR: could not insert -skipFirmwareUpdate into $_launcher;" >&2
-        echo "       its Engine invocation is not the single line expected." >&2
-        return 1; }
+    # Idempotent: these builders get re-run against an already-built rootfs,
+    # and a line that already passes the flag is left alone. Written beside
+    # and moved over, keeping the script's mode.
+    awk -v inv="$_inv" -v done="$_done" '
+        $0 ~ inv && $0 !~ done {
+            match($0, /^[[:space:]]*(exec[[:space:]]+)?["'"'"']?\/usr\/Engine\/Engine["'"'"']?/)
+            $0 = substr($0, 1, RLENGTH) " -skipFirmwareUpdate" substr($0, RLENGTH + 1)
+        }
+        { print }' "$_launcher" > "$_launcher.new"
+    cat "$_launcher.new" > "$_launcher"
+    rm -f "$_launcher.new"
+    if grep -E "$_inv" "$_launcher" | grep -Evq -- "$_done"; then
+        echo "ERROR: could not insert -skipFirmwareUpdate into every Engine invocation in $_launcher." >&2
+        return 1
+    fi
 }

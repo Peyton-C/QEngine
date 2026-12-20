@@ -18,9 +18,11 @@
 //! once new_instance.sh has exited, whatever the outcome, and records what it
 //! found, so every finished build says whether anything of it is left.
 
+use crate::envfile::EnvFile;
 use crate::error::{Error, Result, Status};
 use crate::instance::{self, Repo};
 use crate::process::{self, ProcId};
+use crate::profile;
 use crate::session::{self, InstanceLock};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -76,6 +78,20 @@ pub struct BuildRequest {
     pub audio_card_name: Option<String>,
     /// Some(true) for --montero, Some(false) for --no-montero.
     pub montero: Option<bool>,
+    /// --montero-auto: back to the profile's default.
+    #[serde(default)]
+    pub montero_auto: bool,
+    /// --profile.
+    #[serde(default)]
+    pub profile: Option<String>,
+    /// --mods, a ci build's mods; Some("") for none.
+    #[serde(default)]
+    pub mods: Option<String>,
+    /// --overlay, made absolute.
+    #[serde(default)]
+    pub overlay: Option<PathBuf>,
+    #[serde(default)]
+    pub no_overlay: bool,
     pub binwalk: bool,
     pub force: bool,
 }
@@ -96,10 +112,25 @@ impl BuildRequest {
         opt("--size", &self.size.map(|s| s.to_string()));
         opt("--product-code", &self.product_code);
         opt("--audio-card-name", &self.audio_card_name);
+        opt("--profile", &self.profile);
         match self.montero {
             Some(true) => a.push("--montero".into()),
             Some(false) => a.push("--no-montero".into()),
             None => {}
+        }
+        if self.montero_auto {
+            a.push("--montero-auto".into());
+        }
+        if let Some(m) = &self.mods {
+            a.push("--mods".into());
+            a.push(m.clone());
+        }
+        if let Some(o) = &self.overlay {
+            a.push("--overlay".into());
+            a.push(o.display().to_string());
+        }
+        if self.no_overlay {
+            a.push("--no-overlay".into());
         }
         if self.binwalk {
             a.push("--binwalk".into());
@@ -396,9 +427,10 @@ pub struct StartRequest<'a> {
     pub wait: Duration,
 }
 
-pub fn start(req: StartRequest) -> Result<Record> {
-    instance::check_name(req.instance)?;
-    let mut request = req.request;
+/// Checks a request's paths and makes them absolute, since new_instance.sh
+/// runs from the checkout and a supervisor from wherever it was started.
+fn prepare(repo: &Repo, instance: &str, mut request: BuildRequest) -> Result<(BuildRequest, PathBuf)> {
+    instance::check_name(instance)?;
     if !request.firmware.is_file() {
         return Err(Error::invalid(
             "firmware_not_found",
@@ -406,13 +438,91 @@ pub fn start(req: StartRequest) -> Result<Record> {
         ));
     }
     request.firmware = std::path::absolute(&request.firmware).unwrap_or(request.firmware);
-    let script = new_instance(req.repo);
+    if let Some(o) = request.overlay.take() {
+        if !o.is_dir() {
+            return Err(Error::invalid(
+                "overlay_not_found",
+                format!("overlay {} is not a directory", o.display()),
+            ));
+        }
+        request.overlay = Some(std::path::absolute(&o).unwrap_or(o));
+    }
+    if let Some(p) = &request.profile
+        && !profile::BUILD_PROFILES.contains(&p.as_str())
+    {
+        let hint = if profile::RUNTIME_PROFILES.contains(&p.as_str()) {
+            "; it is a launch profile, which `qengine start --profile` takes"
+        } else {
+            ""
+        };
+        return Err(Error::invalid(
+            "unknown_profile",
+            format!(
+                "--profile must be one of {} (got '{p}'){hint}",
+                profile::BUILD_PROFILES.join(", ")
+            ),
+        ));
+    }
+    let script = new_instance(repo);
     if !script.is_file() {
         return Err(Error::invalid(
             "repo_incomplete",
             format!("{} is missing", script.display()),
         ));
     }
+    Ok((request, script))
+}
+
+/// The build plan new_instance.sh would follow, from `new_instance.sh
+/// --dry-run`, which locks nothing and writes nothing in the instance. It may
+/// extract the firmware to look at, when the rootfs would be rebuilt.
+pub fn plan(repo: &Repo, instance: &str, request: BuildRequest) -> Result<Value> {
+    let (request, script) = prepare(repo, instance, request)?;
+    let out = Command::new(&script)
+        .args(request.args(instance))
+        .arg("--dry-run")
+        .current_dir(&repo.root)
+        .env_remove("QENGINE_BUILD_ID")
+        .env_remove("QENGINE_BUILD_DIR")
+        .env_remove("QENGINE_BUILD_LOCK_FD")
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| Error::internal("spawn_failed", format!("{}: {e}", script.display())))?;
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let log: Vec<&str> = stderr.lines().collect();
+    let tail = log[log.len().saturating_sub(20)..].join("\n");
+    let text = String::from_utf8_lossy(&out.stdout);
+    let file = if text.trim().is_empty() {
+        None
+    } else {
+        Some(EnvFile::parse(&text).map_err(|e| {
+            Error::internal(
+                "plan_unreadable",
+                format!("new_instance.sh --dry-run printed no plan: {e:?}"),
+            )
+        })?)
+    };
+    if let Some(e) = file.as_ref().and_then(profile::rejection) {
+        return Err(e);
+    }
+    let Some(file) = file.filter(|_| out.status.success()) else {
+        let line = log
+            .iter()
+            .rev()
+            .find(|l| l.starts_with("ERROR"))
+            .or(log.last())
+            .map(|l| l.to_string())
+            .unwrap_or_else(|| format!("new_instance.sh --dry-run exited with {}", out.status));
+        return Err(Error::invalid("build_plan_failed", line).with_details(json!({ "log_tail": tail })));
+    };
+    let mut v = profile::report(&file, profile::Origin::Plan);
+    v["instance"] = json!(instance);
+    v["argv"] = json!(request.args(instance));
+    Ok(v)
+}
+
+pub fn start(req: StartRequest) -> Result<Record> {
+    let (request, script) = prepare(req.repo, req.instance, req.request)?;
 
     let instance_dir = req.repo.instances_dir().join(req.instance);
     let created = !instance_dir.exists();
@@ -1130,6 +1240,13 @@ pub fn observe(r: &Record, detail: bool) -> Value {
     if detail {
         v["resources"] = res;
         v["log_tail"] = json!(log_tail(&r.paths.log, 20));
+        // What new_instance.sh resolved, once it has: profile, MONTERO,
+        // mods and overlay, with where each came from.
+        v["plan"] = fs::read_to_string(r.paths.dir.join("plan.env"))
+            .ok()
+            .and_then(|t| EnvFile::parse(&t).ok())
+            .map(|f| profile::report(&f, profile::Origin::Plan))
+            .unwrap_or(Value::Null);
     }
     v
 }
@@ -1207,6 +1324,39 @@ mod tests {
                 "--force"
             ]
         );
+    }
+
+    #[test]
+    fn request_args_for_profiles() {
+        let r = BuildRequest {
+            firmware: PathBuf::from("/fw.img"),
+            profile: Some("ci".into()),
+            montero_auto: true,
+            mods: Some(String::new()),
+            overlay: Some(PathBuf::from("/ov")),
+            ..Default::default()
+        };
+        assert_eq!(
+            r.args("api-y"),
+            [
+                "--name",
+                "api-y",
+                "--firmware",
+                "/fw.img",
+                "--profile",
+                "ci",
+                "--montero-auto",
+                "--mods",
+                "",
+                "--overlay",
+                "/ov"
+            ]
+        );
+        // Records from before profiles still read.
+        let old: BuildRequest =
+            serde_json::from_str(r#"{"firmware":"/f","device":null,"size":null,"product_code":null,"audio_card_name":null,"montero":true,"binwalk":false,"force":false}"#)
+                .unwrap();
+        assert_eq!(old.args("o"), ["--name", "o", "--firmware", "/f", "--montero"]);
     }
 
     #[test]

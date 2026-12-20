@@ -72,11 +72,12 @@ Every session listener is private. The SSH forward, QEMU VNC and any `--forward`
 | `--timeout SECONDS` | How long `start` waits; the session continues past it |
 | `--session ID` | Starts under a reservation from `reserve` |
 | `--lease 15m` | Stops the VM that long after start, with or without a client |
+| `--profile boot` | Launch settings for this run: `boot` keeps the guest's sound card with no host audio device, as `--audio-backend none`, and serves a display that would open a window over VNC instead, `sdl-gl` as `egl-vnc` and `sdl` or `cocoa` as `vnc`. An option given beside it wins. A build profile is refused, since it chooses what is in the guest |
 
-The session record holds the resolved launch, the architecture, product and firmware, and the accelerator QEMU actually used. A later client finds the session by ID and talks to QMP directly, so the starting terminal can close. Processes are recorded by PID and start time, and `stop` never signals a PID that now belongs to something else.
+The session record holds the resolved launch, the launch profile, the architecture, product and firmware, the instance's build profile and whether it has MONTERO, and the accelerator QEMU actually used. A later client finds the session by ID and talks to QMP directly, so the starting terminal can close. Processes are recorded by PID and start time, and `stop` never signals a PID that now belongs to something else.
 
 ## Builds
-`build` runs `new_instance.sh` with the options it would take by hand, `--device`, `--size`, `--product-code`, `--audio-card-name`, `--montero`, `--no-montero`, `--binwalk` and `--force`, under a supervisor in its own process session, as `start` runs `run_instance.sh`. It takes the instance's `.run.lock` first and passes it down, so a build of an instance that a session or another build is using fails with `conflict` and names it, and a session cannot start on an instance while it builds. A firmware path that is not a file is refused before anything is created. `build` returns once `new_instance.sh` runs and prints the build's ID; `--wait` waits for the outcome instead.
+`build` runs `new_instance.sh` with the options it would take by hand, `--device`, `--size`, `--product-code`, `--audio-card-name`, `--profile`, `--montero`, `--no-montero`, `--montero-auto`, `--mods`, `--overlay`, `--no-overlay`, `--binwalk` and `--force`, under a supervisor in its own process session, as `start` runs `run_instance.sh`. It takes the instance's `.run.lock` first and passes it down, so a build of an instance that a session or another build is using fails with `conflict` and names it, and a session cannot start on an instance while it builds. A firmware path that is not a file is refused before anything is created. `build` returns once `new_instance.sh` runs and prints the build's ID; `--wait` waits for the outcome instead.
 
 The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside the build's own files, described in [Isolation](BUILDING.md#isolation). `build inspect` adds what the scripts recorded as they went: the phase, every container with its Docker ID, the pinned images, the privileged container's loop device and mount, and whether each has been released.
 
@@ -88,6 +89,20 @@ The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside th
 | Failed | `guest_failure` | `build_failed`, with the log's last error as the message |
 | Cancelled | `cancelled` | `build_cancelled` |
 | Lost | `internal_error` | `build_lost` |
+
+`build --dry-run` runs `new_instance.sh --dry-run` in the foreground and reports the build plan it resolved: the profile, the MONTERO override, whether MONTERO goes in, where each came from, the target's Qt and Engine release, the mods, the overlay and its digest, the probes each profile asks for and why they are off, and whether the rootfs would be rebuilt. It locks and writes nothing. `build inspect` reports the plan the build followed, and `inspect` the one recorded in `instance.env`, in the same form; an instance from before profiles is reported with MONTERO alone. See [Profiles](BUILDING.md#profiles).
+
+| Refused plan | Status | Code |
+| --- | --- | --- |
+| MONTERO asked for on a target without Qt 6 or a stated release | `unsupported` | `montero_unsupported` |
+| `ci` where MONTERO cannot go in | `unsupported` | `instrumentation_unavailable` |
+| `ci-minimal` with MONTERO's override on | `invalid_request` | `ci_minimal_instrumented` |
+| `ci` with MONTERO's override off | `invalid_request` | `ci_needs_montero` |
+| `--mods` without `ci`, or a mod that does not exist | `invalid_request` | `mods_need_ci`, `unknown_mod` |
+| An overlay with something it may not replace | `invalid_request` | `overlay_refused` |
+| A change to a kept rootfs without `--force` | `conflict` | `rebuild_required` |
+
+A build started with a plan `new_instance.sh` refuses fails before any container runs, with the same message.
 
 A failed build keeps its workspace for a look. `build prune --remove` deletes it with the record, but never a build whose cleanup still finds something of it attached.
 

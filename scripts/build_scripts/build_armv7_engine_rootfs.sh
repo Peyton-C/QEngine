@@ -11,7 +11,7 @@
 #      unmodified.
 #   5. Copy those shims + fake-dt files into /root.
 #   6. Wire touchbridge.service, midisurface.service (virtual control
-#      surface) and an engine.service.d override so
+#      surface) and QEngine's engine.service drop-in so
 #      engine.service actually loads the shims and starts eglfs.
 #   7. Blank the root password for passwordless serial-console login, and
 #      disable the tty1 getty so stray keystrokes can't reach a hidden root
@@ -40,7 +40,10 @@
 #   MONTERO       1 to build MONTERO, the QML mod loader, with every mod under
 #                 shims/montero/mods, install them in /root, and preload MONTERO
 #                 into Engine. Off by default: it is the one shim that needs Qt to
-#                 build, which costs this build its own container.
+#                 build, which costs this build its own container. Refused unless
+#                 the rootfs has Qt 6 and says its Engine release (detect_guest.sh).
+#   MONTERO_MODS_LIST, MONTERO_MODS_DIR, MONTERO_MODS_ONLY, OVERLAY_DIR,
+#   REQUIRE_UNINSTRUMENTED  as for build_arm64_rootfs.sh.
 #   BINWALK       1 to extract with binwalk instead of QEngine's readers. See
 #                 extract_rootfs.sh.
 #
@@ -131,8 +134,18 @@ HOST_PLATFORM="$(build_host_platform)"
 # product code -- JP08 comes up as "JP07". See detect_audio_card.sh.
 # shellcheck source=detect_audio_card.sh
 . "$SCRIPT_DIR_SELF/detect_audio_card.sh"
+# What the firmware's Qt and Engine release allow. new_instance.sh has checked
+# already; this is for the builder run by hand. armv7 Engine shipped Qt 5.15.2
+# up to 4.3.4, which this builder takes on its modern path too.
+# shellcheck source=detect_guest.sh
+. "$SCRIPT_DIR_SELF/detect_guest.sh"
 
 extract_rootfs "$FIRMWARE_IMG" "$OUT_PATH"
+if [ "${MONTERO:-0}" = 1 ]; then
+    detect_guest "$OUT_PATH"
+    [ "$MONTERO_CAPABLE" = 1 ] || {
+        echo "ERROR: MONTERO cannot go into this rootfs: $MONTERO_UNAVAILABLE." >&2; exit 1; }
+fi
 
 # Early SC5000 and Prime 4 applications use their product codes as filenames.
 # Keep it in this builder, but select its guest-ABI/VNC stack before building
@@ -269,7 +282,8 @@ build_docker_run shims --rm --platform linux/arm/v7 \
 # MONTERO, the QML mod loader, only when asked for: see build_montero.sh.
 MONTERO="${MONTERO:-0}"
 if [ "$MONTERO" = 1 ]; then
-    "$SCRIPT_DIR_SELF/build_montero.sh" --arch "$SHIM_ARCH" --stage "$STAGE_DIR"
+    "$SCRIPT_DIR_SELF/build_montero.sh" --arch "$SHIM_ARCH" --stage "$STAGE_DIR" \
+        --mods "${MONTERO_MODS_LIST-all}"
 fi
 
 # The virgl driver, built to match what detect_mesa found and cached in build/ the
@@ -414,6 +428,13 @@ done
 
 fi # modern shim and graphics stack
 
+MONTERO="${MONTERO:-0}"
+MONTERO_MODS_DIR="${MONTERO_MODS_DIR:-/root/montero/mods}"
+MONTERO_MODS_ONLY="${MONTERO_MODS_ONLY:-0}"
+OVERLAY_DIR="${OVERLAY_DIR:-}"
+[ -z "$OVERLAY_DIR" ] || [ -d "$OVERLAY_DIR" ] || {
+    echo "ERROR: OVERLAY_DIR $OVERLAY_DIR is not a directory." >&2; exit 1; }
+
 ### 3-5. e2fsck/resize2fs + telemetry block + shims + engine.service, via a
 ### privileged container with real loop-device support #######################
 
@@ -497,12 +518,18 @@ echo "--- app unit $APP_UNIT, product code $PRODUCT_CODE ---"
 block_telemetry /mnt/rootfs
 blank_root_password /mnt/rootfs
 hide_internal_disks /mnt/rootfs
+# Before skip_firmware_update and the Legacy unit, so a launcher the overlay
+# brings gets the flag too, and before telemetry blocking is applied again and
+# checked below.
+if [ -n "$OVERLAY" ]; then apply_overlay /mnt/rootfs /overlay; fi
 if [ "$LEGACY_ENGINE" = 1 ]; then
     # -skipFirmwareUpdate does not exist in 1.x. Do not inject it into the old
     # launchers or install contemporary ALSA/MIDI/EGLFS preloads into this libc.
     # Signed legacy firmware, SC LIVE 2 2.3.3, runs the eFuse check too.
     write_fake_dt /mnt/rootfs "$PRODUCT_CODE" "" rk3288
     install_legacy_engine /mnt/rootfs /stage
+    # Its preload is in QEngine's own unit file; nothing may change it after.
+    guard_unit_env /mnt/rootfs "$APP_UNIT"
 else
 # Engine's control-surface firmware check; Evil has no such flag to pass.
 if [ "$APP_UNIT" = engine.service ]; then skip_firmware_update /mnt/rootfs; fi
@@ -581,7 +608,9 @@ rm -f /mnt/rootfs/etc/systemd/system/getty.target.wants/getty@tty1.service
 ln -sf /dev/null /mnt/rootfs/etc/systemd/system/getty@tty1.service
 ln -sf /dev/null /mnt/rootfs/etc/systemd/system/autovt@tty1.service
 
-OVERRIDE="/mnt/rootfs/etc/systemd/system/$APP_UNIT.d/override.conf"
+# QEngine's own drop-in, beside anything the firmware ships for the unit; see
+# unit_dropin.sh. Its LD_PRELOAD is composed once, at the end, from PRELOAD.
+OVERRIDE="$(unit_dropin /mnt/rootfs "$APP_UNIT")"
 mkdir -p "$(dirname "$OVERRIDE")"
 if [ "$APP_UNIT" = evil.service ] || [ "$APP_UNIT" = looper.service ]; then
     # Evil and Looper open their own card by name and segfault a few seconds after
@@ -739,13 +768,13 @@ EOF
         # Root's, whoever owned the staged copy.
         chown 0:0 /mnt/rootfs/root/qmlrotate.so
         chmod 755 /mnt/rootfs/root/qmlrotate.so
+        PRELOAD="/root/dtshim.so /root/drmatomic.so /root/qmlrotate.so"
         cat > "$OVERRIDE" <<EOF
 [Unit]
 After=touchbridge.service qengine-headrush-audio.service
 Requires=touchbridge.service qengine-headrush-audio.service
 
 [Service]
-Environment=LD_PRELOAD=/root/dtshim.so:/root/drmatomic.so:/root/qmlrotate.so
 Environment=LD_LIBRARY_PATH=/usr/qt/lib
 Environment=QMLROTATE=$HR_ROTATE
 Environment=QMLROTATE_SWAP=1
@@ -760,13 +789,13 @@ EOF
             90) _mali=90 _touch=270 ;;
             *)  _mali=270 _touch=90 ;;
         esac
+        PRELOAD="/root/dtshim.so /root/maliwindow.so"
         cat > "$OVERRIDE" <<EOF
 [Unit]
 After=touchbridge.service qengine-headrush-audio.service
 Requires=touchbridge.service qengine-headrush-audio.service
 
 [Service]
-Environment=LD_PRELOAD=/root/dtshim.so:/root/maliwindow.so
 Environment=QT_QPA_EGLFS_WIDTH=${HR_PANEL%x*}
 Environment=QT_QPA_EGLFS_HEIGHT=${HR_PANEL#*x}
 Environment=MALIWINDOW_ROTATE=$_mali
@@ -774,6 +803,13 @@ Environment=QT_QPA_EVDEV_TOUCHSCREEN_PARAMETERS=rotate=$_touch
 EOF
     fi
 else
+    # quitshim: turns the SIGTERM that every stop, restart and poweroff sends
+    # Engine into Engine's own clean quit. Qt's eglfs handler would otherwise
+    # _exit(1) on the spot, leaving whatever Engine had open on the data disk
+    # mid-write. Also stands in for the firmware's splash service, which Engine
+    # aborts without on its way out. TimeoutStopSec=30 in the stock unit is the
+    # SIGKILL fallback.
+    PRELOAD="/root/dtshim.so /root/drmatomic.so /root/alsashim.so /root/quitshim.so"
     cat > "$OVERRIDE" <<'EOF'
 [Unit]
 After=touchbridge.service midisurface.service
@@ -781,12 +817,6 @@ Requires=touchbridge.service
 Wants=midisurface.service
 
 [Service]
-# quitshim: turns the SIGTERM that every stop, restart and poweroff sends Engine
-# into Engine's own clean quit. Qt's eglfs handler would otherwise _exit(1) on
-# the spot, leaving whatever Engine had open on the data disk mid-write. Also
-# stands in for the firmware's splash service, which Engine aborts without on
-# its way out. TimeoutStopSec=30 in the stock unit is the SIGKILL fallback.
-Environment=LD_PRELOAD=/root/dtshim.so:/root/drmatomic.so:/root/alsashim.so:/root/quitshim.so
 EOF
 fi
 # The display, the same for either app.
@@ -838,7 +868,12 @@ EOF
 fi
 
 if [ "$MONTERO" = 1 ]; then
-    install_montero /mnt/rootfs "$SHIM_ARCH" /stage
+    install_montero /mnt/rootfs "$SHIM_ARCH" /stage "$MONTERO_MODS_DIR"
+    PRELOAD="$PRELOAD /root/montero.so"
+    # A ci build's mods, and no others: not /root/montero/mods or /data/mods.
+    if [ "$MONTERO_MODS_ONLY" = 1 ]; then
+        echo "Environment=MONTERO_MODS=$MONTERO_MODS_DIR" >> "$OVERRIDE"
+    fi
 fi
 
 # The audio half, appended separately because it is the one part of this unit
@@ -938,7 +973,18 @@ EOF
     esac
 fi
 
+# The one preload the app gets, composed once for this product: the shims, then
+# anything the firmware's own unit preloads, then MONTERO when the build has it.
+# shellcheck disable=SC2086 # one library a word
+set_unit_preload /mnt/rootfs "$APP_UNIT" $PRELOAD
+
 fi # modern rootfs installation
+
+# Last, after everything an overlay or a profile put in.
+block_telemetry /mnt/rootfs
+verify_telemetry_blocked /mnt/rootfs
+refuse_global_preload /mnt/rootfs
+if [ "$REQUIRE_UNINSTRUMENTED" = 1 ]; then check_uninstrumented /mnt/rootfs; fi
 
 unmount_rootfs /mnt/rootfs
 trap - EXIT
@@ -958,9 +1004,14 @@ build_docker_run rootfs --rm --privileged \
     -e HR_OLD_LIBC="$HR_OLD_LIBC" \
     -e PRODUCT_CODE="${PRODUCT_CODE:-}" \
     -e MONTERO="$MONTERO" \
+    -e MONTERO_MODS_DIR="$MONTERO_MODS_DIR" \
+    -e MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" \
+    -e OVERLAY="${OVERLAY_DIR:+1}" \
+    -e REQUIRE_UNINSTRUMENTED="${REQUIRE_UNINSTRUMENTED:-0}" \
     -e MESA_LAYOUT="$MESA_LAYOUT" \
     -e MESA_VERSION="$MESA_VERSION" \
     -e AUDIO_CARD_NAME="$AUDIO_CARD_NAME" \
+    ${OVERLAY_DIR:+-v "$OVERLAY_DIR:/overlay:ro"} \
     -v "$OUT_DIR:/out" \
     -v "$SHIMS_DIR:/shims:ro" \
     -v "$SHIM_OUT:/built-host:ro" \

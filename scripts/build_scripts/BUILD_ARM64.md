@@ -15,11 +15,12 @@ Point `--firmware` at the device's update image or desktop updater. QEngine buil
 | Option | Effect |
 | --- | --- |
 | `--product-code CODE` | Selects the product identity |
+| `--profile PROFILE` | Selects what QEngine adds; see [Profiles](../../docs/BUILDING.md#profiles) |
 | `--montero` / `--no-montero` | Enables or removes MONTERO and the mods in `shims/montero/mods` |
 | `--force` | Rebuilds the rootfs, preserving the data/factory disk |
 | `--size BYTES` | Changes rootfs capacity from 4 GiB |
 
-Product-code and MONTERO choices survive `--force`. Creation rewrites `instance.env`, so save and reapply custom launch settings. See [Instances](INSTANCES.md) for ports, configuration and rebuilds.
+Product-code, profile and MONTERO choices survive `--force`. Creation rewrites `instance.env`, so save and reapply custom launch settings. See [Instances](INSTANCES.md) for ports, configuration and rebuilds.
 
 ## Display and controls
 Engine uses EGLFS/KMS and Mesa. QEMU supplies the window or VNC server; the firmware's Qt 6 has no VNC platform plugin. Select `--display egl-vnc` for VNC with virgl, or `--no-gl` for guest software rendering.

@@ -71,6 +71,10 @@ pub struct StartOptions {
     /// Seconds after start the supervisor stops the VM, client or no client.
     #[serde(default)]
     pub lease: Option<u64>,
+    /// The launch profile, profile::RUNTIME_PROFILES. It sets launch settings
+    /// the options above leave unset, and never anything in the guest.
+    #[serde(default)]
+    pub profile: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -846,7 +850,8 @@ fn reservation_for_start(repo: &Repo, id: &str, instance: Option<&str>) -> Resul
     Ok(r)
 }
 
-pub fn start(req: StartRequest) -> Result<Record> {
+pub fn start(mut req: StartRequest) -> Result<Record> {
+    crate::profile::apply_runtime(&mut req.options)?;
     let reserved = match &req.session {
         Some(id) => Some(reservation_for_start(req.repo, id, req.instance)?),
         None => None,
@@ -870,7 +875,7 @@ pub fn start(req: StartRequest) -> Result<Record> {
     let env = session_env(&paths, &id, &req.options);
 
     // Resolve first. Nothing is created or locked for a launch that cannot work.
-    let launch_req = LaunchRequest {
+    let mut launch_req = LaunchRequest {
         repo_root: req.repo.root.clone(),
         caller_env: std::env::vars().collect(),
         display: req.options.display.clone(),
@@ -883,7 +888,14 @@ pub fn start(req: StartRequest) -> Result<Record> {
             e
         },
     };
-    let report = instance::inspect(req.repo, req.registry, &instance_name, &launch_req, req.host)?;
+    let mut report = instance::inspect(req.repo, req.registry, &instance_name, &launch_req, req.host)?;
+    // The boot profile is headless: a mode that would open a window on this
+    // host gets its VNC counterpart, unless the caller chose a display.
+    if let Some(mode) = crate::profile::boot_display(&req.options, &report.launch.display.requested.value) {
+        req.options.display = Some(mode.clone());
+        launch_req.display = Some(mode);
+        report = instance::inspect(req.repo, req.registry, &instance_name, &launch_req, req.host)?;
+    }
     if !report.launchable_here {
         let reasons: Vec<&str> = report
             .problems
@@ -1037,6 +1049,10 @@ pub fn start(req: StartRequest) -> Result<Record> {
             "arch": plan.arch.value,
             "product": report.product.code.clone().or(report.product.builder_default.clone()),
             "product_source": report.product.source,
+            // What the instance was built with, which the launch profile
+            // cannot change.
+            "build_profile": report.build.plan["profile"]["value"],
+            "montero": report.build.plan["montero"]["effective"],
             "firmware": report.firmware.recorded,
             "accel_planned": plan.qemu.accel.value,
             "display": plan.display.mode,

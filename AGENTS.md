@@ -54,7 +54,7 @@ update .img  ->  new_instance.sh  ->  build/instances/<name>/  ->  run_instance.
 | Path | What |
 | --- | --- |
 | `scripts/build_scripts/` | `new_instance.sh`, a rootfs builder per family and architecture, the kernel builder, the Mesa and qtwayland builders, `build_job.sh` and `cancel_build.sh` for build isolation, and patches to QEMU, ANGLE, qtwayland and Qt 5's software renderer |
-| `scripts/build_scripts/rootfs_steps/` | Steps the builders source into their privileged container: telemetry, devicetree, MONTERO, Mesa, Legacy Engine, resizing, checks |
+| `scripts/build_scripts/rootfs_steps/` | Steps the builders source into their privileged container: telemetry, devicetree, MONTERO, the unit drop-in, the overlay, Mesa, Legacy Engine, resizing, checks |
 | `scripts/qemu/` | `run_instance.sh` reads an instance and execs `run_qemu.sh`, the only QEMU command line |
 | `scripts/pi/` | Staging an instance for the Pi and running it there, its services and sway configs |
 | `scripts/test/` | Boot an instance headless, play test tones through Engine and check the capture, on the Mac or a test host |
@@ -66,7 +66,9 @@ update .img  ->  new_instance.sh  ->  build/instances/<name>/  ->  run_instance.
 
 Engine itself is never patched. Everything QEngine changes is done around it: shims preloaded into it, files written into the rootfs at build time, and a devicetree served by `dtshim`. MONTERO follows the same rule, a mod carries only its own QML and never a copy of Engine's. Firmware, rootfs images and anything extracted from them are inMusic's and are never committed.
 
-Telemetry stays blocked. Every rootfs a builder writes goes through `block_telemetry`, so nothing a guest does reaches inMusic's Sentry or analytics. A new host goes in the list in `rootfs_steps/block_telemetry.sh`, which is the only list.
+Telemetry stays blocked. Every rootfs a builder writes goes through `block_telemetry`, so nothing a guest does reaches inMusic's Sentry or analytics. A new host goes in the list in `rootfs_steps/block_telemetry.sh`, which is the only list. The Engine builders apply it again as their last step and check it, after anything an overlay or profile added.
+
+What a build profile adds to the guest is decided in `build_profile.sh` alone; `new_instance.sh` records the outcome and the CLI reports it, never working it out again. QEngine's settings for the application's unit go in its own drop-in, `qengine.conf`, with one `LD_PRELOAD` composed by `set_unit_preload`, never in `override.conf` or `/etc/ld.so.preload`.
 
 An instance owns everything that differs between devices, so two can be built and booted side by side. Kernels are the one thing shared, one per architecture. A build option that should survive `--force` is recorded in `instance.env`, as `--product-code` and `--montero` are. Device families are rows in `registry/families.txt`, so a new family or architecture is a new row, not a new script. A new product code is a row in `registry/products.txt`.
 

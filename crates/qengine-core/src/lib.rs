@@ -14,6 +14,7 @@ pub mod host;
 pub mod instance;
 pub mod launch;
 pub mod process;
+pub mod profile;
 pub mod qmp;
 pub mod registry;
 pub mod screenshot;

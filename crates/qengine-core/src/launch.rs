@@ -128,6 +128,12 @@ pub const RECORD_KEYS: &[&str] = &[
     "ROOT_UUID",
 ];
 
+/// Whether new_instance.sh records the key: one of RECORD_KEYS or the build
+/// plan's (profile::PLAN_KEYS).
+pub fn is_record_key(key: &str) -> bool {
+    RECORD_KEYS.contains(&key) || crate::profile::PLAN_KEYS.contains(&key)
+}
+
 /// The key that predates DISPLAY_MODE, still mapped by run_instance.sh.
 pub const LEGACY_KEYS: &[&str] = &["LAUNCHER"];
 
@@ -565,7 +571,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     for key in file.keys() {
         let known = LAUNCH_KEYS.contains(&key)
             || key == "VIRGL"
-            || RECORD_KEYS.contains(&key)
+            || is_record_key(key)
             || LEGACY_KEYS.contains(&key)
             || is_reserved(key)
             || SESSION_KEYS.contains(&key);
@@ -574,7 +580,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
                 key: key.to_string(),
                 reason: "unknown_key",
             });
-        } else if RECORD_KEYS.contains(&key) {
+        } else if is_record_key(key) {
             ignored.push(IgnoredKey {
                 key: key.to_string(),
                 reason: "build_record",

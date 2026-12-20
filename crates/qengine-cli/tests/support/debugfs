@@ -1,0 +1,21 @@
+#!/bin/bash
+# Stands in for `debugfs -R "COMMAND" IMAGE` over a directory, IMAGE.tree, so
+# fixtures need no real filesystem: stat, ls, cat and dump, which are all that
+# new_instance.sh and detect_guest.sh ask of it.
+[ "$1" = -R ] || { echo "debugfs stand-in: only -R" >&2; exit 1; }
+cmd="$2"
+tree="$3.tree"
+[ -d "$tree" ] || { echo "debugfs: Bad magic number in super-block" >&2; exit 1; }
+read -r verb path out <<EOF
+$cmd
+EOF
+# shellcheck disable=SC2012 # names only, as debugfs lists them
+case "$verb" in
+    stat) if [ -e "$tree$path" ] || [ -L "$tree$path" ]; then echo "Inode: 12   Type: regular"
+          else echo "$path: File not found by ext2_lookup" >&2; fi ;;
+    ls)   [ -d "$tree$path" ] && ls -a "$tree$path" | tr '\n' ' ' && echo ;;
+    cat)  [ -f "$tree$path" ] && cat "$tree$path" ;;
+    dump) [ -f "$tree$path" ] && cp "$tree$path" "$out" ;;
+    *)    echo "debugfs stand-in: no $verb" >&2; exit 1 ;;
+esac
+exit 0

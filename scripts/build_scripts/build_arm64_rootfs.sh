@@ -12,8 +12,8 @@
 #      fake-dt files into /root.
 #   6. Wire touchbridge.service, midisurface.service (virtual control
 #      surface), controllermap.service (USB controller ->
-#      assignment mapping), and an engine.service.d override so engine.service
-#      actually loads the shims and starts eglfs.
+#      assignment mapping), and QEngine's engine.service drop-in so
+#      engine.service actually loads the shims and starts eglfs.
 #   7. Blank the root password for passwordless serial-console login, and
 #      disable the tty1 getty so stray keystrokes can't reach a hidden root
 #      shell behind the fullscreen display.
@@ -32,7 +32,16 @@
 #   MONTERO       1 to build MONTERO, the QML mod loader, with every mod under
 #                 shims/montero/mods, install them in /root, and preload MONTERO
 #                 into Engine. Off by default: it is the one shim that needs Qt to
-#                 build, which costs this build its own container.
+#                 build, which costs this build its own container. Refused unless
+#                 the rootfs has Qt 6 and says its Engine release (detect_guest.sh).
+#   MONTERO_MODS_LIST  which mods, as build_montero.sh --mods takes them. Unset
+#                 means every one; new_instance.sh sets it from the build profile.
+#   MONTERO_MODS_DIR   where they go, /root/montero/mods unless set.
+#   MONTERO_MODS_ONLY  1 to name that directory alone in Engine's MONTERO_MODS,
+#                 as a ci build does, so no other mods are searched.
+#   OVERLAY_DIR   a directory copied into the rootfs; see apply_overlay.sh.
+#   REQUIRE_UNINSTRUMENTED  1 to fail unless the finished rootfs has nothing of
+#                 MONTERO in it, for a ci-minimal build.
 #   BINWALK       1 to extract with binwalk instead of QEngine's readers. See
 #                 extract_rootfs.sh.
 #
@@ -116,8 +125,18 @@ HOST_PLATFORM="$(build_host_platform)"
 # shellcheck source=detect_mesa.sh
 . "$SCRIPT_DIR_SELF/detect_mesa.sh"
 
+# What the firmware's Qt and Engine release allow. new_instance.sh has checked
+# already; this is for the builder run by hand.
+# shellcheck source=detect_guest.sh
+. "$SCRIPT_DIR_SELF/detect_guest.sh"
+
 extract_rootfs "$FIRMWARE_IMG" "$OUT_PATH"
 detect_mesa "$OUT_PATH"
+if [ "${MONTERO:-0}" = 1 ]; then
+    detect_guest "$OUT_PATH"
+    [ "$MONTERO_CAPABLE" = 1 ] || {
+        echo "ERROR: MONTERO cannot go into this rootfs: $MONTERO_UNAVAILABLE." >&2; exit 1; }
+fi
 
 ### 2. Grow the image and filesystem #########################################
 
@@ -182,9 +201,16 @@ build_docker_run shims --rm --platform linux/arm64 \
 
 # MONTERO, the QML mod loader, only when asked for: see build_montero.sh.
 MONTERO="${MONTERO:-0}"
+MONTERO_MODS_LIST="${MONTERO_MODS_LIST-all}"
+MONTERO_MODS_DIR="${MONTERO_MODS_DIR:-/root/montero/mods}"
+MONTERO_MODS_ONLY="${MONTERO_MODS_ONLY:-0}"
 if [ "$MONTERO" = 1 ]; then
-    "$SCRIPT_DIR_SELF/build_montero.sh" --arch "$SHIM_ARCH" --stage "$STAGE_DIR"
+    "$SCRIPT_DIR_SELF/build_montero.sh" --arch "$SHIM_ARCH" --stage "$STAGE_DIR" \
+        --mods "$MONTERO_MODS_LIST"
 fi
+OVERLAY_DIR="${OVERLAY_DIR:-}"
+[ -z "$OVERLAY_DIR" ] || [ -d "$OVERLAY_DIR" ] || {
+    echo "ERROR: OVERLAY_DIR $OVERLAY_DIR is not a directory." >&2; exit 1; }
 
 # The GL driver this guest actually loads, built to match what detect_mesa found.
 # A mismatched version is not a degradation but a break: in the gallium layout
@@ -279,6 +305,9 @@ fi
 block_telemetry /mnt/rootfs
 blank_root_password /mnt/rootfs
 hide_internal_disks /mnt/rootfs
+# Before skip_firmware_update, so a launcher the overlay brings gets the flag
+# too, and before telemetry blocking is applied again and checked below.
+if [ -n "$OVERLAY" ]; then apply_overlay /mnt/rootfs /overlay; fi
 skip_firmware_update /mnt/rootfs
 
 install_virgl_mesa "$MESA_LAYOUT" "$MESA_VERSION" /mnt/rootfs /stage
@@ -316,7 +345,7 @@ if [ -d /shims/rk3588/controllermap/mappings ]; then
 fi
 chmod 755 /mnt/rootfs/root/controllermap/controllermap.sh
 
-echo "--- wiring touchbridge.service + engine.service override ---"
+echo "--- wiring touchbridge.service + engine.service drop-in ---"
 # The same unit either builder installs, each from its own SoC directory: the
 # binary is shared but the invocation is not -- RK3588 passes --head N and has a
 # templated unit per display, RK3288 is single-head and passes a resolution.
@@ -416,14 +445,18 @@ rm -f /mnt/rootfs/etc/systemd/system/getty.target.wants/getty@tty1.service
 ln -sf /dev/null /mnt/rootfs/etc/systemd/system/getty@tty1.service
 ln -sf /dev/null /mnt/rootfs/etc/systemd/system/autovt@tty1.service
 
-mkdir -p /mnt/rootfs/etc/systemd/system/engine.service.d
-cat > /mnt/rootfs/etc/systemd/system/engine.service.d/override.conf <<'EOF'
+# QEngine's own drop-in, beside anything the firmware ships for the unit; see
+# unit_dropin.sh. Engine must start after the control surface exists, or it
+# will never bind it (its MIDI enumerator only scans during startup).
+DROPIN="$(unit_dropin /mnt/rootfs engine.service)"
+mkdir -p "$(dirname "$DROPIN")"
+cat > "$DROPIN" <<'EOF'
 [Unit]
-After=touchbridge.service
+After=touchbridge.service midisurface.service controllermap.service
 Requires=touchbridge.service
+Wants=midisurface.service
 
 [Service]
-Environment=LD_PRELOAD=/root/dtshim.so:/root/drmatomic.so:/root/alsashim.so:/root/teeshim.so:/root/quitshim.so
 Environment=QT_QPA_PLATFORM=eglfs
 Environment=QT_QPA_EGLFS_KMS_ATOMIC=0
 # Select virgl, and put EGL on a platform that can reach it. Having the driver in
@@ -431,6 +464,7 @@ Environment=QT_QPA_EGLFS_KMS_ATOMIC=0
 # is what this guest did until now. The armv7 builder sets the same pair.
 Environment=MESA_LOADER_DRIVER_OVERRIDE=virtio_gpu
 Environment=EGL_PLATFORM=gbm
+# The shims set_unit_preload puts on LD_PRELOAD below:
 # quitshim: turns the SIGTERM that every stop, restart and poweroff sends Engine
 # into Engine's own clean quit. Qt's eglfs handler would otherwise _exit(1) on
 # the spot, leaving whatever Engine had open on the data disk mid-write. Also
@@ -462,20 +496,27 @@ EOF
 # which a JP24 rootfs rejects: Engine skips the card and has no audio device.
 # Outside the quoted heredoc above so PRODUCT_CODE expands. chroot-engine.sh
 # does the same on the Pi.
-echo "Environment=ALSASHIM_AS=$PRODUCT_CODE" \
-    >> /mnt/rootfs/etc/systemd/system/engine.service.d/override.conf
+echo "Environment=ALSASHIM_AS=$PRODUCT_CODE" >> "$DROPIN"
 
+# The one preload Engine gets, composed once for this product: the shims, then
+# anything the firmware's own unit preloads, then MONTERO when the build has it.
+PRELOAD="/root/dtshim.so /root/drmatomic.so /root/alsashim.so /root/teeshim.so /root/quitshim.so"
 if [ "$MONTERO" = 1 ]; then
-    install_montero /mnt/rootfs "$SHIM_ARCH" /stage
+    install_montero /mnt/rootfs "$SHIM_ARCH" /stage "$MONTERO_MODS_DIR"
+    PRELOAD="$PRELOAD /root/montero.so"
+    # A ci build's mods, and no others: not /root/montero/mods or /data/mods.
+    if [ "$MONTERO_MODS_ONLY" = 1 ]; then
+        echo "Environment=MONTERO_MODS=$MONTERO_MODS_DIR" >> "$DROPIN"
+    fi
 fi
+# shellcheck disable=SC2086 # one library a word
+set_unit_preload /mnt/rootfs engine.service $PRELOAD
 
-# Engine must start after the control surface exists, or it will never bind it
-# (its MIDI enumerator only scans during startup).
-cat > /mnt/rootfs/etc/systemd/system/engine.service.d/midisurface.conf <<'EOF'
-[Unit]
-After=midisurface.service controllermap.service
-Wants=midisurface.service
-EOF
+# Last, after everything an overlay or a profile put in.
+block_telemetry /mnt/rootfs
+verify_telemetry_blocked /mnt/rootfs
+refuse_global_preload /mnt/rootfs
+if [ "$REQUIRE_UNINSTRUMENTED" = 1 ]; then check_uninstrumented /mnt/rootfs; fi
 
 unmount_rootfs /mnt/rootfs
 trap - EXIT
@@ -493,8 +534,13 @@ build_docker_run rootfs --rm --privileged \
     -e SHIM_ARCH="$SHIM_ARCH" \
     -e PRODUCT_CODE="${PRODUCT_CODE:-RMZ2}" \
     -e MONTERO="$MONTERO" \
+    -e MONTERO_MODS_DIR="$MONTERO_MODS_DIR" \
+    -e MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" \
+    -e OVERLAY="${OVERLAY_DIR:+1}" \
+    -e REQUIRE_UNINSTRUMENTED="${REQUIRE_UNINSTRUMENTED:-0}" \
     -e MESA_LAYOUT="$MESA_LAYOUT" \
     -e MESA_VERSION="$MESA_VERSION" \
+    ${OVERLAY_DIR:+-v "$OVERLAY_DIR:/overlay:ro"} \
     -v "$OUT_DIR:/out" \
     -v "$SHIMS_DIR:/shims:ro" \
     -v "$SHIM_OUT:/built-host:ro" \

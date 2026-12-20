@@ -84,6 +84,7 @@ pub const LAUNCH_KEYS: &[&str] = &[
     "KERNEL_IMG",
     "LISTEN_ADDR",
     "MEM",
+    "MONTERO_SESSION",
     "QEMU_AUDIO",
     "QEMU_BIN",
     "QEMU_EXTRA_ARGS",
@@ -109,6 +110,7 @@ pub const SESSION_KEYS: &[&str] = &[
     "DIAG_LOG",
     "HOSTFWD",
     "LISTEN_ADDR",
+    "MONTERO_SESSION",
     "QENGINE_SESSION",
     "QMP_EVENT_SOCKET",
     "QMP_SOCKET",
@@ -1396,7 +1398,27 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         reason,
     };
 
-    let kernel_extra = raw("KERNEL_EXTRA_ARGS");
+    // A session's prefix for MONTERO's channels reaches the guest's service
+    // manager, and so Engine and the health collector, as systemd.setenv.
+    let montero_session = raw("MONTERO_SESSION");
+    if !montero_session.is_empty()
+        && (montero_session.len() > 32
+            || !montero_session
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)))
+    {
+        problems.push(note(
+            "montero_session_invalid",
+            format!("MONTERO_SESSION '{montero_session}' must be 1 to 32 letters, digits, '.', '_' or '-'"),
+        ));
+    }
+    let mut kernel_extra = raw("KERNEL_EXTRA_ARGS");
+    if !montero_session.is_empty() {
+        if !kernel_extra.is_empty() {
+            kernel_extra.push(' ');
+        }
+        kernel_extra.push_str(&format!("systemd.setenv=MONTERO_SESSION={montero_session}"));
+    }
     let kernel_cmdline = format!(
         "root=UUID={} rw rootwait console=ttyAMA0{} {}",
         root_uuid.clone().unwrap_or_default(),

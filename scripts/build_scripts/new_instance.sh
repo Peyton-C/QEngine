@@ -43,8 +43,9 @@
 #               architecture. Recorded as an override (MONTERO_OVERRIDE=on), so a
 #               --force rebuild and a change of profile keep it; --no-montero
 #               records off, and --montero-auto goes back to the profile's default.
-#   --mods      a ci build's mods, by name, separated by commas; empty for the
-#               loader alone. Recorded while the profile stays ci.
+#   --mods      a ci build's mods beside its qengine-health probe, by name,
+#               separated by commas; empty for the probe alone. Recorded while
+#               the profile stays ci.
 #   --overlay   a directory copied into the rootfs as it is laid out, before
 #               anything else of QEngine's; see rootfs_steps/apply_overlay.sh for
 #               what it may not replace. Recorded with its digest, and taken
@@ -77,6 +78,13 @@
 # Engine release (detect_guest.sh). A plan that asks for something unsupported
 # is refused before anything is built. The plan is written to plan.env in the
 # build's directory, and its settings to instance.env with the rest.
+#
+# Every build that makes a rootfs also makes a manifest, build-info.json
+# (build_info.sh): which firmware, which QEngine revision, which profile and
+# overrides, and what went into the guest. The builder puts it in the guest as
+# /usr/share/qengine/build-info.json; this script checks that copy and moves the
+# job's into the instance with the rootfs it describes. A run that keeps the
+# rootfs keeps its manifest too, or its lack of one.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -88,6 +96,8 @@ SCRIPT_DIR="$REPO_ROOT/scripts/build_scripts"
 . "$SCRIPT_DIR/extract_rootfs.sh"
 # shellcheck source=build_job.sh
 . "$SCRIPT_DIR/build_job.sh"
+# shellcheck source=build_info.sh
+. "$SCRIPT_DIR/build_info.sh"
 INSTANCES_DIR="$REPO_ROOT/build/instances"
 
 NAME=""
@@ -214,7 +224,7 @@ finish_build() {
         [ -n "${BUILD_JOB_CLEAN:-}" ] || build_note phase name=failed status="$_status"
         echo "--- build $QENGINE_BUILD_ID did not finish; its files are in $QENGINE_BUILD_DIR ---" >&2
     fi
-    rm -f "$INSTANCE_DIR/.instance.env.$QENGINE_BUILD_ID"
+    rm -f "$INSTANCE_DIR/.instance.env.$QENGINE_BUILD_ID" "$INSTANCE_DIR/.build-info.json.$QENGINE_BUILD_ID"
     if [ "$_status" -ne 0 ] && [ "$INSTANCE_CREATED" = 1 ] &&
        [ -z "$(find "$INSTANCE_DIR" -mindepth 1 ! -name .run.lock -print -quit)" ]; then
         rm -rf "$INSTANCE_DIR"
@@ -467,11 +477,15 @@ ROOTFS_ARGS=(--firmware "$FIRMWARE" --out "$WORK_ROOTFS")
 # three debugging steps later.
 if [ -n "$PRODUCT_CODE_ARG" ]; then
     PRODUCT_CODE="$PRODUCT_CODE_ARG"
+    PRODUCT_CODE_SOURCE=argument
 elif [ -f "$RECORDED" ]; then
     PRODUCT_CODE="$(sed -n 's/^PRODUCT_CODE=//p' "$RECORDED")"
+    PRODUCT_CODE_SOURCE=instance
 else
     PRODUCT_CODE=""
+    PRODUCT_CODE_SOURCE=builder_default
 fi
+[ -n "$PRODUCT_CODE" ] || PRODUCT_CODE_SOURCE=builder_default
 # Exported rather than passed as a flag: that is the interface all three builders
 # already have, and it keeps this script out of the business of knowing which
 # defaults belong to which family.
@@ -537,6 +551,7 @@ write_plan() {
         for _k in BUILD_PROFILE BUILD_PROFILE_SOURCE MONTERO_OVERRIDE MONTERO_OVERRIDE_SOURCE \
                   MONTERO_REQUESTED MONTERO_SOURCE MONTERO MONTERO_UNAVAILABLE GUEST_QT \
                   ENGINE_RELEASE INSTALLED_MODS MONTERO_MODS_DIR MONTERO_MODS_ONLY CI_MODS \
+                  HEALTH_PROBES HEALTH_PROBES_REASON SETTINGS_ENTRY SETTINGS_ENTRY_REASON \
                   OVERLAY OVERLAY_DIGEST KEEP_ROOTFS PLAN_ERROR_CODE PLAN_ERROR; do
             # The reason MONTERO is out of this build, not every reason it
             # could not go into this rootfs.
@@ -662,7 +677,7 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 # Exported for the builders, which read these from the environment.
-export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR
+export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR HEALTH_PROBES
 if [ "$MONTERO" = 1 ]; then export MONTERO_MODS_LIST; fi
 REQUIRE_UNINSTRUMENTED=0
 [ "$BUILD_PROFILE" != ci-minimal ] || REQUIRE_UNINSTRUMENTED=1
@@ -683,10 +698,31 @@ else
     if [ -e "$ROOTFS_IMG" ] && [ ! -e "$STAMP" ]; then
         echo "--- rootfs.img is present but incomplete (a previous build failed) — rebuilding ---"
     fi
+    # The manifest's draft, begun before the builder so the build ID, revision
+    # and time are fixed before anything of the guest is made; the builder
+    # finishes it. A product code nobody chose is the builder's default, which
+    # some builders work out from the rootfs, so it is left unrecorded rather
+    # than guessed.
+    build_phase identity
+    build_info_begin "$FIRMWARE" \
+        BUILDER="$ROOTFS_BUILDER" DEVICE="$DEVICE" ARCH="$ROW_ARCH" \
+        PRODUCT_CODE="$PRODUCT_CODE" PRODUCT_CODE_SOURCE="$PRODUCT_CODE_SOURCE" \
+        AUDIO_CARD_NAME="$AUDIO_CARD_NAME" \
+        BUILD_PROFILE="$BUILD_PROFILE" BUILD_PROFILE_SOURCE="$BUILD_PROFILE_SOURCE" \
+        MONTERO="$MONTERO" MONTERO_SOURCE="$MONTERO_SOURCE" \
+        MONTERO_OVERRIDE="$MONTERO_OVERRIDE" MONTERO_OVERRIDE_SOURCE="$MONTERO_OVERRIDE_SOURCE" \
+        MONTERO_UNAVAILABLE="$MONTERO_UNAVAILABLE_REASON" \
+        GUEST_QT="$GUEST_QT" ENGINE_RELEASE="$ENGINE_RELEASE" \
+        INSTALLED_MODS="$INSTALLED_MODS" MONTERO_MODS_DIR="$MONTERO_MODS_DIR" \
+        MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" CI_MODS="$CI_MODS" CI_MODS_GIVEN="$ARG_MODS_GIVEN" \
+        HEALTH_PROBES="$HEALTH_PROBES" HEALTH_PROBES_REASON="$HEALTH_PROBES_REASON" \
+        SETTINGS_ENTRY="$SETTINGS_ENTRY" SETTINGS_ENTRY_REASON="$SETTINGS_ENTRY_REASON" \
+        OVERLAY_DIGEST="$OVERLAY_DIGEST"
     build_phase rootfs
     build_run "$SCRIPT_DIR/$ROOTFS_BUILDER" "${ROOTFS_ARGS[@]}"
     BUILT_ROOTFS="$WORK_ROOTFS"
     CANDIDATE_ROOTFS="$WORK_ROOTFS"
+    build_info_check "$WORK_ROOTFS" "$DEBUGFS"
 fi
 
 # The plan's settings as instance.env and .build record them, after MONTERO.
@@ -704,6 +740,7 @@ plan_settings() {
     printf 'GUEST_QT=%s\nENGINE_RELEASE=%s\n' "$GUEST_QT" "$ENGINE_RELEASE"
     printf 'INSTALLED_MODS=%s\n' "$(printf '%q' "$INSTALLED_MODS")"
     printf 'MONTERO_MODS_DIR=%s\n' "$MONTERO_MODS_DIR"
+    printf 'HEALTH_PROBES=%s\nSETTINGS_ENTRY=%s\n' "$HEALTH_PROBES" "$SETTINGS_ENTRY"
     [ "$BUILD_PROFILE" != ci ] || printf 'CI_MODS=%s\n' "$(printf '%q' "$CI_MODS")"
     printf 'OVERLAY=%s\nOVERLAY_DIGEST=%s\n' "$(printf '%q' "$OVERLAY")" "$OVERLAY_DIGEST"
 }
@@ -814,8 +851,14 @@ fi
 # rootfs is complete and kept by the next run, as before.
 commit_disks() {
     if [ -n "$BUILT_ROOTFS" ]; then
-        rm -f "$STAMP"
+        # The old manifest goes with the old stamp, and the new one goes in
+        # with the rootfs it describes, before the stamp: a stamped rootfs
+        # never sits beside another build's manifest. Copied in beside its
+        # place first, so the rename that publishes it is within the instance.
+        cp "$(build_info_file)" "$INSTANCE_DIR/.build-info.json.$QENGINE_BUILD_ID"
+        rm -f "$STAMP" "$INSTANCE_DIR/build-info.json"
         mv -f "$BUILT_ROOTFS" "$ROOTFS_IMG"
+        mv -f "$INSTANCE_DIR/.build-info.json.$QENGINE_BUILD_ID" "$INSTANCE_DIR/build-info.json"
         touch "$STAMP"
     fi
     [ -z "$NEW_DATA" ] || mv -f "$NEW_DATA" "$DATA_IMG"

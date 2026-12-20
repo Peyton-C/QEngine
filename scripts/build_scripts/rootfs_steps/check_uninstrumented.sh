@@ -6,14 +6,18 @@
 #
 #   check_uninstrumented <rootfs>
 #
-# Fails if the rootfs holds MONTERO's library or any QEngine mods directory,
-# or if any unit or drop-in names MONTERO in its environment. The health
-# collector and probes are MONTERO mods, so this covers them too.
+# Fails if the rootfs holds MONTERO's library, any QEngine mods directory,
+# the health collector or its unit, or if any unit or drop-in names MONTERO in
+# its environment. The probes are MONTERO mods, so this covers them too. The
+# build's manifest, /usr/share/qengine/build-info.json, is data every build
+# has and is not instrumentation.
 check_uninstrumented() {
     _cu_root="$1"
     _cu_found=""
     echo "--- checking that this ci-minimal rootfs is uninstrumented ---"
-    for _cu_path in root/montero.so root/montero usr/share/qengine/montero-mods; do
+    for _cu_path in root/montero.so root/montero usr/share/qengine/montero-mods \
+                    root/healthcollector etc/systemd/system/qengine-health.service \
+                    etc/systemd/system/multi-user.target.wants/qengine-health.service; do
         if [ -e "$_cu_root/$_cu_path" ] || [ -L "$_cu_root/$_cu_path" ]; then
             _cu_found="$_cu_found /$_cu_path"
         fi
@@ -34,5 +38,5 @@ check_uninstrumented() {
         echo "ERROR: this ci-minimal rootfs is instrumented:$_cu_found" >&2
         return 1
     fi
-    echo "    no MONTERO, mods or global preload"
+    echo "    no MONTERO, mods, collector or global preload"
 }

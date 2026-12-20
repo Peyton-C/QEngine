@@ -7,12 +7,18 @@
 //! zero restarts and the same live /usr/Engine/Engine in the unit's cgroup:
 //! same PID, same start time, same boot. The unit's MainPID is the launcher
 //! shell, which outlives Engine across a soft reset, so it alone never passes.
-//! A stable process proves neither a responsive UI nor playback; those
-//! observations are reported as unsupported until probes for them exist.
+//! A stable process proves neither a responsive UI nor playback.
+//!
+//! Where the build has MONTERO's health probe, UI responsiveness and
+//! initialization come from it, through the guest's collector (identity.rs),
+//! read at the start and the end of the window. The same look checks the
+//! guest's manifest against the instance's and the mods the live Engine
+//! registered against the manifest.
 
 use crate::collect;
 use crate::error::{Error, Result, Status};
 use crate::guest::{self, GuestProc, SshTarget, UnitProbe};
+use crate::identity;
 use crate::instance::Repo;
 use crate::qmp::Qmp;
 use crate::session::{self, Record, SessionState};
@@ -70,7 +76,27 @@ pub struct HealthRequest<'a> {
     pub observe: Duration,
     pub interval: Duration,
     pub require_stable_engine: bool,
+    /// How old the probe's last sample may be before the UI is stale.
+    pub stale_after: Duration,
+    /// Observations that must be ok, by name, or the request fails.
+    pub require: Vec<String>,
 }
+
+/// Every observation health reports, the names --require takes.
+pub const OBSERVATIONS: &[&str] = &[
+    "vm",
+    "guest_access",
+    "engine_process",
+    "quit_history",
+    "build_identity",
+    "mods",
+    "health_collector",
+    "visible_ui",
+    "ui_responsiveness",
+    "initialization",
+    "deck_activity",
+    "audio_output",
+];
 
 /// Why a window of samples is not a stable Engine, or nothing if it is.
 pub fn stability_problems(samples: &[Sample], observe: Duration, interval: Duration) -> Vec<String> {
@@ -180,6 +206,12 @@ fn vm_observation(r: &Record) -> Observation {
 
 /// Health of a running session, observed over a window.
 pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
+    if let Some(bad) = req.require.iter().find(|n| !OBSERVATIONS.contains(&n.as_str())) {
+        return Err(Error::invalid(
+            "unknown_observation",
+            format!("--require takes {} (got '{bad}')", OBSERVATIONS.join(", ")),
+        ));
+    }
     let r = session::find(repo, id)?;
     guest::running(&r)?;
     let target = SshTarget::from_record(&r)?;
@@ -192,6 +224,9 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     let unit = unit.as_str();
     let mut observations = Vec::new();
 
+    // The probe's collector, once before the window and once after it, so
+    // the heartbeat has to advance across it.
+    let early = identity::probe(&r, &target, None, Instant::now() + Duration::from_secs(10)).ok();
     let started = Instant::now();
     let window_end = started + req.observe;
     let mut samples = Vec::new();
@@ -323,6 +358,103 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     ));
 
     observations.push(quit_obs);
+
+    // Identity, registrations and the probe, from one look at the guest after
+    // the window, against the live Engine the last sample saw.
+    let iat = Instant::now();
+    let live = probe.as_ref().ok().and_then(|p| p.engine().cloned());
+    let manifest_read = identity::session_manifest(&r);
+    let manifest = identity::manifest_of(&manifest_read);
+    let session_build = r.identity["instance_build"]["build_id"].as_str();
+    let late = identity::probe(&r, &target, live.as_ref().map(|e| e.pid), iat + Duration::from_secs(10));
+    let mut last_check = json!(null);
+    match &late {
+        Ok(g) => {
+            // The Engine the last sample saw may have gone since; a heartbeat
+            // the collector still holds from it is not this moment's.
+            let probe_boot = probe.as_ref().map(|p| p.boot_id.clone()).unwrap_or_default();
+            let live = live.clone().filter(|e| g.engine_still(e, &probe_boot));
+            let check = identity::manifest_check(&manifest_read, &g.manifest, session_build);
+            let status = match check["status"].as_str() {
+                Some("match") => "ok",
+                Some("instance_unknown" | "unknown") => "unsupported",
+                _ => "failed",
+            };
+            observations.push(obs(
+                "build_identity",
+                "guest_manifest",
+                status,
+                Some(iat),
+                check.clone(),
+            ));
+            let regs = identity::registrations(
+                manifest,
+                g.montero_log.as_deref(),
+                live.as_ref(),
+                g.maps_montero,
+                g.collector_installed,
+            );
+            let status = match regs["status"].as_str() {
+                Some("verified" | "uninstrumented") => "ok",
+                Some("mismatch") => "failed",
+                Some("inconclusive") => "unavailable",
+                _ => "unsupported",
+            };
+            observations.push(obs("mods", "montero_log", status, Some(iat), regs.clone()));
+            let p = identity::evaluate_probe(manifest, g, live.as_ref(), early.as_ref(), req.stale_after);
+            observations.push(obs(
+                "health_collector",
+                "collector",
+                p.collector.0,
+                Some(iat),
+                p.collector.1.clone(),
+            ));
+            observations.push(obs(
+                "ui_responsiveness",
+                "montero_probe",
+                p.ui_responsiveness.0,
+                Some(iat),
+                p.ui_responsiveness.1.clone(),
+            ));
+            observations.push(obs(
+                "initialization",
+                "montero_probe",
+                p.initialization.0,
+                Some(iat),
+                p.initialization.1.clone(),
+            ));
+            last_check = json!({
+                "at": session::now(),
+                "boot_id": g.boot_id,
+                "engine": live.as_ref().map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks })),
+                "manifest": check["status"],
+                "guest_build_id": check["guest"]["build_id"],
+                "mods": regs["status"],
+                "loaded": regs["mods"],
+                "collector": p.collector.0,
+                "ui_responsiveness": p.ui_responsiveness.0,
+            });
+        }
+        Err(e) => {
+            let d = json!({ "error": e.code, "message": e.message });
+            for (name, source) in [
+                ("build_identity", "guest_manifest"),
+                ("mods", "montero_log"),
+                ("health_collector", "collector"),
+                ("ui_responsiveness", "montero_probe"),
+                ("initialization", "montero_probe"),
+            ] {
+                observations.push(obs(name, source, "unavailable", Some(iat), d.clone()));
+            }
+        }
+    }
+    if !last_check.is_null() {
+        let _ = session::update(&r.paths, |rec| {
+            if rec.identity.is_object() {
+                rec.identity["last_check"] = last_check.clone();
+            }
+        });
+    }
     observations.push(obs(
         "visible_ui",
         "screenshot",
@@ -330,10 +462,13 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
         None,
         json!({ "note": "take one with `qengine screenshot` and classify it" }),
     ));
+    let deck_why = if manifest.is_some_and(|m| m["build"]["profile"] == "ci") {
+        "ci's device state probes are not built yet"
+    } else {
+        "needs ci's device state probes, which are not built yet"
+    };
     for (name, why) in [
-        ("ui_responsiveness", "needs the MONTERO health collector"),
-        ("initialization", "needs the MONTERO health collector"),
-        ("deck_activity", "needs the MONTERO health collector"),
+        ("deck_activity", deck_why),
         ("audio_output", "needs host audio capture"),
     ] {
         observations.push(obs(name, "none", "unsupported", None, json!({ "reason": why })));
@@ -342,11 +477,33 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     for o in &mut observations {
         o.age_ms = o.at.map(|a| reported.duration_since(a).as_millis());
     }
+    let mut unmet: Vec<String> = req
+        .require
+        .iter()
+        .filter_map(|n| {
+            let o = observations.iter().find(|o| o.name == n.as_str())?;
+            (o.status != "ok").then(|| format!("{n} is {}", o.status))
+        })
+        .collect();
+    // Nothing required is accepted from a guest known to be another build.
+    if let Some(b) = observations.iter().find(|o| o.name == "build_identity")
+        && (!req.require.is_empty() || req.require_stable_engine)
+        && b.status == "failed"
+        && !req.require.iter().any(|n| n == "build_identity")
+    {
+        unmet.push(format!(
+            "the guest is not the session's build ({}), so nothing required of it is accepted",
+            b.detail["status"].as_str().unwrap_or("failed")
+        ));
+    }
     let report = json!({
         "session": r.id,
+        "build_id": manifest.and_then(|m| m["build_id"].as_str()),
         "observations": observations,
         "require_stable_engine": req.require_stable_engine,
         "stable_engine": stable,
+        "required": req.require,
+        "unmet": unmet,
     });
     if req.require_stable_engine && !stable {
         return Err(Error::new(
@@ -357,6 +514,14 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
                 req.observe.as_secs(),
                 problems_of(&report).join("; ")
             ),
+        )
+        .with_details(report));
+    }
+    if !unmet.is_empty() {
+        return Err(Error::new(
+            Status::GuestFailure,
+            "requirement_unmet",
+            format!("required observations were not ok: {}", unmet.join("; ")),
         )
         .with_details(report));
     }

@@ -134,7 +134,14 @@ HOST_PLATFORM="$(build_host_platform)"
 # shellcheck source=extract_rootfs.sh
 . "$SCRIPT_DIR_SELF/extract_rootfs.sh"
 
+# The build's manifest; see build_info.sh. Nothing of QEngine's optional
+# instrumentation goes into these apps, so it has no mods and no collector.
+# Its draft is begun before the firmware is read.
+# shellcheck source=build_info.sh
+. "$SCRIPT_DIR_SELF/build_info.sh"
+build_info_ensure_draft
 extract_rootfs "$FIRMWARE_IMG" "$OUT_PATH"
+build_info_finalize "$OUT_PATH"
 
 # MPC Sample 1.3.0 and VX5 1.2.2 are arm64 like Gen 2, but their RK3566 PCB and SPI panel
 # properties differ. Select the table from the extracted app, not a product code
@@ -671,6 +678,8 @@ if [ "$APP_UNIT" = alesis-drummodule.service ]; then
 SUBSYSTEM=="block", ENV{ID_FS_UUID}=="5d2a1e5c-0a1b-4c2d-9e3f-51d0c0a1e5d0", SYMLINK+="disk/by-path/platform-ff0c0000.dwmmc-part1"
 EOF
 fi
+
+write_build_info /mnt/rootfs /qengine-build/build-info.json
 
 unmount_rootfs /mnt/rootfs
 trap - EXIT

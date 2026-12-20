@@ -167,6 +167,72 @@ class Guest:
         if active and st.get("engine", True):
             out.append("proc=%d %d /usr/Engine/Engine" % (
                 st.get("engine_pid", self.engine_pid), st.get("engine_start", 284)))
+        out.append("procs_complete=%d" % (0 if st.get("procs_incomplete") else 1))
+        return "\n".join(out) + "\n"
+
+    def identity(self, cmd=""):
+        """The identity probe: the guest's manifest, MONTERO's log and the
+        health collector, from the state file. "guest_manifest" is a path or
+        null for none; "montero_log" lines may hold {pid} and {start} for the
+        live Engine; "collector" is absent, {"stopped": true}, or how old its
+        last write and last sample are, with "seq": "advancing" for a timer
+        that keeps sending."""
+        st = self.state()
+        pid = st.get("engine_pid", self.engine_pid)
+        start = st.get("engine_start", 284)
+        out = ["boot_id=" + self.boot]
+        m = st.get("guest_manifest")
+        if m:
+            with open(m) as f:
+                out += ["manifest_begin", f.read(), "", "manifest_end"]
+        else:
+            out.append("manifest=missing")
+        log = st.get("montero_log")
+        if log is None:
+            out.append("montero_log=missing")
+        else:
+            out.append("montero_log=present")
+            out += ["montero_line=" + l.format(pid=pid, start=start) for l in log]
+        c = st.get("collector")
+        now = int(time.monotonic() * 1e9)
+        if c is None:
+            out.append("collector=absent")
+        else:
+            out.append("collector=installed")
+            if c.get("stopped"):
+                snap = {"v": 1, "now_mono_ns": now, "error": "missing", "state": None}
+            else:
+                g = c.get("generation", "live")
+                gen = None
+                if g:
+                    seq = c.get("seq", "advancing")
+                    if seq == "advancing":
+                        seq = 1 + int((time.time() - self.booted_at) * 2)
+                    gen = {
+                        "pid": pid if g == "live" else g["pid"],
+                        "start_ticks": start if g == "live" else g["start"],
+                        "gen": "ab12", "first_seq": 1, "last_seq": seq,
+                        "first_rx_mono_ns": now - 60_000_000_000,
+                        "last_rx_mono_ns": now - c.get("last_rx_age_ms", 100) * 1_000_000,
+                        "accepted": seq, "gaps": 0, "missed": 0,
+                        "init": c.get("init", {"root": 1, "window": 1, "visible": 1, "planck": 1, "decks": 4}),
+                    }
+                snap = {"v": 1, "now_mono_ns": now, "error": None, "state": {
+                    "v": 1,
+                    "collector": {"pid": 300, "start_ticks": 200, "boot_id": self.boot, "channel": "@montero/qengine/health",
+                                  "unit": "engine.service", "started_mono_ns": now - 120_000_000_000,
+                                  "written_mono_ns": now - c.get("written_age_ms", 100) * 1_000_000},
+                    "received": 10, "generations": 1, "rejected": {}, "generation": gen}}
+            out.append("snapshot=" + json.dumps(snap))
+            out.append("collector_unit=ActiveState=active SubState=running MainPID=300 NRestarts=0 ")
+        asked = re.search(r"/proc/(\d+)/maps", cmd)
+        if asked:
+            if "maps_montero" in st:
+                out.append("maps_montero=%d" % st["maps_montero"])
+            # The Engine re-check: still that process, unless the state says
+            # it has gone since the unit probe.
+            if int(asked.group(1)) == pid and not st.get("engine_gone_since_probe"):
+                out.append("engine_check=%d /usr/Engine/Engine" % start)
         return "\n".join(out) + "\n"
 
     def engine_quit(self, reason):
@@ -202,6 +268,8 @@ class Guest:
         c = cmd.strip()
         if c.startswith("for u in ") and "LoadState=loaded" in c:
             return self.state().get("unit", "engine.service") + "\n", "", 0
+        if "manifest_begin" in c:
+            return self.identity(c), "", 0
         if c.startswith("u=") and "/tmp/engine-quit-reason" not in c:
             return self.unit_probe(), "", 0
         if c == "cat /proc/sys/kernel/random/boot_id":

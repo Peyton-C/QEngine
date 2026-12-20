@@ -32,9 +32,25 @@
  *     import Montero 1.0
  *     Montero.send("flx10", JSON.stringify(state))   // datagram to @montero/flx10
  *     Montero.log("...")                             // line in the log below
+ *     Montero.pid, Montero.startTicks                // this Engine process
+ *     Montero.session                                // MONTERO_SESSION, or ""
  * The socket is an abstract Unix one (no file), so a listener outside the
  * chroot reaches Engine inside it without a shared path. With nothing
- * listening the datagram is dropped and send() returns false.
+ * listening the datagram is dropped and send() returns false. Abstract names
+ * are shared by everything in one network namespace, so several chroots on one
+ * host share them too: MONTERO_SESSION, set by whatever launched Engine, is a
+ * prefix a mod can put on its channel to keep its datagrams to its own
+ * session. MONTERO only passes it on; a mod chooses whether to use it.
+ *
+ * Every registration and every autoloaded component is logged with Engine's
+ * PID and its start time in clock ticks after boot, the registration with the
+ * SHA-256 of the .rcc it read, so a caller can tell which mods this Engine
+ * process actually loaded, and whether they are the files a build installed,
+ * from the log alone, across Engine restarts within one boot:
+ *     registered <path> pid=<pid> start=<ticks> sha256=<hex>
+ *     searched <dirs> pid=<pid> start=<ticks>          (after the last one)
+ *     autoloaded <url> pid=<pid> start=<ticks>
+ *     autoload <name> failed pid=<pid> start=<ticks>: <error>
  *
  * Diagnostics, for finding what to replace:
  *   MONTERO_DUMP=1          list every qrc path and size to /tmp/montero-qrc.txt
@@ -57,6 +73,7 @@
 #include <unistd.h>
 
 #include <QtCore/QCoreApplication>
+#include <QtCore/QCryptographicHash>
 #include <QtCore/QDir>
 #include <QtCore/QDirIterator>
 #include <QtCore/QFile>
@@ -102,23 +119,61 @@ static bool in_engine() {
     return cached;
 }
 
+/* ---- this process ---------------------------------------------------------- */
+
+/* Engine's start time in clock ticks after boot, field 22 of /proc/self/stat:
+ * with the PID, what tells this Engine from one a restart puts at the same PID.
+ * The second field is the command name in parentheses and may hold spaces, so
+ * the fields are counted from the last ')'. */
+static unsigned long long start_ticks() {
+    static unsigned long long cached;
+    if (cached) return cached;
+    char buf[1024];
+    FILE *f = fopen("/proc/self/stat", "r");
+    if (!f) return 0;
+    size_t n = fread(buf, 1, sizeof(buf) - 1, f);
+    fclose(f);
+    buf[n] = '\0';
+    char *p = strrchr(buf, ')');
+    if (!p) return 0;
+    /* p + 1 is the space before field 3; each step moves to the next field. */
+    p++;
+    for (int field = 3; field < 22 && p; field++) p = strchr(p + 1, ' ');
+    if (p) cached = strtoull(p + 1, NULL, 10);
+    return cached;
+}
+
 /* ---- mod resources -------------------------------------------------------- */
+
+static QByteArray sha256_of(const char *path) {
+    QFile f(QString::fromLocal8Bit(path));
+    if (!f.open(QIODevice::ReadOnly)) return QByteArrayLiteral("unreadable");
+    QCryptographicHash h(QCryptographicHash::Sha256);
+    h.addData(&f);
+    return h.result().toHex();
+}
 
 static void register_mods_in(const char *dir) {
     glob_t g;
     char pattern[512];
     snprintf(pattern, sizeof(pattern), "%s/*/*.rcc", dir);
     if (glob(pattern, 0, NULL, &g) != 0) {
-        mt_log("no mods in %s", dir);
+        mt_log("no mods in %s pid=%d start=%llu", dir, (int)getpid(), start_ticks());
         return;
     }
     for (size_t i = 0; i < g.gl_pathc; i++) {
+        /* Hashed before it is registered: QResource maps the file, and the
+         * digest is of the bytes it reads, as far as a file can promise that. */
+        QByteArray digest = sha256_of(g.gl_pathv[i]);
         bool ok = QResource::registerResource(QString::fromLocal8Bit(g.gl_pathv[i]));
-        mt_log("%s %s", ok ? "registered" : "FAILED to register", g.gl_pathv[i]);
+        mt_log("%s %s pid=%d start=%llu sha256=%s", ok ? "registered" : "FAILED to register",
+               g.gl_pathv[i], (int)getpid(), start_ticks(), digest.constData());
     }
     globfree(&g);
 }
 
+/* The last line of the search says it finished, so a log cut short, or one
+ * from an earlier Engine, is never taken for a search that found nothing. */
 static void register_mods() {
     const char *env = getenv("MONTERO_MODS");
     char dirs[1024];
@@ -126,6 +181,7 @@ static void register_mods() {
     char *save = NULL;
     for (char *dir = strtok_r(dirs, ":", &save); dir; dir = strtok_r(NULL, ":", &save))
         register_mods_in(dir);
+    mt_log("searched %s pid=%d start=%llu", env && *env ? env : DEFAULT_MODS_DIRS, (int)getpid(), start_ticks());
 }
 
 typedef bool (*register_data_t)(int, const unsigned char *, const unsigned char *,
@@ -177,7 +233,26 @@ static void dump_qrc() {
 
 class Montero : public QObject {
     Q_OBJECT
+    Q_PROPERTY(int pid READ pid CONSTANT)
+    Q_PROPERTY(QString startTicks READ startTicksString CONSTANT)
+    Q_PROPERTY(QString session READ session CONSTANT)
 public:
+    int pid() const { return (int)getpid(); }
+    /* A string, since QML's numbers are doubles and a mod only passes it on. */
+    QString startTicksString() const { return QString::number(start_ticks()); }
+    /* MONTERO_SESSION as Engine was started with it, or empty: only letters,
+     * digits, '.', '_' and '-', at most 32, since a mod puts it in a socket
+     * name. Anything else is treated as unset. */
+    QString session() const {
+        const char *s = getenv("MONTERO_SESSION");
+        if (!s || !*s || strlen(s) > 32) return QString();
+        for (const char *c = s; *c; c++)
+            if (!((*c >= 'a' && *c <= 'z') || (*c >= 'A' && *c <= 'Z') || (*c >= '0' && *c <= '9') ||
+                  *c == '.' || *c == '_' || *c == '-'))
+                return QString();
+        return QString::fromLatin1(s);
+    }
+
     Q_INVOKABLE bool send(const QString &channel, const QString &payload) {
         if (fd < 0) fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
         if (fd < 0) return false;
@@ -237,12 +312,13 @@ static void autoload(QQuickView *view) {
         QObject *obj = component.create();
         if (!obj) {
             for (const QQmlError &e : component.errors())
-                mt_log("autoload %s: %s", qPrintable(name), qPrintable(e.toString()));
+                mt_log("autoload %s failed pid=%d start=%llu: %s", qPrintable(name), (int)getpid(),
+                       start_ticks(), qPrintable(e.toString()));
             continue;
         }
         obj->setParent(root ? static_cast<QObject *>(root) : view);
         if (QQuickItem *item = qobject_cast<QQuickItem *>(obj)) item->setParentItem(root);
-        mt_log("autoloaded %s", qPrintable(url.toString()));
+        mt_log("autoloaded %s pid=%d start=%llu", qPrintable(url.toString()), (int)getpid(), start_ticks());
     }
 }
 

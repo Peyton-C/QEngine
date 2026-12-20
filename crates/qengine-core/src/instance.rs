@@ -103,8 +103,9 @@ pub struct BuildRecord {
     /// The build plan instance.env records: profile, MONTERO and where it came
     /// from, the target's Qt and Engine release, mods and overlay.
     pub plan: Value,
-    /// build-info.json beside instance.env, or unknown for instances built
-    /// before it existed.
+    /// build-info.json beside instance.env, the build's identity as it was
+    /// built, or unknown for instances built before it existed. Never worked
+    /// out from the checkout qengine runs from.
     pub build_info: Value,
 }
 
@@ -318,14 +319,7 @@ pub fn inspect(
             message: format!("build {id} started replacing this instance's files and did not finish; build it again"),
         });
     }
-    let build_info_path = dir.join("build-info.json");
-    let build_info = match std::fs::read(&build_info_path) {
-        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
-            Ok(v) => json!({ "status": "present", "path": build_info_path, "manifest": v }),
-            Err(e) => json!({ "status": "unreadable", "path": build_info_path, "error": e.to_string() }),
-        },
-        Err(_) => json!({ "status": "unknown" }),
-    };
+    let build_info = crate::identity::read_instance_manifest(&dir);
     let build = BuildRecord {
         rootfs_complete,
         montero: file.get("MONTERO").map(|v| Sourced {
@@ -333,7 +327,20 @@ pub fn inspect(
             source: Source::Instance,
         }),
         audio_card_name: get("AUDIO_CARD_NAME"),
-        plan: crate::profile::report(&file, crate::profile::Origin::Instance),
+        plan: {
+            let mut plan = crate::profile::report(&file, crate::profile::Origin::Instance);
+            // instance.env records each feature's state; why one is off is in
+            // the build's manifest.
+            if let Some(m) = crate::identity::manifest_of(&build_info) {
+                for f in plan["features"].as_array_mut().into_iter().flatten() {
+                    let why = &m["features"][f["feature"].as_str().unwrap_or("")]["reason"];
+                    if f["reason"].is_null() && why.is_string() {
+                        f["reason"] = why.clone();
+                    }
+                }
+            }
+            plan
+        },
         build_info,
     };
 

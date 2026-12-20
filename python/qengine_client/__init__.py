@@ -261,10 +261,17 @@ class Session:
                 raise
             return e.details
 
-    def health(self, observe: int = 10, require_stable_engine: bool = False, unit: str = "engine.service") -> dict:
+    def health(self, observe: int = 10, require_stable_engine: bool = False, unit: str = "engine.service",
+               require: tuple = (), stale_after: float | None = None) -> dict:
+        """require names observations that must be ok, such as
+        "ui_responsiveness" or "build_identity"; one that is not raises."""
         args = ["health", self.id, "--observe", observe, "--unit", unit]
         if require_stable_engine:
             args.append("--require-stable-engine")
+        for name in require:
+            args += ["--require", name]
+        if stale_after is not None:
+            args += ["--stale-after", stale_after]
         return self.q.run(*args)
 
     def screenshot(self, path: str, method: str = "auto") -> dict:

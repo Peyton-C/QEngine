@@ -24,6 +24,7 @@ pub const PLAN_KEYS: &[&str] = &[
     "CI_MODS",
     "ENGINE_RELEASE",
     "GUEST_QT",
+    "HEALTH_PROBES",
     "INSTALLED_MODS",
     "MONTERO_MODS_DIR",
     "MONTERO_OVERRIDE",
@@ -32,6 +33,7 @@ pub const PLAN_KEYS: &[&str] = &[
     "MONTERO_UNAVAILABLE",
     "OVERLAY",
     "OVERLAY_DIGEST",
+    "SETTINGS_ENTRY",
 ];
 
 /// Fills in what a launch profile sets and the options leave unset. `boot`
@@ -98,40 +100,62 @@ fn opt(file: &EnvFile, key: &str) -> Option<String> {
     file.get(key).filter(|v| !v.is_empty()).map(str::to_string)
 }
 
-/// The probes and Settings entry each profile asks for. Neither exists yet,
-/// so each is reported as asked for and unavailable rather than left out.
-fn features(profile: Option<&str>, montero: bool) -> Value {
-    let pending = "not implemented yet; it comes with build identity";
-    let probes = match profile {
-        Some("desktop") => Some("UI heartbeat and initialization"),
-        Some("ci") => Some("desktop probes plus device state and transitions"),
-        _ => None,
+/// The probes and Settings entry, as build_profile.sh decided them: effective,
+/// disabled (MONTERO overridden off), unsupported (the target cannot take
+/// them), not_requested, or not_implemented for ci's device state probes. A
+/// record from before build identity has none of it, and what its profile
+/// would have asked for is reported as never built.
+fn features(file: &EnvFile, profile: Option<&str>, montero: bool) -> Value {
+    let what = |name: &str| match name {
+        "health_probes" => Some("UI heartbeat and initialization"),
+        "settings_entry" => Some("QEngine entry in Engine's Settings"),
+        _ => Some("device state and transitions"),
     };
-    let settings = profile == Some("desktop");
-    let entry = |name: &str, what: Option<&str>, asked: bool| {
-        let reason = if !asked {
-            None
-        } else if !montero {
-            Some("needs MONTERO, which this build does not have")
-        } else {
-            Some(pending)
+    let entry = |name: &str, key: &str| {
+        let state = opt(file, key);
+        let reason = opt(file, &format!("{key}_REASON"));
+        let asked = match name {
+            "health_probes" => matches!(profile, Some("desktop" | "ci")),
+            _ => profile == Some("desktop"),
+        };
+        let (state, reason) = match state {
+            Some(s) => (s, reason),
+            // Recorded before build identity: the profile asked, and nothing
+            // of it was built then.
+            None if asked => (
+                "not_built".to_string(),
+                Some(if montero {
+                    "built before QEngine had it; rebuild with --force".to_string()
+                } else {
+                    "needs MONTERO, which this build does not have".to_string()
+                }),
+            ),
+            None => ("not_requested".to_string(), None),
         };
         json!({
             "feature": name,
-            "requested": asked,
-            "effective": false,
-            "what": what,
-            "source": if asked { "profile" } else { "none" },
+            "state": state,
+            "requested": !matches!(state.as_str(), "not_requested"),
+            "effective": state == "effective",
+            "what": what(name),
             "reason": reason,
         })
     };
+    let device = if profile == Some("ci") {
+        json!({
+            "feature": "device_state_probes", "state": "not_implemented", "requested": true, "effective": false,
+            "what": what("device_state_probes"), "reason": "ci's device state and transition probes are not built yet",
+        })
+    } else {
+        json!({
+            "feature": "device_state_probes", "state": "not_requested", "requested": false, "effective": false,
+            "what": what("device_state_probes"), "reason": null,
+        })
+    };
     json!([
-        entry("health_probes", probes, probes.is_some()),
-        entry(
-            "settings_entry",
-            settings.then_some("QEngine entry in Engine's Settings"),
-            settings
-        ),
+        entry("health_probes", "HEALTH_PROBES"),
+        entry("settings_entry", "SETTINGS_ENTRY"),
+        device,
     ])
 }
 
@@ -197,7 +221,7 @@ pub fn report(file: &EnvFile, origin: Origin) -> Value {
             "requested": profile.as_deref().filter(|p| *p == "ci").map(|_| words(file.get("CI_MODS"))),
         },
         "overlay": overlay,
-        "features": features(profile.as_deref(), montero),
+        "features": features(file, profile.as_deref(), montero),
         "warnings": warnings,
         "error": error,
     });
@@ -217,7 +241,9 @@ pub fn rejection(file: &EnvFile) -> Option<Error> {
     let code = opt(file, "PLAN_ERROR_CODE")?;
     let message = opt(file, "PLAN_ERROR").unwrap_or_else(|| code.clone());
     let status = match code.as_str() {
-        "montero_unsupported" | "instrumentation_unavailable" | "overlay_unsupported" => Status::Unsupported,
+        "montero_unsupported" | "instrumentation_unavailable" | "overlay_unsupported" | "settings_unsupported" => {
+            Status::Unsupported
+        }
         "rebuild_required" => Status::Conflict,
         _ => Status::InvalidRequest,
     };

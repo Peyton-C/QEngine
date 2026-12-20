@@ -75,6 +75,7 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `MONTERO_UNAVAILABLE` | Why MONTERO was left out of a build that wanted it |
 | `GUEST_QT`, `ENGINE_RELEASE` | The Qt and Engine release read from the rootfs |
 | `INSTALLED_MODS`, `MONTERO_MODS_DIR` | The QEngine mods in the rootfs and where |
+| `HEALTH_PROBES`, `SETTINGS_ENTRY` | The health probe and the Settings entry: `effective`, `disabled`, `unsupported` or `not_requested` |
 | `CI_MODS` | The mods a `ci` build asked for |
 | `OVERLAY`, `OVERLAY_DIGEST` | The overlay directory and a digest of what went in |
 | `ROOTFS_IMG` | Application rootfs image |
@@ -134,6 +135,7 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 | `build/instances/<name>/sdcard.img` | Prime Drum Module's internal SD |
 | `build/instances/<name>/content.img` | Core Drum Module's content partition |
 | `build/instances/<name>/instance.env` | Instance configuration |
+| `build/instances/<name>/build-info.json` | The build's manifest, the same as the guest's `/usr/share/qengine/build-info.json`; see [Identity](../../docs/BUILDING.md#identity) |
 | `build/instances/<name>/.rootfs.complete` | Successful rootfs-build marker |
 | `build/instances/<name>/.build` | ID of a build that stopped while replacing files |
 | `build/builds/<ID>/` | A build's record, log and, after a failure, its files |

@@ -52,7 +52,8 @@ pub struct StartArgs {
     /// Drop a recorded MONTERO override and take the profile's default.
     #[arg(long)]
     pub montero_auto: bool,
-    /// A ci build's mods, comma separated; empty for the loader alone.
+    /// A ci build's mods beside its health probe, comma separated; empty for
+    /// the probe alone.
     #[arg(long, value_name = "NAMES")]
     pub mods: Option<String>,
     /// A directory copied into the rootfs; recorded for later rebuilds.

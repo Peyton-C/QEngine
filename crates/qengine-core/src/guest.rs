@@ -1070,6 +1070,11 @@ pub struct UnitProbe {
     pub control_group: String,
     pub cgroup_procs: Option<String>,
     pub procs: Vec<GuestProc>,
+    /// Whether every process in the cgroup was read: the list itself, and the
+    /// start time and executable of each one still alive. Only a complete
+    /// list shows that a process is not there.
+    #[serde(default)]
+    pub procs_complete: bool,
 }
 
 /// A process by PID, its start time in clock ticks after boot and executable.
@@ -1136,12 +1141,19 @@ if [ -n "$cg" ]; then
   done
 fi
 echo "cgroup_procs=$f"
-if [ -n "$f" ]; then
-  for p in $(cat "$f"); do
-    s=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null | cut -d' ' -f20)
+if [ -n "$f" ] && l=$(cat "$f" 2>/dev/null); then
+  ok=1
+  for p in $l; do
+    t=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null)
+    s=$(echo "$t" | cut -d' ' -f20)
     e=$(readlink /proc/$p/exe 2>/dev/null)
-    [ -n "$s" ] && echo "proc=$p $s $e"
+    if [ -n "$s" ]; then echo "proc=$p $s $e"; fi
+    # Unread and still there, or alive with no executable read (a zombie has
+    # none to read): the list is incomplete.
+    if [ -z "$s" ]; then [ ! -d /proc/$p ] || ok=0
+    elif [ -z "$e" ] && [ "$(echo "$t" | cut -d' ' -f1)" != Z ]; then ok=0; fi
   done
+  echo "procs_complete=$ok"
 fi
 true"#,
         unit = shell_quote(unit)
@@ -1161,6 +1173,7 @@ pub fn parse_unit_probe(unit: &str, text: &str) -> Result<UnitProbe> {
         control_group: String::new(),
         cgroup_procs: None,
         procs: Vec::new(),
+        procs_complete: false,
     };
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
@@ -1174,6 +1187,7 @@ pub fn parse_unit_probe(unit: &str, text: &str) -> Result<UnitProbe> {
             "MainPID" => p.main_pid = v.trim().parse().ok().filter(|p| *p > 0),
             "ControlGroup" => p.control_group = v.to_string(),
             "cgroup_procs" => p.cgroup_procs = Some(v.to_string()).filter(|s| !s.is_empty()),
+            "procs_complete" => p.procs_complete = v.trim() == "1",
             "proc" => {
                 let mut f = v.splitn(3, ' ');
                 if let (Some(pid), Some(st)) = (f.next(), f.next())

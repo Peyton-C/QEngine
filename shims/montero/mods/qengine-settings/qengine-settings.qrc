@@ -1,0 +1,10 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <qresource prefix="/montero/autoload">
+        <file>qengine-settings.qml</file>
+    </qresource>
+    <qresource prefix="/qengine/settings">
+        <file>QEngineEntry.qml</file>
+        <file>qengine-display.js</file>
+    </qresource>
+</RCC>

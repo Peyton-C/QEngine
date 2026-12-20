@@ -11,6 +11,7 @@ pub mod firmware;
 pub mod guest;
 pub mod health;
 pub mod host;
+pub mod identity;
 pub mod instance;
 pub mod launch;
 pub mod process;

@@ -29,18 +29,21 @@ const OUTPUTS: &[&str] = &[
     "MONTERO_MODS_LIST",
     "MONTERO_MODS_DIR",
     "MONTERO_MODS_ONLY",
+    "HEALTH_PROBES",
+    "SETTINGS_ENTRY",
     "PLAN_ERROR_CODE",
     "PLAN_WARNINGS",
 ];
 
 /// build_profile.sh's two calls, under the shell new_instance.sh runs in, with
 /// `inputs` as its variables. MONTERO_CAPABLE defaults to 1, ENGINE_BUILDER
-/// to 1 and MODS_ROOT to the checkout's mods.
+/// to 1, ENGINE_RELEASE to 5.3.0 and MODS_ROOT to the checkout's mods.
 fn resolve(inputs: &[(&str, &str)]) -> BTreeMap<String, String> {
     let script = repo().join("scripts/build_scripts/build_profile.sh");
     let mut env: BTreeMap<String, String> = [
         ("MONTERO_CAPABLE", "1"),
         ("ENGINE_BUILDER", "1"),
+        ("ENGINE_RELEASE", "5.3.0"),
         ("MODS_ROOT", &repo().join("shims/montero/mods").display().to_string()),
     ]
     .iter()
@@ -122,7 +125,30 @@ fn precedence_and_migration_table() {
                 ("RECORD_OVERRIDE", "1"),
                 ("MONTERO_SOURCE", "profile"),
                 ("MONTERO", "1"),
-                ("INSTALLED_MODS", "flx10"),
+                ("INSTALLED_MODS", "flx10 qengine-health qengine-settings"),
+                ("MONTERO_MODS_LIST", "flx10 qengine-health qengine-settings"),
+                ("HEALTH_PROBES", "effective"),
+                ("SETTINGS_ENTRY", "effective"),
+            ],
+        ),
+        (
+            "desktop on a release the Settings entry is not fitted to",
+            &[("ARG_PROFILE", "desktop"), ("ENGINE_RELEASE", "5.1.0")],
+            &[
+                ("INSTALLED_MODS", "flx10 qengine-health"),
+                ("HEALTH_PROBES", "effective"),
+                ("SETTINGS_ENTRY", "unsupported"),
+                ("W", "fitted to Engine 5.3.0"),
+            ],
+        ),
+        (
+            "desktop --no-montero disables the probe and the entry",
+            &[("ARG_PROFILE", "desktop"), ("ARG_MONTERO", "off")],
+            &[
+                ("MONTERO", "0"),
+                ("INSTALLED_MODS", ""),
+                ("HEALTH_PROBES", "disabled"),
+                ("SETTINGS_ENTRY", "disabled"),
             ],
         ),
         (
@@ -137,6 +163,8 @@ fn precedence_and_migration_table() {
                 ("MONTERO_REQUESTED", "1"),
                 ("MONTERO", "0"),
                 ("MONTERO_UNAVAILABLE_REASON", "Qt 5"),
+                ("HEALTH_PROBES", "unsupported"),
+                ("SETTINGS_ENTRY", "unsupported"),
                 ("W", "left out"),
             ],
         ),
@@ -156,15 +184,17 @@ fn precedence_and_migration_table() {
             &[("rc", "1"), ("E", "instrumentation_unavailable")],
         ),
         (
-            "ci with no mods: the loader and an empty directory of its own",
+            "ci with no mods: its probe alone, in a directory of its own",
             &[("ARG_PROFILE", "ci")],
             &[
                 ("MONTERO", "1"),
                 ("CI_MODS", ""),
-                ("MONTERO_MODS_LIST", ""),
-                ("INSTALLED_MODS", ""),
+                ("MONTERO_MODS_LIST", "qengine-health"),
+                ("INSTALLED_MODS", "qengine-health"),
                 ("MONTERO_MODS_DIR", "/usr/share/qengine/montero-mods"),
                 ("MONTERO_MODS_ONLY", "1"),
+                ("HEALTH_PROBES", "effective"),
+                ("SETTINGS_ENTRY", "not_requested"),
             ],
         ),
         (
@@ -172,9 +202,31 @@ fn precedence_and_migration_table() {
             &[("ARG_PROFILE", "ci"), ("ARG_MODS_GIVEN", "1"), ("ARG_MODS", "flx10")],
             &[
                 ("CI_MODS", "flx10"),
-                ("MONTERO_MODS_LIST", "flx10"),
-                ("INSTALLED_MODS", "flx10"),
+                ("MONTERO_MODS_LIST", "flx10 qengine-health"),
+                ("INSTALLED_MODS", "flx10 qengine-health"),
             ],
+        ),
+        (
+            "ci opts in to the Settings entry through --mods",
+            &[
+                ("ARG_PROFILE", "ci"),
+                ("ARG_MODS_GIVEN", "1"),
+                ("ARG_MODS", "qengine-settings"),
+            ],
+            &[
+                ("INSTALLED_MODS", "qengine-health qengine-settings"),
+                ("SETTINGS_ENTRY", "effective"),
+            ],
+        ),
+        (
+            "ci asking for the Settings entry where it is not fitted is refused",
+            &[
+                ("ARG_PROFILE", "ci"),
+                ("ARG_MODS_GIVEN", "1"),
+                ("ARG_MODS", "qengine-settings"),
+                ("ENGINE_RELEASE", "5.1.0"),
+            ],
+            &[("rc", "1"), ("E", "settings_unsupported")],
         ),
         (
             "ci --no-montero",
@@ -184,7 +236,13 @@ fn precedence_and_migration_table() {
         (
             "ci-minimal",
             &[("ARG_PROFILE", "ci-minimal")],
-            &[("rc", "0"), ("MONTERO", "0"), ("MONTERO_SOURCE", "profile")],
+            &[
+                ("rc", "0"),
+                ("MONTERO", "0"),
+                ("MONTERO_SOURCE", "profile"),
+                ("HEALTH_PROBES", "not_requested"),
+                ("SETTINGS_ENTRY", "not_requested"),
+            ],
         ),
         (
             "ci-minimal --montero",
@@ -403,7 +461,7 @@ fn precedence_and_migration_table() {
                 ("REC_MONTERO", "1"),
                 ("REC_CI_MODS", "flx10"),
             ],
-            &[("CI_MODS", "flx10"), ("INSTALLED_MODS", "flx10")],
+            &[("CI_MODS", "flx10"), ("INSTALLED_MODS", "flx10 qengine-health")],
         ),
         (
             "ci's mods go when the profile does",
@@ -428,7 +486,7 @@ fn precedence_and_migration_table() {
                 ("ARG_MODS_GIVEN", "1"),
                 ("ARG_MODS", ""),
             ],
-            &[("CI_MODS", ""), ("INSTALLED_MODS", "")],
+            &[("CI_MODS", ""), ("INSTALLED_MODS", "qengine-health")],
         ),
     ];
     for (name, inputs, want) in cases {
@@ -461,6 +519,8 @@ const SCRIPTS: &[&str] = &[
     "cancel_build.sh",
     "extract_rootfs.sh",
     "build_profile.sh",
+    "build_info.sh",
+    "build_info.py",
     "detect_guest.sh",
     "overlay.py",
 ];
@@ -473,11 +533,13 @@ impl P {
         for f in SCRIPTS {
             fs::copy(real.join(f), root.join("scripts/build_scripts").join(f)).unwrap();
         }
-        let mods = root.join("shims/montero/mods/flx10");
-        fs::create_dir_all(&mods).unwrap();
-        for e in fs::read_dir(repo().join("shims/montero/mods/flx10")).unwrap() {
-            let e = e.unwrap();
-            fs::copy(e.path(), mods.join(e.file_name())).unwrap();
+        for m in ["flx10", "qengine-health", "qengine-settings"] {
+            let mods = root.join("shims/montero/mods").join(m);
+            fs::create_dir_all(&mods).unwrap();
+            for e in fs::read_dir(repo().join("shims/montero/mods").join(m)).unwrap() {
+                let e = e.unwrap();
+                fs::copy(e.path(), mods.join(e.file_name())).unwrap();
+            }
         }
         let debugfs = root.join("bin/debugfs");
         fs::copy(repo().join("crates/qengine-cli/tests/support/debugfs"), &debugfs).unwrap();
@@ -531,8 +593,9 @@ impl P {
 }
 
 const DESKTOP: &str = "MONTERO=1\nBUILD_PROFILE=desktop\nMONTERO_OVERRIDE=auto\nMONTERO_SOURCE=profile\n\
-    MONTERO_UNAVAILABLE=''\nGUEST_QT=6.7.2\nENGINE_RELEASE=5.3.0\nINSTALLED_MODS=flx10\n\
-    MONTERO_MODS_DIR=/root/montero/mods\nOVERLAY=''\nOVERLAY_DIGEST=\n";
+    MONTERO_UNAVAILABLE=''\nGUEST_QT=6.7.2\nENGINE_RELEASE=5.3.0\n\
+    INSTALLED_MODS=flx10\\ qengine-health\\ qengine-settings\nMONTERO_MODS_DIR=/root/montero/mods\n\
+    HEALTH_PROBES=effective\nSETTINGS_ENTRY=effective\nOVERLAY=''\nOVERLAY_DIGEST=\n";
 
 #[test]
 fn dry_run_reports_the_plan_and_changes_nothing() {
@@ -690,9 +753,12 @@ fn unsupported_requests_are_refused() {
     assert_eq!(plan["montero"]["requested"], true);
     assert_eq!(plan["montero"]["effective"], false);
     assert!(plan["montero"]["unavailable"].as_str().unwrap().contains("needs Qt 6"));
-    assert_eq!(
-        plan["features"][0]["reason"],
-        "needs MONTERO, which this build does not have"
+    assert_eq!(plan["features"][0]["state"], "unsupported");
+    assert!(
+        plan["features"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .starts_with("needs MONTERO, and this rootfs has Qt 5")
     );
 
     // An instance that asked for MONTERO off is reported so, though its target

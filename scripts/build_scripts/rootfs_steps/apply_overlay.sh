@@ -111,7 +111,8 @@ _overlay_refusal() {
     case "$_rf_dest" in
         ''|proc|proc/*|sys|sys/*|dev|dev/*|run|run/*)
             echo "lands on /$_rf_dest, which the guest mounts over"; return ;;
-        root/montero|root/montero/*|root/montero*.so|usr/share/qengine|usr/share/qengine/*|*.service.d/qengine.conf)
+        root/montero|root/montero/*|root/montero*.so|usr/share/qengine|usr/share/qengine/*|*.service.d/qengine.conf|\
+        root/healthcollector|*/qengine-health.service|*/qengine-health.service.d|*/qengine-health.service.d/*)
             echo "lands on /$_rf_dest, which is QEngine's own and follows the build profile"; return ;;
     esac
     _rf_path="$_rf_root/$_rf_dest"

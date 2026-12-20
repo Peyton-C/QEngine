@@ -12,7 +12,7 @@
 #
 # Anything else the wrappers used to hardcode is an override with the same default:
 # ROOTFS_IMG, DATA_IMG, SD_IMG (unset for no third drive), KERNEL_IMG, INITRD_IMG, SSH_PORT, VNC_DISPLAY, QEMU_BIN,
-# ACCEL, CPU, MEM, SMP, RENDERNODE, KERNEL_EXTRA_ARGS.
+# ACCEL, CPU, MEM, SMP, RENDERNODE, KERNEL_EXTRA_ARGS, MONTERO_SESSION.
 # QEMU_AUDIO=off omits the emulated sound card; guest loopback audio remains.
 #
 # Set by qengine for a session, and usable by hand:
@@ -114,6 +114,18 @@ SERIAL="${SERIAL:-mon:stdio}"
 # -monitor socket, -snapshot) without editing this file.
 QEMU_EXTRA_ARGS="${QEMU_EXTRA_ARGS:-}"
 KERNEL_EXTRA_ARGS="${KERNEL_EXTRA_ARGS:-}"
+# A session's prefix for MONTERO's channels, so two sessions' probes cannot
+# reach each other's collector where they share a network namespace, as chroots
+# on one host do. Given to the guest's service manager on the kernel command
+# line, from which Engine and the health collector inherit it.
+MONTERO_SESSION="${MONTERO_SESSION:-}"
+if [ -n "$MONTERO_SESSION" ]; then
+    if ! [[ "$MONTERO_SESSION" =~ ^[A-Za-z0-9._-]{1,32}$ ]]; then
+        echo "ERROR: MONTERO_SESSION must be 1 to 32 letters, digits, '.', '_' or '-', got '$MONTERO_SESSION'." >&2
+        exit 1
+    fi
+    KERNEL_EXTRA_ARGS="${KERNEL_EXTRA_ARGS:+$KERNEL_EXTRA_ARGS }systemd.setenv=MONTERO_SESSION=$MONTERO_SESSION"
+fi
 
 # A path inside a QEMU option. QEMU reads ',' as the next option unless doubled
 # and these lines word-split, so both are refused rather than escaped.

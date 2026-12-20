@@ -228,6 +228,12 @@ pub struct Record {
     /// The data of the last QMP SHUTDOWN event, with when it arrived.
     #[serde(default)]
     pub guest_shutdown: Option<Value>,
+    /// The runtime half of this session's identity, kept here and nowhere
+    /// else: the qengine that started it, the launch profile, the build the
+    /// instance recorded at start, and the last look at the guest's manifest,
+    /// loaded mods and collector. Null for sessions from before it.
+    #[serde(default)]
+    pub identity: Value,
 }
 
 const MAX_EVENTS: usize = 64;
@@ -697,6 +703,9 @@ fn session_env(paths: &Paths, id: &str, o: &StartOptions) -> BTreeMap<String, St
     env.insert("SERIAL_SOCKET".into(), paths.serial.display().to_string());
     env.insert("SERIAL_LOG".into(), paths.serial_log.display().to_string());
     env.insert("DIAG_LOG".into(), paths.diag_log.display().to_string());
+    // The session's prefix for MONTERO's channels, every session alike so a
+    // ci and a ci-minimal run get the same command line.
+    env.insert("MONTERO_SESSION".into(), id.to_string());
     if o.ephemeral {
         env.insert("SNAPSHOT".into(), "1".into());
     }
@@ -801,6 +810,7 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         engines: Vec::new(),
         resets: 0,
         guest_shutdown: None,
+        identity: Value::Null,
     };
     record.event("reserved");
     write_atomic(
@@ -1053,6 +1063,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             // cannot change.
             "build_profile": report.build.plan["profile"]["value"],
             "montero": report.build.plan["montero"]["effective"],
+            "build_id": report.build.build_info["build_id"],
             "firmware": report.firmware.recorded,
             "accel_planned": plan.qemu.accel.value,
             "display": plan.display.mode,
@@ -1082,6 +1093,15 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         engines: Vec::new(),
         resets: 0,
         guest_shutdown: None,
+        identity: json!({
+            "runtime": crate::identity::runtime_build(),
+            "launch_profile": req.options.profile.clone().unwrap_or_else(|| "default".into()),
+            "montero_session": id,
+            // The whole manifest, so a later rebuild of the instance cannot
+            // change which build this session is reported as.
+            "instance_build": report.build.build_info,
+            "last_check": null,
+        }),
     };
     record.event(format!("created; lock {}", lock.path.display()));
     if let Some(l) = &record.lease {

@@ -4,10 +4,16 @@
 # builders when MONTERO=1; rootfs_steps/install_montero.sh installs the result.
 #
 # Usage: build_montero.sh --arch <arm64|armhf> --stage <dir> [--mods <names>]
+#                         [--display <file>]
 #   --arch   the guest architecture to build for
 #   --mods   which mods to build, by directory name, separated by spaces or
-#            commas; "all", the default, is every one, and an empty list none,
-#            for the loader alone. A ci build passes the ones it asked for.
+#            commas; "all", the default, is every one but QEngine's own
+#            qengine-* mods, and an empty list none, for the loader alone. A
+#            profiled build passes the ones its plan installs.
+#   --display  the display fields build_info.py display wrote for this build,
+#            copied into each mod as qengine-display.js before rcc packs it.
+#            Only a mod whose .qrc lists that file takes it, qengine-settings
+#            today, and that one cannot be built without it.
 #   --stage  the builder's staging directory. The mods are written under
 #            <stage>/montero-mods/<mod>/*.rcc, as MONTERO looks for them, and
 #            the loader as <stage>/montero_<arch>.so, named like the other
@@ -30,12 +36,14 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 ARCH=""
 STAGE=""
 MODS=all
+DISPLAY_FILE=""
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --arch) ARCH="$2"; shift 2 ;;
         --stage) STAGE="$2"; shift 2 ;;
         --mods) MODS="$(printf '%s' "$2" | tr ',' ' ')"; shift 2 ;;
+        --display) DISPLAY_FILE="$2"; shift 2 ;;
         *) echo "ERROR: unrecognized argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -46,6 +54,11 @@ case "$ARCH" in
     *) echo "ERROR: --arch must be arm64 or armhf." >&2; exit 1 ;;
 esac
 [ -d "$STAGE" ] || { echo "ERROR: --stage must be an existing directory." >&2; exit 1; }
+if [ -n "$DISPLAY_FILE" ]; then
+    [ -s "$DISPLAY_FILE" ] || { echo "ERROR: --display $DISPLAY_FILE is empty or missing." >&2; exit 1; }
+    # Inside the stage, which the container mounts, under the name the mods use.
+    [ "$DISPLAY_FILE" -ef "$STAGE/qengine-display.js" ] || cp "$DISPLAY_FILE" "$STAGE/qengine-display.js"
+fi
 if [ "$MODS" != all ]; then
     for mod in $MODS; do
         ls "$REPO_ROOT/shims/montero/mods/$mod/"*.qrc >/dev/null 2>&1 || {
@@ -86,14 +99,23 @@ build_docker_run montero --rm --platform "$PLATFORM" \
             -o /stage/montero_$SHIM_ARCH.so /shims/montero/montero.cpp \
             $(pkg-config --libs $QT_MODULES) -ldl
 
-        rm -rf /stage/montero-mods
-        mkdir -p /stage/montero-mods
+        rm -rf /stage/montero-mods /tmp/mods
+        mkdir -p /stage/montero-mods /tmp/mods
         for qrc in /shims/montero/mods/*/*.qrc; do
             [ -e "$qrc" ] || continue
             mod="$(basename "$(dirname "$qrc")")"
-            case " $MODS " in " all "|*" $mod "*) ;; *) continue ;; esac
+            case " $MODS " in
+                " all ") case "$mod" in qengine-*) continue ;; esac ;;
+                *" $mod "*) ;;
+                *) continue ;;
+            esac
+            # Packed from a copy, so the display fields can sit beside the
+            # mod'"'"'s own files without being written into shims/.
+            [ -d "/tmp/mods/$mod" ] || cp -a "$(dirname "$qrc")" "/tmp/mods/$mod"
+            [ ! -e /stage/qengine-display.js ] || cp /stage/qengine-display.js "/tmp/mods/$mod/qengine-display.js"
             mkdir -p "/stage/montero-mods/$mod"
-            "$QT_LIBEXEC/rcc" -binary "$qrc" -o "/stage/montero-mods/$mod/$(basename "$qrc" .qrc).rcc"
+            "$QT_LIBEXEC/rcc" -binary "/tmp/mods/$mod/$(basename "$qrc")" \
+                -o "/stage/montero-mods/$mod/$(basename "$qrc" .qrc).rcc"
             echo "    mod: $mod/$(basename "$qrc" .qrc).rcc"
         done
     '

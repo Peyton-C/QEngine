@@ -5,7 +5,12 @@
 [ "$1" = -R ] || { echo "debugfs stand-in: only -R" >&2; exit 1; }
 cmd="$2"
 tree="$3.tree"
-[ -d "$tree" ] || { echo "debugfs: Bad magic number in super-block" >&2; exit 1; }
+# FAKE_DEBUGFS_EMPTY=1 reads an image without a tree as an empty filesystem,
+# for a rootfs a build has renamed away from its tree.
+if [ ! -d "$tree" ]; then
+    [ "${FAKE_DEBUGFS_EMPTY:-}" = 1 ] || { echo "debugfs: Bad magic number in super-block" >&2; exit 1; }
+    tree=/nonexistent
+fi
 read -r verb path out <<EOF
 $cmd
 EOF

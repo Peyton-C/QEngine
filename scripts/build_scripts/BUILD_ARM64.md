@@ -16,7 +16,7 @@ Point `--firmware` at the device's update image or desktop updater. QEngine buil
 | --- | --- |
 | `--product-code CODE` | Selects the product identity |
 | `--profile PROFILE` | Selects what QEngine adds; see [Profiles](../../docs/BUILDING.md#profiles) |
-| `--montero` / `--no-montero` | Enables or removes MONTERO and the mods in `shims/montero/mods` |
+| `--montero` / `--no-montero` | Enables or removes MONTERO and, without a profile, the mods in `shims/montero/mods` but QEngine's own |
 | `--force` | Rebuilds the rootfs, preserving the data/factory disk |
 | `--size BYTES` | Changes rootfs capacity from 4 GiB |
 

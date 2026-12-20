@@ -42,9 +42,11 @@ def refusal(rel, st, full):
     if under(rel, MOUNTED):
         return "is under a directory the guest mounts over"
     if (
-        under(rel, ("root/montero", "usr/share/qengine"))
+        under(rel, ("root/montero", "usr/share/qengine", "root/healthcollector"))
         or (rel.startswith("root/montero") and rel.endswith(".so"))
         or (rel.endswith(".service.d/qengine.conf"))
+        or os.path.basename(rel) == "qengine-health.service"
+        or "/qengine-health.service.d/" in "/" + rel + "/"
     ):
         return "is QEngine's own, which follows the build profile"
     if stat.S_ISREG(st.st_mode) and under(rel, APP_TREES):

@@ -69,6 +69,14 @@ pub struct HealthArgs {
     /// jp07.service on early SC5000.
     #[arg(long)]
     pub unit: Option<String>,
+    /// Seconds the health probe's last sample may be old before the UI counts
+    /// as stale, at least 1.
+    #[arg(long, default_value_t = 3.0)]
+    pub stale_after: f64,
+    /// Fail unless this observation is ok; repeat for more, e.g.
+    /// --require ui_responsiveness --require build_identity.
+    #[arg(long, value_name = "OBSERVATION")]
+    pub require: Vec<String>,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -189,6 +197,12 @@ pub fn health(ctx: &Ctx, a: HealthArgs) -> Outcome {
     Outcome {
         operation: "session.health",
         result: ctx.repo().and_then(|repo| {
+            if !a.stale_after.is_finite() || !(1.0..=3600.0).contains(&a.stale_after) {
+                return Err(qengine_core::Error::invalid(
+                    "invalid_arguments",
+                    format!("--stale-after takes 1 to 3600 seconds (got {})", a.stale_after),
+                ));
+            }
             health::health(
                 &repo,
                 &a.session,
@@ -197,6 +211,8 @@ pub fn health(ctx: &Ctx, a: HealthArgs) -> Outcome {
                     observe: Duration::from_secs(a.observe),
                     interval: Duration::from_millis(a.interval_ms.max(100)),
                     require_stable_engine: a.require_stable_engine,
+                    stale_after: Duration::from_secs_f64(a.stale_after),
+                    require: a.require.clone(),
                 },
             )
         }),

@@ -6,12 +6,23 @@
 # out again.
 #
 # | Profile    | MONTERO default | Mods with MONTERO                                     |
-# | (none)     | off             | every mod in shims/montero/mods, in /root/montero/mods |
+# | (none)     | off             | every mod but QEngine's own, in /root/montero/mods     |
 # | minimal    | off             | none: the loader alone                                 |
-# | desktop    | on              | every mod in shims/montero/mods, in /root/montero/mods |
-# | ci         | on, required    | only those named with --mods, in $CI_MODS_DIR, which    |
-# |            |                 | MONTERO_MODS names alone                               |
+# | desktop    | on              | every mod, in /root/montero/mods                       |
+# | ci         | on, required    | qengine-health and those named with --mods, in         |
+# |            |                 | $CI_MODS_DIR, which MONTERO_MODS names alone           |
 # | ci-minimal | off, refused    | none; the uninstrumented reference                     |
+#
+# QEngine's own mods are the ones named qengine-*: qengine-health, the health
+# probe, which comes with its collector, and qengine-settings, the QEngine entry
+# in Engine's Settings. desktop has both; ci has the probe, and the entry only
+# when --mods names it, since a CI run leaves Settings alone unless it tests
+# them. Both need MONTERO, so turning it off turns them off. The probe goes
+# wherever MONTERO can; the entry only into a release in SETTINGS_RELEASES,
+# since it finds its place in Engine's own Settings pages at run time and
+# those differ between releases. Each is reported as effective, disabled (the
+# profile wants it and MONTERO is overridden off), unsupported (the target
+# cannot take it) or not_requested, with the reason.
 #
 # MONTERO_OVERRIDE is on, off or auto, and is recorded separately from the
 # MONTERO that results, so a profile's default is never mistaken for a choice:
@@ -40,12 +51,17 @@
 #   REC_PROFILE, REC_OVERRIDE, REC_MONTERO, REC_CI_MODS   as recorded
 #   MODS_ROOT           shims/montero/mods, where mod names are checked
 #   ENGINE_BUILDER      1 when the builder is one of the two Engine builders
+#   ENGINE_RELEASE      the target's release, from detect_guest, for the
+#                       Settings entry
 
 BUILD_PROFILES="minimal desktop ci ci-minimal"
 # Build-owned: written by the builder, never by Engine or a user, and outside
 # /data, which the data disk hides, and /root/montero, MONTERO's default.
 CI_MODS_DIR=/usr/share/qengine/montero-mods
 DEFAULT_MODS_DIR=/root/montero/mods
+# The Engine releases whose Settings the qengine-settings mod has been fitted
+# to and seen working in.
+SETTINGS_RELEASES="5.3.0"
 
 _plan_fail() {
     PLAN_ERROR_CODE="$1"
@@ -68,6 +84,25 @@ available_mods() {
         [ -e "$_qrc" ] || continue
         basename "$(dirname "$_qrc")"
     done | sort -u | tr '\n' ' ' | sed 's/ $//'
+}
+
+# The same, less QEngine's own: what "every mod" meant before they existed, and
+# what build_montero.sh --mods all still builds.
+user_mods() {
+    for _m in $(available_mods); do
+        case "$_m" in qengine-*) ;; *) printf '%s\n' "$_m" ;; esac
+    done | tr '\n' ' ' | sed 's/ $//'
+}
+
+# A feature's state and reason, for one the profile asks for.
+_feature_state() {
+    if [ "$MONTERO" = 1 ]; then
+        _fs_state=effective; _fs_reason=""
+    elif [ "$MONTERO_REQUESTED" = 0 ]; then
+        _fs_state=disabled; _fs_reason="MONTERO is off (override $MONTERO_OVERRIDE, from $MONTERO_OVERRIDE_SOURCE)"
+    else
+        _fs_state=unsupported; _fs_reason="needs MONTERO, and $MONTERO_UNAVAILABLE_REASON"
+    fi
 }
 
 resolve_build_profile() {
@@ -202,24 +237,77 @@ finish_build_plan() {
         fi
     fi
 
+    # QEngine's own mods. The probe: desktop and ci. The Settings entry:
+    # desktop, and ci when --mods names it.
+    HEALTH_PROBES=not_requested
+    HEALTH_PROBES_REASON=""
+    SETTINGS_ENTRY=not_requested
+    SETTINGS_ENTRY_REASON=""
+    _want_settings=0
+    case "$BUILD_PROFILE" in
+        desktop|ci)
+            _feature_state
+            HEALTH_PROBES="$_fs_state"
+            HEALTH_PROBES_REASON="$_fs_reason" ;;
+        ci-minimal)
+            HEALTH_PROBES_REASON="ci-minimal is the uninstrumented reference" ;;
+        minimal)
+            HEALTH_PROBES_REASON="minimal adds no probes" ;;
+        *)
+            HEALTH_PROBES_REASON="a build without a profile adds no probes" ;;
+    esac
+    case "$BUILD_PROFILE" in
+        desktop) _want_settings=1 ;;
+        ci) case " $CI_MODS " in *" qengine-settings "*) _want_settings=2 ;; esac
+            [ "$_want_settings" = 2 ] || SETTINGS_ENTRY_REASON="ci leaves Settings alone unless --mods names qengine-settings" ;;
+    esac
+    if [ "$_want_settings" != 0 ]; then
+        _feature_state
+        SETTINGS_ENTRY="$_fs_state"
+        SETTINGS_ENTRY_REASON="$_fs_reason"
+        if [ "$SETTINGS_ENTRY" = effective ]; then
+            case " $SETTINGS_RELEASES " in
+                *" ${ENGINE_RELEASE:-none} "*) ;;
+                *) SETTINGS_ENTRY=unsupported
+                   SETTINGS_ENTRY_REASON="the Settings entry is fitted to Engine $SETTINGS_RELEASES, and this is ${ENGINE_RELEASE:-an unknown release}" ;;
+            esac
+        fi
+        if [ "$SETTINGS_ENTRY" = unsupported ]; then
+            if [ "$_want_settings" = 2 ]; then
+                _plan_fail settings_unsupported "--mods asks for qengine-settings, but $SETTINGS_ENTRY_REASON." || return 1
+            fi
+            _plan_warn "The QEngine entry in Settings is left out: $SETTINGS_ENTRY_REASON."
+        fi
+    fi
+
     # The mods: which to build (MONTERO_MODS_LIST, read by build_montero.sh
-    # --mods, where "all" is every one), where they go (MONTERO_MODS_DIR) and
-    # whether Engine's MONTERO_MODS names that directory alone.
+    # --mods, where "all" is every one but QEngine's own), where they go
+    # (MONTERO_MODS_DIR) and whether Engine's MONTERO_MODS names that directory
+    # alone.
     INSTALLED_MODS=""
     MONTERO_MODS_LIST=""
     MONTERO_MODS_DIR=""
     MONTERO_MODS_ONLY=0
     if [ "$MONTERO" = 1 ]; then
         case "$BUILD_PROFILE" in
-            ''|desktop) MONTERO_MODS_LIST=all
-                        INSTALLED_MODS="$(available_mods)"
+            '')         MONTERO_MODS_LIST=all
+                        INSTALLED_MODS="$(user_mods)"
+                        MONTERO_MODS_DIR="$DEFAULT_MODS_DIR" ;;
+            desktop)    INSTALLED_MODS="$(user_mods) qengine-health"
+                        [ "$SETTINGS_ENTRY" != effective ] || INSTALLED_MODS="$INSTALLED_MODS qengine-settings"
                         MONTERO_MODS_DIR="$DEFAULT_MODS_DIR" ;;
             minimal)    MONTERO_MODS_DIR="$DEFAULT_MODS_DIR" ;;
-            ci)         MONTERO_MODS_LIST="$CI_MODS"
-                        INSTALLED_MODS="$CI_MODS"
+            ci)         INSTALLED_MODS="qengine-health"
+                        for _m in $CI_MODS; do
+                            case " $INSTALLED_MODS " in *" $_m "*) ;; *) INSTALLED_MODS="$INSTALLED_MODS $_m" ;; esac
+                        done
                         MONTERO_MODS_DIR="$CI_MODS_DIR"
                         MONTERO_MODS_ONLY=1 ;;
         esac
+        # One name a word, sorted, as available_mods lists them.
+        # shellcheck disable=SC2086
+        INSTALLED_MODS="$(printf '%s\n' $INSTALLED_MODS | sed '/^$/d' | sort -u | tr '\n' ' ' | sed 's/ $//')"
+        [ "$BUILD_PROFILE" = '' ] || MONTERO_MODS_LIST="$INSTALLED_MODS"
     fi
     return 0
 }

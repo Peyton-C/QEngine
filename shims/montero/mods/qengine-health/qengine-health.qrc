@@ -1,0 +1,6 @@
+<!DOCTYPE RCC>
+<RCC version="1.0">
+    <qresource prefix="/montero/autoload">
+        <file>qengine-health.qml</file>
+    </qresource>
+</RCC>

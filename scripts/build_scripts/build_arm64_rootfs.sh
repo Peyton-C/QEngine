@@ -42,6 +42,15 @@
 #   OVERLAY_DIR   a directory copied into the rootfs; see apply_overlay.sh.
 #   REQUIRE_UNINSTRUMENTED  1 to fail unless the finished rootfs has nothing of
 #                 MONTERO in it, for a ci-minimal build.
+#   HEALTH_PROBES effective to install the health collector beside the
+#                 qengine-health mod; anything else leaves it out. Run by hand,
+#                 name qengine-health in MONTERO_MODS_LIST too, as "all" leaves
+#                 QEngine's own mods out; the manifest check refuses a probe
+#                 without its mod.
+#
+# Every build writes its manifest, build-info.json, into the job directory and
+# the guest (build_info.sh); new_instance.sh begins it, and a run by hand
+# begins its own.
 #   BINWALK       1 to extract with binwalk instead of QEngine's readers. See
 #                 extract_rootfs.sh.
 #
@@ -129,7 +138,11 @@ HOST_PLATFORM="$(build_host_platform)"
 # already; this is for the builder run by hand.
 # shellcheck source=detect_guest.sh
 . "$SCRIPT_DIR_SELF/detect_guest.sh"
+# shellcheck source=build_info.sh
+. "$SCRIPT_DIR_SELF/build_info.sh"
 
+# The manifest's draft, begun before the firmware is read; see build_info.sh.
+build_info_ensure_draft
 extract_rootfs "$FIRMWARE_IMG" "$OUT_PATH"
 detect_mesa "$OUT_PATH"
 if [ "${MONTERO:-0}" = 1 ]; then
@@ -197,6 +210,8 @@ build_docker_run shims --rm --platform linux/arm64 \
             -o /built/teeshim/teeshim_$SHIM_ARCH.so /shims/teeshim/teeshim.c
         gcc -O2 -Wall \
             -o /built/midisurface/midisurface_$SHIM_ARCH /shims/midisurface/midisurface.c -lasound
+        gcc -O2 -Wall \
+            -o /built/healthcollector/healthcollector_$SHIM_ARCH /shims/healthcollector/healthcollector.c
     '
 
 # MONTERO, the QML mod loader, only when asked for: see build_montero.sh.
@@ -204,10 +219,18 @@ MONTERO="${MONTERO:-0}"
 MONTERO_MODS_LIST="${MONTERO_MODS_LIST-all}"
 MONTERO_MODS_DIR="${MONTERO_MODS_DIR:-/root/montero/mods}"
 MONTERO_MODS_ONLY="${MONTERO_MODS_ONLY:-0}"
+HEALTH_PROBES="${HEALTH_PROBES:-not_requested}"
+# The collector comes with the probe, which needs MONTERO.
+COLLECTOR=0
+if [ "$HEALTH_PROBES" = effective ] && [ "$MONTERO" = 1 ]; then COLLECTOR=1; fi
 if [ "$MONTERO" = 1 ]; then
+    # The Settings entry's fields come from the manifest's draft, so the mods
+    # are built with them and hashed after.
     "$SCRIPT_DIR_SELF/build_montero.sh" --arch "$SHIM_ARCH" --stage "$STAGE_DIR" \
-        --mods "$MONTERO_MODS_LIST"
+        --mods "$MONTERO_MODS_LIST" --display "$(build_info_display "$STAGE_DIR")"
 fi
+# The manifest, final once the mods are: what goes into the guest below.
+build_info_finalize "$OUT_PATH" "$STAGE_DIR" "$MONTERO_MODS_DIR" "$COLLECTOR"
 OVERLAY_DIR="${OVERLAY_DIR:-}"
 [ -z "$OVERLAY_DIR" ] || [ -d "$OVERLAY_DIR" ] || {
     echo "ERROR: OVERLAY_DIR $OVERLAY_DIR is not a directory." >&2; exit 1; }
@@ -245,6 +268,7 @@ for artifact in alsashim/alsashim_$SHIM_ARCH.so \
                 touchbridge/touchbridge_$SHIM_ARCH \
                 midisurface/midisurface_$SHIM_ARCH \
                 teeshim/teeshim_$SHIM_ARCH.so \
+                healthcollector/healthcollector_$SHIM_ARCH \
                 dtshim/dtshim_$SHIM_ARCH.so; do
     [ -s "$SHIM_OUT/$artifact" ] || {
         echo "ERROR: shim build produced no $artifact" >&2; exit 1; }
@@ -512,6 +536,17 @@ fi
 # shellcheck disable=SC2086 # one library a word
 set_unit_preload /mnt/rootfs engine.service $PRELOAD
 
+# The collector for qengine-health, started before Engine so its first
+# datagrams are heard. Only with the probe: ci-minimal's check refuses it.
+if [ "$COLLECTOR" = 1 ]; then
+    echo "--- installing the health collector ---"
+    cp -a /built/healthcollector/healthcollector_$SHIM_ARCH /mnt/rootfs/root/healthcollector
+    chmod 755 /mnt/rootfs/root/healthcollector
+    cp /shims/healthcollector/qengine-health.service /mnt/rootfs/etc/systemd/system/qengine-health.service
+    ln -sf ../qengine-health.service /mnt/rootfs/etc/systemd/system/multi-user.target.wants/qengine-health.service
+fi
+write_build_info /mnt/rootfs /qengine-build/build-info.json
+
 # Last, after everything an overlay or a profile put in.
 block_telemetry /mnt/rootfs
 verify_telemetry_blocked /mnt/rootfs
@@ -538,6 +573,7 @@ build_docker_run rootfs --rm --privileged \
     -e MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" \
     -e OVERLAY="${OVERLAY_DIR:+1}" \
     -e REQUIRE_UNINSTRUMENTED="${REQUIRE_UNINSTRUMENTED:-0}" \
+    -e COLLECTOR="$COLLECTOR" \
     -e MESA_LAYOUT="$MESA_LAYOUT" \
     -e MESA_VERSION="$MESA_VERSION" \
     ${OVERLAY_DIR:+-v "$OVERLAY_DIR:/overlay:ro"} \

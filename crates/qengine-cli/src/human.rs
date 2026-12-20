@@ -194,6 +194,16 @@ pub fn print(env: &Envelope) {
             {
                 println!("problem   {}", s(p));
             }
+            for o in r["observations"].as_array().into_iter().flatten() {
+                if let Some(why) = o["detail"]["message"].as_str().or(o["detail"]["reason"].as_str())
+                    && o["status"] != "ok"
+                {
+                    println!("{:<18} {why}", s(&o["name"]));
+                }
+            }
+            for u in r["unmet"].as_array().into_iter().flatten() {
+                println!("unmet     {}", s(u));
+            }
         }
         "session.screenshot" => println!(
             "{} {}x{} via {}, {:.0}% non-black",
@@ -212,6 +222,11 @@ pub fn print(env: &Envelope) {
                 println!("missing   {} ({})", s(&m["name"]), s(&m["reason"]));
             }
             println!("quit events {}", s(&r["quit_events"]));
+            println!(
+                "build     {}, guest manifest {}",
+                r["build_id"].as_str().unwrap_or("unknown"),
+                r["guest_manifest"].as_str().unwrap_or("not checked")
+            );
         }
         "session.list" => {
             for x in r["sessions"].as_array().into_iter().flatten() {
@@ -270,6 +285,39 @@ pub fn print(env: &Envelope) {
     }
 }
 
+/// The build's identity from its manifest, or why there is none.
+fn build_info(b: &Value) {
+    match b["status"].as_str() {
+        Some("present") => {
+            let m = &b["summary"];
+            println!(
+                "build     {} from QEngine {} at {}{}, {}",
+                s(&m["build_id"]),
+                s(&m["qengine_version"]),
+                m["git_revision"]
+                    .as_str()
+                    .map(|r| r.chars().take(12).collect::<String>())
+                    .unwrap_or_else(|| "unknown revision".into()),
+                if m["git_dirty"] == true { "-dirty" } else { "" },
+                s(&m["built_at"])
+            );
+            println!(
+                "built for {} {} {}, image sha256 {}",
+                s(&m["product_code"]),
+                s(&m["architecture"]),
+                m["release"].as_str().unwrap_or("release unknown"),
+                m["image_sha256"]
+                    .as_str()
+                    .map(|d| d.chars().take(16).collect::<String>())
+                    .unwrap_or_else(|| "unknown".into())
+            );
+        }
+        Some("unknown") => println!("build     unknown: no build-info.json, built before build identity"),
+        Some(st) => println!("build     {st}: {}", s(&b["error"])),
+        None => {}
+    }
+}
+
 /// A build plan, as `build --dry-run`, `build inspect` and `inspect` report it.
 fn plan(p: &Value) {
     if p.is_null() {
@@ -317,7 +365,7 @@ fn plan(p: &Value) {
             println!(
                 "feature   {} {}{}",
                 s(&f["feature"]),
-                if f["effective"] == true { "on" } else { "off" },
+                s(&f["state"]),
                 f["reason"].as_str().map(|r| format!(": {r}")).unwrap_or_default()
             );
         }
@@ -408,6 +456,7 @@ fn instance(r: &Value) {
         );
     }
     plan(&r["build"]["plan"]);
+    build_info(&r["build"]["build_info"]);
     let a = &l["audio"];
     println!(
         "audio     {} via {}",

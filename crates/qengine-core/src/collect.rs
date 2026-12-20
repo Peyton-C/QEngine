@@ -15,9 +15,23 @@
 //! reason: X", so that line is an exit with its reason. A firmware whose
 //! launcher logs nothing of the sort is reported as unsupported, not as a
 //! clean run.
+//!
+//! Quit history is tied to the build and the run it happened in: the build's
+//! manifest, the runtime's identity from the session record, and each exit's
+//! Engine process. An exit is confirmed only by evidence that the process it
+//! names has gone: a later Engine in the same boot, a later start or stop of
+//! the unit, the end of the boot, or, on a launcher reviewed to log reasons
+//! only after Engine exits, the logged line itself. What the record cannot
+//! cover, a boot with no journal or a launcher that logs nothing, is listed.
+//! None of this needs MONTERO, so ci-minimal gets the same.
+//!
+//! identity.json holds the instance's manifest, the guest's copy checked
+//! against it, the mods the live Engine registered and the probe's collector,
+//! beside the runtime's identity.
 
 use crate::error::{Error, Result};
-use crate::guest::{self, SshTarget};
+use crate::guest::{self, GuestProc, SshTarget};
+use crate::identity;
 use crate::instance::Repo;
 use crate::session::{self, Record};
 use serde::Serialize;
@@ -53,6 +67,134 @@ pub struct QuitEvent {
     pub restart_count: Option<u32>,
     pub message: String,
     pub cursor: Option<String>,
+    /// For an exit: what shows that the Engine process it names has gone.
+    /// child_exit_seen, launcher_logged_after_exit, unconfirmed, contradicted
+    /// (that process is still the live Engine) or unattributed (no process
+    /// known).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<&'static str>,
+}
+
+/// Releases whose launcher (/usr/Engine/Scripts/engine) has been read and
+/// logs "Engine quit with reason" only once Engine has exited.
+pub const REVIEWED_LAUNCHERS: &[&str] = &["5.3.0"];
+
+fn is_exit(kind: &str) -> bool {
+    matches!(
+        kind,
+        "quit_reason" | "unknown_reason" | "crash" | "exit_code" | "clean_exit"
+    )
+}
+
+fn same_boot(a: &str, b: &str) -> bool {
+    a.replace('-', "") == b.replace('-', "")
+}
+
+/// Mark each exit with what confirms it. `live` is the Engine a probe sees
+/// now and `live_boot` the boot whose processes that probe read completely,
+/// when it did; `current_boot` is the boot the guest is in now, which can be
+/// known when its processes are not, as after a reboot between two probes.
+pub fn confirm(
+    events: &mut [QuitEvent],
+    r: &Record,
+    live: Option<&GuestProc>,
+    live_boot: Option<&str>,
+    current_boot: Option<&str>,
+    reviewed_launcher: bool,
+) {
+    for i in 0..events.len() {
+        if !is_exit(events[i].kind) {
+            continue;
+        }
+        let boot = events[i].boot_id.clone().unwrap_or_default();
+        let Some((pid, start)) = events[i]
+            .engine_pid
+            .zip(events[i].engine_start_ticks)
+            .filter(|_| !boot.is_empty())
+        else {
+            events[i].confirmation = Some("unattributed");
+            continue;
+        };
+        let still_live = live.is_some_and(|l| l.pid == pid && l.start_ticks == start)
+            && live_boot.is_some_and(|b| same_boot(b, &boot));
+        let later_engine = r
+            .engines
+            .iter()
+            .any(|e| same_boot(&e.boot_id, &boot) && e.start_ticks > start);
+        // Later on the boot's own clock, never by wall-clock order, which a
+        // clock step in the guest can reverse.
+        let mono = events[i].monotonic_us;
+        let later_unit = events.iter().any(|e| {
+            e.boot_id.as_deref().is_some_and(|b| same_boot(b, &boot))
+                && matches!(e.kind, "unit_started" | "unit_stopped" | "main_exited" | "main_killed")
+                && e.monotonic_us.zip(mono).is_some_and(|(a, b)| a > b)
+        });
+        let boot_ended = r
+            .boots
+            .iter()
+            .position(|b| same_boot(&b.boot_id, &boot))
+            .is_some_and(|p| p + 1 < r.boots.len())
+            || current_boot.or(live_boot).is_some_and(|b| !same_boot(b, &boot));
+        // The guest was asked in the same boot and that process is not there.
+        let gone_now = live_boot.is_some_and(|b| same_boot(b, &boot)) && !still_live;
+        events[i].confirmation = Some(if still_live {
+            "contradicted"
+        } else if later_engine || later_unit || boot_ended || gone_now {
+            "child_exit_seen"
+        } else if reviewed_launcher && events[i].kind == "quit_reason" {
+            "launcher_logged_after_exit"
+        } else {
+            "unconfirmed"
+        });
+    }
+}
+
+/// What quit history cannot cover for this session, said outright.
+pub fn coverage_gaps(
+    r: &Record,
+    events: &[QuitEvent],
+    journal: &str,
+    stream: bool,
+    launcher: Option<&str>,
+    release: Option<&str>,
+) -> Vec<String> {
+    let mut gaps = Vec::new();
+    match journal {
+        "none" => {
+            gaps.push("no guest journal: guest access was never prepared, or the guest could not be asked".into())
+        }
+        "stream_only" => gaps.push("the guest could not be asked now; only what streamed out is covered".into()),
+        _ => {}
+    }
+    if !stream {
+        gaps.push("no journal stream: exits in boots before the current one are not covered".into());
+    }
+    for b in &r.boots {
+        let seen = events
+            .iter()
+            .any(|e| e.boot_id.as_deref().is_some_and(|x| same_boot(x, &b.boot_id)));
+        if !seen {
+            gaps.push(format!(
+                "boot {}: nothing about the unit in the journal collected",
+                b.boot_id
+            ));
+        }
+    }
+    match launcher {
+        Some("logs_quit_reasons") => {}
+        Some(l) => gaps.push(format!(
+            "the launcher logs no quit reasons ({l}); exits are known from systemd alone"
+        )),
+        None => gaps.push("the launcher was not checked; whether it logs quit reasons is unknown".into()),
+    }
+    match release {
+        Some(rel) if REVIEWED_LAUNCHERS.contains(&rel) => {}
+        Some(rel) => gaps.push(format!(
+            "Engine {rel}'s launcher has not been reviewed; logged reasons are reported as written, unconfirmed"
+        )),
+        None => gaps.push("the firmware release is unknown (no build manifest)".into()),
+    }
+    gaps
 }
 
 /// A journal entry's text, which journald stores as a byte array when it is
@@ -232,6 +374,7 @@ pub fn quit_events(r: &Record, unit: &str, lines: &mut dyn Iterator<Item = Value
             restart_count: restarts.get(&b).copied().or(Some(0)),
             message: msg,
             cursor,
+            confirmation: None,
         });
     }
     out
@@ -353,6 +496,8 @@ fn copy_item(src: &Path, out: &Path, name: &str, deadline: Instant) -> Item {
 }
 
 /// The current quit-reason file and whether the launcher logs reasons at all.
+/// Read with hexdump, as BusyBox on 5.3.0 has it while its od and head take
+/// neither -A, -t nor -c; od is the fallback for a guest with GNU tools.
 /// QEngine's Legacy unit runs Engine through start_legacy_engine.sh rather
 /// than the vendor launcher, so Legacy firmware logs no reasons even where the
 /// vendor script is on disk; systemd's lines about the unit still count.
@@ -361,7 +506,7 @@ fn quit_file_script(unit: &str) -> String {
         + r#"echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
 f=/tmp/engine-quit-reason
 if [ -e "$f" ] || [ -L "$f" ]; then
-  if [ -r "$f" ]; then echo quit_file=present; echo "quit_hex=$(head -c 4096 "$f" | od -An -tx1 | tr -d ' \n')"
+  if [ -r "$f" ]; then echo quit_file=present; echo "quit_hex=$({ hexdump -v -n 4096 -e '/1 "%02x"' "$f" 2>/dev/null || od -An -tx1 -N 4096 "$f" | tr -d ' \n'; })"
   else echo quit_file=unreadable; fi
 else echo quit_file=missing; fi
 l=/usr/Engine/Scripts/engine
@@ -498,7 +643,17 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
             .to_string(),
     };
     let unit = unit.as_str();
+    // The build this session ran, as it recorded it at start; the instance
+    // may have been rebuilt since, which is reported beside it.
+    let manifest_read = identity::session_manifest(&r);
+    let instance_now = identity::read_instance_manifest(&r.instance_dir);
+    let manifest = identity::manifest_of(&manifest_read);
     let mut journal_live = false;
+    let mut live_engine: Option<GuestProc> = None;
+    let mut live_boot: Option<String> = None;
+    let mut current_boot: Option<String> = None;
+    let mut guest_identity: Value =
+        json!({ "status": "not_asked", "reason": "the session is not running with guest access" });
     let mut quit_file = json!({ "state": "not_checked" });
     let mut launcher = Value::Null;
     let mut boot_now = None;
@@ -538,6 +693,60 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
                 Ok(o) => quit_file = json!({ "state": "unknown", "error": o.stderr }),
                 Err(e) => quit_file = json!({ "state": "unknown", "error": e.code }),
             }
+            // The live Engine, which quit history and registrations are
+            // checked against, and the guest's side of identity.
+            // Only a probe that read every one of the unit's processes says
+            // which Engine is there and which is not.
+            if let Ok(p) = guest::unit_probe(&r, t, unit, deadline) {
+                current_boot = Some(p.boot_id.clone());
+                if p.procs_complete {
+                    live_engine = p.engine().cloned();
+                    live_boot = Some(p.boot_id.clone());
+                }
+            }
+            guest_identity = match identity::probe(&r, t, live_engine.as_ref().map(|e| e.pid), deadline) {
+                Ok(g) => {
+                    // The guest rebooted between the two probes: the new boot
+                    // is known, its processes are not. The same boot with the
+                    // Engine not confirmed again: what is there now is unknown.
+                    if let Some(b) = g.boot_id.as_deref()
+                        && current_boot.as_deref().is_none_or(|c| !same_boot(c, b))
+                    {
+                        current_boot = Some(b.to_string());
+                        live_boot = None;
+                        live_engine = None;
+                    } else if let Some(e) = &live_engine
+                        && !live_boot.as_deref().is_some_and(|b| g.engine_still(e, b))
+                    {
+                        live_boot = None;
+                        live_engine = None;
+                    }
+                    let probe = identity::evaluate_probe(
+                        manifest,
+                        &g,
+                        live_engine.as_ref(),
+                        None,
+                        identity::DEFAULT_STALE_AFTER,
+                    );
+                    json!({
+                        "status": "asked",
+                        "boot_id": g.boot_id,
+                        "engine": live_engine.as_ref().map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks })),
+                        "manifest": identity::manifest_check(&manifest_read, &g.manifest, r.identity["instance_build"]["build_id"].as_str()),
+                        "mods": identity::registrations(manifest, g.montero_log.as_deref(), live_engine.as_ref(), g.maps_montero, g.collector_installed),
+                        "collector": {
+                            "installed": g.collector_installed,
+                            "unit": g.collector_unit,
+                            "snapshot": g.snapshot,
+                            "status": probe.collector.0,
+                            "detail": probe.collector.1,
+                        },
+                        "ui_responsiveness": { "status": probe.ui_responsiveness.0, "detail": probe.ui_responsiveness.1 },
+                        "initialization": { "status": probe.initialization.0, "detail": probe.initialization.1 },
+                    })
+                }
+                Err(e) => json!({ "status": "failed", "error": e.code, "message": e.message }),
+            };
         }
         (session::SessionState::Running, Err(e)) => {
             missing.push(json!({ "name": "journal.jsonl", "reason": e.code, "message": e.message }));
@@ -572,12 +781,34 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     let mut events = quit_events(&r, unit, &mut lines);
     events.sort_by_key(|e| (e.at.clone(), e.monotonic_us));
     let stream_has = stream_copied;
+    let release = manifest.and_then(|m| m["firmware"]["release"].as_str());
+    let launcher_logs = launcher.as_str() == Some("logs_quit_reasons");
+    confirm(
+        &mut events,
+        &r,
+        live_engine.as_ref(),
+        live_boot.as_deref(),
+        current_boot.as_deref(),
+        launcher_logs && release.is_some_and(|rel| REVIEWED_LAUNCHERS.contains(&rel)),
+    );
+    let journal = if journal_live {
+        "live"
+    } else if stream_has {
+        "stream_only"
+    } else {
+        "none"
+    };
     let coverage = json!({
-        "journal": if journal_live { "live" } else if stream_has { "stream_only" } else { "none" },
+        "journal": journal,
         "stream": stream_has,
         "launcher": launcher,
         "boots": r.boots,
         "unsupported": launcher.as_str().is_some_and(|l| l != "logs_quit_reasons"),
+        "firmware": {
+            "release": release,
+            "launcher_reviewed": release.is_some_and(|rel| REVIEWED_LAUNCHERS.contains(&rel)),
+        },
+        "gaps": coverage_gaps(&r, &events, journal, stream_has, launcher.as_str(), release),
     });
     let qmp: Vec<Value> = json_lines(&r.paths.events_log, end)
         .filter(|e| {
@@ -589,6 +820,16 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         .collect();
     let quit = json!({
         "session": r.id,
+        "build": match manifest {
+            Some(m) => identity::summary(m),
+            None => json!({ "status": manifest_read["status"] }),
+        },
+        "runtime": {
+            "qengine": r.identity["runtime"],
+            "launch_profile": r.identity["launch_profile"],
+            "collector": guest_identity["collector"]["status"],
+        },
+        "live_engine": live_engine.as_ref().map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks, "boot_id": live_boot })),
         "unit": unit,
         "coverage": coverage,
         "events": events,
@@ -606,6 +847,41 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     .map_err(|e| Error::io("writing", &qpath, e))?;
     items.push(Item {
         name: "quit-reasons.json".into(),
+        status: "written",
+        bytes: Some(n),
+        reason: None,
+    });
+    // The build and the run, side by side.
+    let ident = json!({
+        "session": r.id,
+        "instance": r.instance,
+        "build": manifest_read,
+        "instance_now": {
+            "status": instance_now["status"],
+            "build_id": instance_now["build_id"],
+            // Unknown when the session recorded no build to compare with.
+            "rebuilt_since": if manifest_read["build_id"].is_null() {
+                Value::Null
+            } else {
+                json!(instance_now["build_id"] != manifest_read["build_id"])
+            },
+        },
+        "runtime": {
+            "this_qengine": identity::runtime_build(),
+            "at_start": r.identity,
+            "session_env": { "MONTERO_SESSION": r.session_env.get("MONTERO_SESSION") },
+            "launch": r.launch,
+            "options": r.options,
+        },
+        "guest": guest_identity,
+    });
+    let ipath = out.join("identity.json");
+    let n = replace_file(&ipath, |f| {
+        f.write_all(&serde_json::to_vec_pretty(&ident).expect("serializes"))
+    })
+    .map_err(|e| Error::io("writing", &ipath, e))?;
+    items.push(Item {
+        name: "identity.json".into(),
         status: "written",
         bytes: Some(n),
         reason: None,
@@ -635,6 +911,8 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         "items": items,
         "missing": missing,
         "quit_events": quit["events"].as_array().map_or(0, |a| a.len()),
+        "build_id": manifest.and_then(|m| m["build_id"].as_str()),
+        "guest_manifest": ident["guest"]["manifest"]["status"],
         "elapsed_ms": started.elapsed().as_millis(),
         "timed_out": Instant::now() >= end,
         "summary": r.summary,
@@ -650,6 +928,131 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn record(engines: &[(&str, i32, u64)], boots: &[&str]) -> Record {
+        let paths = session::Paths::new(Path::new("/s"), Path::new("/r"), "abcdefghij");
+        serde_json::from_value(json!({
+            "record_version": 1, "id": "abcdefghij", "instance": "i", "instance_dir": "/i",
+            "repo_root": "/", "state": "running", "created_at": "t", "updated_at": "t", "host": {},
+            "options": { "display": null, "gl": null, "ephemeral": true, "audio_backend": null,
+                         "forwards": [], "require_accel": null, "start_timeout": 1 },
+            "session_env": {}, "summary": {}, "endpoints": {}, "paths": paths, "launch": {},
+            "supervisor": null, "qemu": null, "accel_actual": null, "qemu_version": null,
+            "stop_requested_at": null, "exit": null, "failure": null, "events": [],
+            "boots": boots.iter().map(|b| json!({ "boot_id": b, "first_seen": "t" })).collect::<Vec<_>>(),
+            "engines": engines.iter().map(|(b, p, st)| json!({
+                "boot_id": b, "pid": p, "start_ticks": st, "exe": guest::ENGINE_EXE, "first_seen": "t",
+            })).collect::<Vec<_>>(),
+        }))
+        .unwrap()
+    }
+
+    fn line(boot: &str, mono_s: u64, msg: &str) -> Value {
+        json!({
+            "__CURSOR": format!("c{mono_s}{msg}"), "_BOOT_ID": boot, "_PID": "400",
+            "_SYSTEMD_UNIT": "engine.service", "__MONOTONIC_TIMESTAMP": (mono_s * 1_000_000).to_string(),
+            "MESSAGE": msg,
+        })
+    }
+
+    fn confirmed(r: &Record, live: Option<(i32, u64)>, live_boot: Option<&str>, reviewed: bool) -> Vec<&'static str> {
+        let lines = vec![line("b1", 20, "Engine quit with reason: Reboot")];
+        let mut ev = quit_events(r, "engine.service", &mut lines.into_iter());
+        let live = live.map(|(pid, start_ticks)| GuestProc {
+            pid,
+            start_ticks,
+            exe: guest::ENGINE_EXE.into(),
+        });
+        confirm(&mut ev, r, live.as_ref(), live_boot, None, reviewed);
+        ev.iter().filter_map(|e| e.confirmation).collect()
+    }
+
+    #[test]
+    fn exits_confirmed_by_evidence() {
+        // Engine 420 started at 9 s, the reason logged at 20 s.
+        let one = record(&[("b1", 420, 900)], &["b1"]);
+        // A later Engine in the same boot.
+        let two = record(&[("b1", 420, 900), ("b1", 500, 2500)], &["b1"]);
+        assert_eq!(confirmed(&two, None, None, false), ["child_exit_seen"]);
+        // That Engine is still the live one.
+        assert_eq!(confirmed(&one, Some((420, 900)), Some("b1"), true), ["contradicted"]);
+        // Asked in the same boot, and another process runs, or none.
+        assert_eq!(
+            confirmed(&one, Some((600, 3000)), Some("b1"), false),
+            ["child_exit_seen"]
+        );
+        assert_eq!(confirmed(&one, None, Some("b1"), false), ["child_exit_seen"]);
+        // A reboot seen only as the current boot, with nothing of its
+        // processes read, still ends the earlier boot.
+        let lines = vec![line("b1", 20, "Engine quit with reason: Reboot")];
+        let mut ev = quit_events(&one, "engine.service", &mut lines.into_iter());
+        confirm(&mut ev, &one, None, None, Some("b2"), false);
+        assert_eq!(ev[0].confirmation, Some("child_exit_seen"));
+        // The boot ended.
+        let rebooted = record(&[("b1", 420, 900)], &["b1", "b2"]);
+        assert_eq!(confirmed(&rebooted, None, None, false), ["child_exit_seen"]);
+        // A start of the unit that the wall clock puts after the exit but the
+        // boot's clock puts before it confirms nothing.
+        let lines = vec![
+            {
+                let mut l = line("b1", 5, "Started Engine.");
+                l["_PID"] = json!("1");
+                l["UNIT"] = json!("engine.service");
+                l["__REALTIME_TIMESTAMP"] = json!("2000000000000000");
+                l
+            },
+            {
+                let mut l = line("b1", 20, "Engine quit with reason: Reboot");
+                l["__REALTIME_TIMESTAMP"] = json!("1000000000000000");
+                l
+            },
+        ];
+        let mut ev = quit_events(&one, "engine.service", &mut lines.into_iter());
+        ev.sort_by_key(|e| (e.at.clone(), e.monotonic_us));
+        confirm(&mut ev, &one, None, None, None, false);
+        assert_eq!(
+            ev.iter().filter_map(|e| e.confirmation).collect::<Vec<_>>(),
+            ["unconfirmed"]
+        );
+        // Nothing else to go on: only a reviewed launcher's line counts.
+        assert_eq!(confirmed(&one, None, None, true), ["launcher_logged_after_exit"]);
+        assert_eq!(confirmed(&one, None, None, false), ["unconfirmed"]);
+        // No Engine was seen to give it to.
+        assert_eq!(confirmed(&record(&[], &["b1"]), None, None, true), ["unattributed"]);
+    }
+
+    #[test]
+    fn gaps_are_said() {
+        let r = record(&[], &["b1", "b2"]);
+        let lines = vec![line("b2", 20, "Engine quit with reason: Reboot")];
+        let ev = quit_events(&r, "engine.service", &mut lines.into_iter());
+        let gaps = coverage_gaps(&r, &ev, "none", false, Some("qengine_legacy_wrapper"), None);
+        let text = gaps.join("\n");
+        for want in [
+            "no guest journal",
+            "no journal stream",
+            "boot b1",
+            "logs no quit reasons",
+            "release is unknown",
+        ] {
+            assert!(text.contains(want), "{want} in {text}");
+        }
+        assert!(!text.contains("boot b2"));
+        let gaps = coverage_gaps(&r, &ev, "live", true, Some("logs_quit_reasons"), Some("5.1.0"));
+        assert_eq!(gaps.len(), 2, "{gaps:?}");
+        assert!(gaps[1].contains("5.1.0's launcher has not been reviewed"));
+        assert!(
+            coverage_gaps(
+                &record(&[], &[]),
+                &[],
+                "live",
+                true,
+                Some("logs_quit_reasons"),
+                Some("5.3.0")
+            )
+            .is_empty()
+        );
+    }
 
     #[test]
     fn launcher_and_systemd_lines() {

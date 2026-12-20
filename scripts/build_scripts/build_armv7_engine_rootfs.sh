@@ -43,7 +43,7 @@
 #                 build, which costs this build its own container. Refused unless
 #                 the rootfs has Qt 6 and says its Engine release (detect_guest.sh).
 #   MONTERO_MODS_LIST, MONTERO_MODS_DIR, MONTERO_MODS_ONLY, OVERLAY_DIR,
-#   REQUIRE_UNINSTRUMENTED  as for build_arm64_rootfs.sh.
+#   REQUIRE_UNINSTRUMENTED, HEALTH_PROBES  as for build_arm64_rootfs.sh.
 #   BINWALK       1 to extract with binwalk instead of QEngine's readers. See
 #                 extract_rootfs.sh.
 #
@@ -127,6 +127,9 @@ HOST_PLATFORM="$(build_host_platform)"
 # detect_mesa.sh.
 # shellcheck source=detect_mesa.sh
 . "$SCRIPT_DIR_SELF/detect_mesa.sh"
+# The build's manifest; see build_info.sh.
+# shellcheck source=build_info.sh
+. "$SCRIPT_DIR_SELF/build_info.sh"
 # Which ALSA card name this product's real hardware registers, which is the name
 # alsashim has to spoof the emulated card as. Read off the rootfs for the same
 # reason Mesa is: on RK3288 it is the ASoC card name of whichever devicetree
@@ -140,6 +143,8 @@ HOST_PLATFORM="$(build_host_platform)"
 # shellcheck source=detect_guest.sh
 . "$SCRIPT_DIR_SELF/detect_guest.sh"
 
+# The manifest's draft, begun before the firmware is read; see build_info.sh.
+build_info_ensure_draft
 extract_rootfs "$FIRMWARE_IMG" "$OUT_PATH"
 if [ "${MONTERO:-0}" = 1 ]; then
     detect_guest "$OUT_PATH"
@@ -277,13 +282,17 @@ build_docker_run shims --rm --platform linux/arm/v7 \
         gcc -O2 -Wall \
             -o /built/rk3288/vnctouchbridge/vnctouchbridge_$SHIM_ARCH \
                /shims/rk3288/vnctouchbridge/vnctouchbridge.c -lpthread
+        gcc -O2 -Wall \
+            -o /built/healthcollector/healthcollector_$SHIM_ARCH /shims/healthcollector/healthcollector.c
     '
 
-# MONTERO, the QML mod loader, only when asked for: see build_montero.sh.
+# MONTERO, the QML mod loader, only when asked for: see build_montero.sh. The
+# Settings entry's fields come from the manifest's draft, so the mods are
+# built with them and hashed after.
 MONTERO="${MONTERO:-0}"
 if [ "$MONTERO" = 1 ]; then
     "$SCRIPT_DIR_SELF/build_montero.sh" --arch "$SHIM_ARCH" --stage "$STAGE_DIR" \
-        --mods "${MONTERO_MODS_LIST-all}"
+        --mods "${MONTERO_MODS_LIST-all}" --display "$(build_info_display "$STAGE_DIR")"
 fi
 
 # The virgl driver, built to match what detect_mesa found and cached in build/ the
@@ -421,6 +430,7 @@ for artifact in alsashim/alsashim_$SHIM_ARCH.so \
                 midisurface/midisurface_$SHIM_ARCH \
                 pcmhold/pcmhold_$SHIM_ARCH \
                 rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
+                healthcollector/healthcollector_$SHIM_ARCH \
                 dtshim/dtshim_$SHIM_ARCH.so; do
     [ -s "$SHIM_OUT/$artifact" ] || {
         echo "ERROR: shim build produced no $artifact" >&2; exit 1; }
@@ -431,6 +441,12 @@ fi # modern shim and graphics stack
 MONTERO="${MONTERO:-0}"
 MONTERO_MODS_DIR="${MONTERO_MODS_DIR:-/root/montero/mods}"
 MONTERO_MODS_ONLY="${MONTERO_MODS_ONLY:-0}"
+# The collector comes with the health probe, which needs MONTERO, so only the
+# modern stack above ever builds one.
+COLLECTOR=0
+if [ "${HEALTH_PROBES:-}" = effective ] && [ "$MONTERO" = 1 ]; then COLLECTOR=1; fi
+# The manifest, final once the mods are: what goes into the guest below.
+build_info_finalize "$OUT_PATH" "$STAGE_DIR" "$MONTERO_MODS_DIR" "$COLLECTOR"
 OVERLAY_DIR="${OVERLAY_DIR:-}"
 [ -z "$OVERLAY_DIR" ] || [ -d "$OVERLAY_DIR" ] || {
     echo "ERROR: OVERLAY_DIR $OVERLAY_DIR is not a directory." >&2; exit 1; }
@@ -875,6 +891,16 @@ if [ "$MONTERO" = 1 ]; then
         echo "Environment=MONTERO_MODS=$MONTERO_MODS_DIR" >> "$OVERRIDE"
     fi
 fi
+# The collector for qengine-health, started before Engine so its first
+# datagrams are heard.
+if [ "$COLLECTOR" = 1 ]; then
+    echo "--- installing the health collector ---"
+    cp -a /built/healthcollector/healthcollector_$SHIM_ARCH /mnt/rootfs/root/healthcollector
+    chmod 755 /mnt/rootfs/root/healthcollector
+    cp /shims/healthcollector/qengine-health.service /mnt/rootfs/etc/systemd/system/qengine-health.service
+    mkdir -p /mnt/rootfs/etc/systemd/system/multi-user.target.wants
+    ln -sf ../qengine-health.service /mnt/rootfs/etc/systemd/system/multi-user.target.wants/qengine-health.service
+fi
 
 # The audio half, appended separately because it is the one part of this unit
 # that varies with the firmware: AUDIO_CARD_NAME is detected per product and so
@@ -980,6 +1006,8 @@ set_unit_preload /mnt/rootfs "$APP_UNIT" $PRELOAD
 
 fi # modern rootfs installation
 
+write_build_info /mnt/rootfs /qengine-build/build-info.json
+
 # Last, after everything an overlay or a profile put in.
 block_telemetry /mnt/rootfs
 verify_telemetry_blocked /mnt/rootfs
@@ -1008,6 +1036,7 @@ build_docker_run rootfs --rm --privileged \
     -e MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" \
     -e OVERLAY="${OVERLAY_DIR:+1}" \
     -e REQUIRE_UNINSTRUMENTED="${REQUIRE_UNINSTRUMENTED:-0}" \
+    -e COLLECTOR="$COLLECTOR" \
     -e MESA_LAYOUT="$MESA_LAYOUT" \
     -e MESA_VERSION="$MESA_VERSION" \
     -e AUDIO_CARD_NAME="$AUDIO_CARD_NAME" \

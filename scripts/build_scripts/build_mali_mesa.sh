@@ -44,6 +44,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=build_job.sh
+. "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
 OUT_DIR="$REPO_ROOT/build"
 mkdir -p "$OUT_DIR"
 
@@ -96,13 +98,16 @@ case "$(uname -m)" in
     *)             PLATFORM=linux/amd64 ;;
 esac
 echo "--- building Mesa $MESA_VER (in place of libmali) for armhf ---"
-docker pull -q --platform "$PLATFORM" "debian:$BASE" >/dev/null
+build_job_init
+trap 'build_job_finish $?' EXIT
+IMAGE="$(build_image "$PLATFORM" "debian:$BASE")"
 
-STAGE="$(mktemp -d /tmp/build-mali-mesa.XXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
+STAGE="$(build_tmp -d build-mali-mesa)"
 
-docker run --rm --platform "$PLATFORM" -e MESA_VER="$MESA_VER" -e GALLIUM_DRIVERS="$GALLIUM_DRIVERS" -e PLATFORMS="$PLATFORMS" -e BASE="$BASE" -v "$STAGE:/out" \
-    "debian:$BASE" bash -euo pipefail -c '
+# shellcheck disable=SC2016
+build_docker_run mali-mesa --rm --platform "$PLATFORM" -e MESA_VER="$MESA_VER" -e GALLIUM_DRIVERS="$GALLIUM_DRIVERS" -e PLATFORMS="$PLATFORMS" -e BASE="$BASE" -v "$STAGE:/out" \
+    "$IMAGE" bash -euo pipefail -c '
+        trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /out 2>/dev/null || true" EXIT
         export DEBIAN_FRONTEND=noninteractive
         # Bullseye'"'"'s security pool, past its LTS, has served indexes naming
         # files it no longer holds; archive.debian.org has them.
@@ -263,6 +268,7 @@ _newest="$(printf '%s\n' "$_syms" | grep -oE 'GLIBC_[0-9][0-9.]*' |
     echo "ERROR: needs GLIBC_$_newest, newer than $GLIBC_WHO $GLIBC_MAX." >&2
     exit 1; }
 
-rm -rf "$OUT" && mv "$M" "$OUT"
+# Another build may have filled the cache meanwhile; a complete one is kept.
+build_publish_dir "$M" "$OUT" "$FORCE" libmali.so.14.0
 echo ""
 echo "Built: $OUT ($(du -sh "$OUT" | cut -f1))"

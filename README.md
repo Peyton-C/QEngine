@@ -10,7 +10,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 scripts/qemu/run_instance.sh --name rmz2-5.0.4
 ```
 
-Point `--firmware` at an update image or desktop updater. QEngine detects the family and architecture, builds the rootfs and prepares the disks and kernel. Use `--product-code CODE` to choose a device identity, and a different instance name for each device or firmware version. Build one architecture at a time.
+Point `--firmware` at an update image or desktop updater. QEngine detects the family and architecture, builds the rootfs and prepares the disks and kernel. Use `--product-code CODE` to choose a device identity, and a different instance name for each device or firmware version.
 
 The launcher prints connection details; the serial-console root login has no password. Legacy Engine uses the separate `Engine VNC` address for its interface. Run `poweroff` in the guest when finished.
 
@@ -121,7 +121,7 @@ Use the [MPC Sample](scripts/build_scripts/BUILD_MPC_SAMPLE.md), [Alesis](script
 | --- | --- |
 | [Build](docs/BUILDING.md) | Requirements, firmware extraction, toolchains, disks and kernels |
 | [Instances](scripts/build_scripts/INSTANCES.md) | Instance settings, ports and launch options |
-| [CLI](docs/CLI.md) | `qengine`: inspection, JSON output and detached sessions |
+| [CLI](docs/CLI.md) | `qengine`: inspection, JSON output, detached sessions and builds |
 | [Engine OS](docs/engine/README.md) | Modern, classic and legacy runtimes; shared internals |
 | [Firmware versions](docs/engine/FIRMWARE_VERSIONS.md) | Every Engine OS release, the devices it shipped for and when QEngine last booted it |
 | [arm64 Engine](scripts/build_scripts/BUILD_ARM64.md) / [armv7 Engine](scripts/build_scripts/BUILD_ARMV7_ENGINE.md) | Target build instructions |

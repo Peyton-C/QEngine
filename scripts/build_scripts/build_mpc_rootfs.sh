@@ -66,11 +66,12 @@ esac
 # Left empty when not given: the default depends on which app the rootfs holds,
 # which is only known once it is mounted, so the privileged container resolves it.
 PRODUCT_CODE="${PRODUCT_CODE:-}"
-# The builders mount the whole shims tree, so a shim shared between them is
-# reached at the same path in either: /shims/<name> for the shared ones,
-# /shims/rk3288 or /shims/rk3588 for the two that are genuinely per-SoC.
-# Names the compiled output of the shared shims, so one source yields one
-# artifact per architecture: shims/<name>/<name>_$SHIM_ARCH.
+# The builders mount the whole shims tree read-only, so a shim shared between
+# them is reached at the same path in either: /shims/<name> for the shared ones,
+# /shims/rk3288 or /shims/rk3588 for the two that are genuinely per-SoC. What
+# they compile goes to the build's own directory, mounted at /built in the same
+# layout, as <name>/<name>_$SHIM_ARCH: one source, one artifact per architecture,
+# and never a file another build could be reading.
 SHIM_ARCH="$ARCH"
 
 OUT_PATH="$REPO_ROOT/build/rootfs_out.img"
@@ -109,17 +110,21 @@ OUT_DIR="$(cd "$(dirname "$OUT_PATH")" && pwd)"
 OUT_NAME="$(basename "$OUT_PATH")"
 mkdir -p "$OUT_DIR"
 
+# Every temporary file, compiled shim and container of this build belongs to one
+# build job; see build_job.sh. new_instance.sh starts the job and this joins it.
+# shellcheck source=build_job.sh
+. "$SCRIPT_DIR_SELF/build_job.sh"
+build_job_init
+trap 'build_job_finish $?' EXIT
+SHIM_OUT="$(build_tmp -d "shims-$SHIM_ARCH")"
+
 # Pin the host-architecture containers explicitly. Docker caches images under a
 # bare tag regardless of the platform they were pulled for, so once anything has
 # pulled debian:bookworm-slim for arm64 (this script's own shim container does,
 # and so does the documented binfmt check), a later `docker run` with no
 # --platform silently reuses the arm64 image and runs emulated. That made the
 # privileged container's architecture depend on pull order rather than on intent.
-case "$(uname -m)" in
-    x86_64|amd64)   HOST_PLATFORM="linux/amd64" ;;
-    aarch64|arm64)  HOST_PLATFORM="linux/arm64" ;;
-    *)              HOST_PLATFORM="" ;;
-esac
+HOST_PLATFORM="$(build_host_platform)"
 
 ### 1. Extract the rootfs partition #########################################
 
@@ -159,8 +164,7 @@ GUESTLIB_DIR=""
 if "$DEBUGFS" -R 'ls /usr/lib' "$OUT_PATH" 2>/dev/null |
         tr -s ' ' '\n' | grep -E '^libc-2\.([0-9]|[12][0-9]|3[0-3])\.so$' >/dev/null; then
     LEGACY_LIBC=1
-    GUESTLIB_DIR="$(mktemp -d "$OUT_DIR/.guestlib.XXXXXX")"
-    trap 'rm -rf "$GUESTLIB_DIR"' EXIT
+    GUESTLIB_DIR="$(build_tmp -d guestlib)"
     # debugfs dump does not follow symlinks, so pick the real versioned names. ld.so
     # is needed under -z defs for __tls_get_addr, which dtshim reaches through its
     # __thread state and the loader, not libc, exports.
@@ -196,17 +200,20 @@ qemu-img resize -f raw "$OUT_PATH" "$SIZE"
 echo "--- building shims from source ---"
 # `docker run --platform` does not re-pull: if the tag is already cached for a
 # different architecture Docker reuses that image, so the platform actually used
-# depends on pull order. The comment above pins intent; this pull makes it true.
-docker pull -q --platform "$SHIM_PLATFORM" debian:bookworm >/dev/null
-docker run --rm --platform "$SHIM_PLATFORM" \
+# depends on pull order. build_image pulls for the platform and pins the result.
+SHIM_IMAGE="$(build_image "$SHIM_PLATFORM" debian:bookworm)"
+# shellcheck disable=SC2016
+build_docker_run shims --rm --platform "$SHIM_PLATFORM" \
     -e SHIM_ARCH="$SHIM_ARCH" \
     -e SHIM_MACHINE="$SHIM_MACHINE" \
     -e DT_SOC="$DT_SOC" \
     -e BUILD_VX5SURFACE="$BUILD_VX5SURFACE" \
     -e LEGACY_LIBC="$LEGACY_LIBC" \
-    -v "$SHIMS_DIR:/shims" \
+    -v "$SHIMS_DIR:/shims:ro" \
+    -v "$SHIM_OUT:/built" \
     ${GUESTLIB_DIR:+-v "$GUESTLIB_DIR:/guestlib:ro"} \
-    debian:bookworm bash -c '
+    "$SHIM_IMAGE" bash -c '
+        trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /built 2>/dev/null || true" EXIT
         set -e
         # These shims are copied straight into a $SHIM_ARCH rootfs, so a
         # wrong-architecture container here would graft foreign binaries in. Fail loudly instead.
@@ -215,6 +222,7 @@ docker run --rm --platform "$SHIM_PLATFORM" \
         export DEBIAN_FRONTEND=noninteractive
         apt-get update -qq
         apt-get install -y -qq gcc libc6-dev >/dev/null 2>&1
+        (cd /shims && find . -type d) | (cd /built && xargs mkdir -p)
 
         if [ "$LEGACY_LIBC" = 1 ]; then
             # Bookworm compiles, the guest libraries link, and -z defs makes a
@@ -228,50 +236,49 @@ docker run --rm --platform "$SHIM_PLATFORM" \
                 [ "$s" = dtshim ] && extra="-D$DT_SOC"
                 [ "$s" = mpcsurface ] && objs="$objs /tmp/mpcsurface_compat.o"
                 gcc -fPIC -O2 -Wall $extra -c /shims/$s/$s.c -o /tmp/$s.o
-                gcc -shared -nostdlib -Wl,-z,defs -o /shims/$s/${s}_$SHIM_ARCH.so $objs -lgcc \
+                gcc -shared -nostdlib -Wl,-z,defs -o /built/$s/${s}_$SHIM_ARCH.so $objs -lgcc \
                     $G/libc.so $G/libdl.so $G/libpthread.so $G/librt.so $G/ld.so
             done
             gcc -static -O2 -Wall \
-                -o /shims/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
+                -o /built/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
             exit 0
         fi
 
         gcc -shared -fPIC -O2 -Wall \
-            -o /shims/dtshim/dtshim_$SHIM_ARCH.so /shims/dtshim/dtshim.c -D$DT_SOC -ldl -lpthread
+            -o /built/dtshim/dtshim_$SHIM_ARCH.so /shims/dtshim/dtshim.c -D$DT_SOC -ldl -lpthread
         gcc -O2 -Wall \
-            -o /shims/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
+            -o /built/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
         # Built for every app this script handles and installed only for MPC.
         # It needs the kernel sound headers, which libc6-dev brings, and no
         # alsa-lib: it answers below it. (No apostrophes in here, this is all
         # one single-quoted string.)
         gcc -shared -fPIC -O2 -Wall \
-            -o /shims/mpcsurface/mpcsurface_$SHIM_ARCH.so /shims/mpcsurface/mpcsurface.c -ldl -lpthread
+            -o /built/mpcsurface/mpcsurface_$SHIM_ARCH.so /shims/mpcsurface/mpcsurface.c -ldl -lpthread
         # For MPC and VX5, which it gives sound through a second card. It
         # resolves alsa-lib out of the app it is preloaded into.
         gcc -shared -fPIC -O2 -Wall \
-            -o /shims/alsashim/alsashim_$SHIM_ARCH.so /shims/alsashim/alsashim.c -ldl -lpthread
+            -o /built/alsashim/alsashim_$SHIM_ARCH.so /shims/alsashim/alsashim.c -ldl -lpthread
         if [ "$BUILD_VX5SURFACE" = 1 ]; then
             apt-get install -y -qq libasound2-dev >/dev/null 2>&1
-            gcc -O2 -Wall -o /shims/vx5surface/vx5surface_$SHIM_ARCH \
+            gcc -O2 -Wall -o /built/vx5surface/vx5surface_$SHIM_ARCH \
                 /shims/vx5surface/vx5surface.c -lasound
         fi
     '
 
-# The shared shims are checked separately: they live outside SHIMS_DIR, and each
-# one is named for the architecture it was built for rather than for a device.
+# Each shim is named for the architecture it was built for rather than for a
+# device.
 for artifact in touchbridge/touchbridge_$SHIM_ARCH \
                 dtshim/dtshim_$SHIM_ARCH.so \
                 mpcsurface/mpcsurface_$SHIM_ARCH.so \
                 alsashim/alsashim_$SHIM_ARCH.so; do
-    [ -s "$SHIMS_DIR/$artifact" ] || {
+    [ -s "$SHIM_OUT/$artifact" ] || {
         echo "ERROR: shim build produced no $artifact" >&2; exit 1; }
 done
 
 ### 3-5. e2fsck/resize2fs + telemetry block + shims + root password, via a
 ### privileged container with real loop-device support #######################
 
-INNER_SCRIPT="$(mktemp /tmp/build-mpc-rootfs-inner.XXXXXX)"
-trap 'rm -f "$INNER_SCRIPT"; [ -z "$GUESTLIB_DIR" ] || rm -rf "$GUESTLIB_DIR"' EXIT
+INNER_SCRIPT="$(build_tmp build-mpc-rootfs-inner)"
 
 cat > "$INNER_SCRIPT" <<'DOCKER_SCRIPT'
 set -euo pipefail
@@ -285,6 +292,12 @@ apt-get install -y -qq e2fsprogs util-linux >/dev/null 2>&1
 
 IMG="/out/$OUT_NAME"
 
+# The shims as root's, as they were when built. Their container hands the
+# build's copy back to the invoking user, and the cp -a calls below would carry
+# that owner into the guest.
+cp -a /built-host /built
+chown -R 0:0 /built
+
 # The steps the rootfs builders share, so a change to one lands in all of them.
 # Each file in rootfs_steps/ defines one function and explains what it is for. The
 # calls below read as the sequence they are.
@@ -293,21 +306,10 @@ for _step in /steps/*.sh; do . "$_step"; done
 resize_filesystem "$IMG"
 
 echo "--- mounting via loop device ---"
-LOOPDEV="$(losetup -f)"
-# losetup -f asks the kernel via /dev/loop-control for the next free number, but
-# the node itself only exists in this container's /dev if it already existed when
-# the container started. On a host with many loops already taken (snap mounts hold
-# dozens) the answer is a number above anything present, and losetup then fails
-# with "No such file or directory". Create the node ourselves — we are privileged,
-# loop is major 7, and the minor is the loop number.
-[ -e "$LOOPDEV" ] || mknod "$LOOPDEV" b 7 "${LOOPDEV##*/loop}"
-losetup "$LOOPDEV" "$IMG"
-mkdir -p /mnt/rootfs
-# extents/64bit are ext4 features even though `file` labels this ext2
-# (no journal) — mount as ext4 so the kernel driver understands them.
-mount -t ext4 "$LOOPDEV" /mnt/rootfs
-cleanup() { umount /mnt/rootfs || true; losetup -d "$LOOPDEV" || true; }
-trap cleanup EXIT
+# See mount_rootfs.sh: concurrent builds share the kernel's loop devices, and the
+# device is set to free itself even if this container is killed.
+trap 'unmount_rootfs /mnt/rootfs || true' EXIT
+mount_rootfs "$IMG" /mnt/rootfs
 
 # Guard against firmware from the wrong device family. Otherwise this build
 # completes happily and the guest panics ~45s into boot with an opaque
@@ -364,7 +366,7 @@ blank_root_password /mnt/rootfs
 hide_internal_disks /mnt/rootfs
 
 echo "--- inserting shims into /root ---"
-cp -a /shims/dtshim/dtshim_$SHIM_ARCH.so /mnt/rootfs/root/dtshim.so
+cp -a /built/dtshim/dtshim_$SHIM_ARCH.so /mnt/rootfs/root/dtshim.so
 chmod 755 /mnt/rootfs/root/dtshim.so
 
 # The devicetree properties dtshim.c remaps, at the real paths for this SoC; only
@@ -384,7 +386,7 @@ if [ "$APP_UNIT" != ac50.service ] && [ "$APP_UNIT" != HV03.service ]; then
     # a uinput multitouch device. It must start before the app's unit, which the
     # shipped touchbridge unit names for both apps: MPC enumerates input once, at its
     # own startup, and the drum module is the same code.
-    cp -a /shims/touchbridge/touchbridge_$SHIM_ARCH /mnt/rootfs/root/touchbridge_mpc
+    cp -a /built/touchbridge/touchbridge_$SHIM_ARCH /mnt/rootfs/root/touchbridge_mpc
     chmod 755 /mnt/rootfs/root/touchbridge_mpc
     cp -a /shims/touchbridge/touchbridge_mpc.service /mnt/rootfs/etc/systemd/system/touchbridge_mpc.service
     ln -sf ../touchbridge_mpc.service /mnt/rootfs/etc/systemd/system/multi-user.target.wants/touchbridge_mpc.service
@@ -436,14 +438,14 @@ done
 # other way, not looked at yet.
 PRELOAD=/root/dtshim.so
 if [ "$IS_MPC" = 1 ] || [ "$APP_UNIT" = ac50.service ]; then
-    cp -a /shims/mpcsurface/mpcsurface_$SHIM_ARCH.so /mnt/rootfs/root/mpcsurface.so
+    cp -a /built/mpcsurface/mpcsurface_$SHIM_ARCH.so /mnt/rootfs/root/mpcsurface.so
     chmod 755 /mnt/rootfs/root/mpcsurface.so
     PRELOAD="$PRELOAD:/root/mpcsurface.so"
 fi
 if [ "$IS_MPC" = 1 ] || [ "$APP_UNIT" = ac50.service ] ||
    [ "$APP_UNIT" = HV03.service ]; then
     # alsashim carries the app's sound out to QEMU's card, see below.
-    cp -a /shims/alsashim/alsashim_$SHIM_ARCH.so /mnt/rootfs/root/alsashim.so
+    cp -a /built/alsashim/alsashim_$SHIM_ARCH.so /mnt/rootfs/root/alsashim.so
     chmod 755 /mnt/rootfs/root/alsashim.so
     PRELOAD="$PRELOAD:/root/alsashim.so"
 fi
@@ -569,7 +571,7 @@ EOF
     # linked to the paths HV03 opens, and the f_midi port it binds by name.
     # QEMU's own gpio-keys device already has the phantom key's path, so ours
     # outranks it.
-    cp -a /shims/vx5surface/vx5surface_$SHIM_ARCH /mnt/rootfs/root/vx5surface
+    cp -a /built/vx5surface/vx5surface_$SHIM_ARCH /mnt/rootfs/root/vx5surface
     chmod 755 /mnt/rootfs/root/vx5surface
     cat > /mnt/rootfs/etc/udev/rules.d/90-qengine-vx5-panel.rules <<'EOF'
 SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="QEngine VX5 panel", SYMLINK+="input/by-path/platform-fe620000.spi-cs-0-event"
@@ -670,16 +672,17 @@ SUBSYSTEM=="block", ENV{ID_FS_UUID}=="5d2a1e5c-0a1b-4c2d-9e3f-51d0c0a1e5d0", SYM
 EOF
 fi
 
-umount /mnt/rootfs
-losetup -d "$LOOPDEV"
+unmount_rootfs /mnt/rootfs
 trap - EXIT
 
 verify_rootfs "$IMG"
 DOCKER_SCRIPT
 
 echo "--- running e2fsck/resize2fs/shim-install in a privileged container ---"
-docker pull -q ${HOST_PLATFORM:+--platform "$HOST_PLATFORM"} debian:bookworm-slim >/dev/null
-docker run --rm --privileged \
+ROOTFS_IMAGE="$(build_image "$HOST_PLATFORM" debian:bookworm-slim)"
+build_phase rootfs-privileged
+# shellcheck disable=SC2016
+build_docker_run rootfs --rm --privileged \
     ${HOST_PLATFORM:+--platform "$HOST_PLATFORM"} \
     -e OUT_NAME="$OUT_NAME" \
     -e SHIM_ARCH="$SHIM_ARCH" \
@@ -689,9 +692,11 @@ docker run --rm --privileged \
     -e PRODUCT_CODE="$PRODUCT_CODE" \
     -v "$OUT_DIR:/out" \
     -v "$SHIMS_DIR:/shims:ro" \
+    -v "$SHIM_OUT:/built-host:ro" \
     -v "$SCRIPT_DIR_SELF/rootfs_steps:/steps:ro" \
     -v "$INNER_SCRIPT:/inner.sh:ro" \
-    debian:bookworm-slim bash /inner.sh
+    -v "$QENGINE_BUILD_DIR:/qengine-build" \
+    "$ROOTFS_IMAGE" bash /inner.sh
 
 if [ ! -s "$OUT_PATH" ]; then
     echo "FAILED: expected output file is missing from $OUT_PATH." >&2

@@ -31,6 +31,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=build_job.sh
+. "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
 OUT_DIR="$REPO_ROOT/build"
 mkdir -p "$OUT_DIR"
 QT_VER=5.15.2
@@ -83,14 +85,17 @@ case "$(uname -m)" in
     *)             PLATFORM=linux/amd64 ;;
 esac
 echo "--- building QtWaylandClient $QT_VER for armhf ---"
-docker pull -q --platform "$PLATFORM" debian:bookworm >/dev/null
+build_job_init
+trap 'build_job_finish $?' EXIT
+IMAGE="$(build_image "$PLATFORM" debian:bookworm)"
 
-STAGE="$(mktemp -d /tmp/build-qt5-qtwayland.XXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
+STAGE="$(build_tmp -d build-qt5-qtwayland)"
 cp "$PATCH" "$STAGE/engine.patch"
 
-docker run --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -v "$STAGE:/out" \
-    debian:bookworm bash -euo pipefail -c '
+# shellcheck disable=SC2016
+build_docker_run qt5-qtwayland --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -v "$STAGE:/out" \
+    "$IMAGE" bash -euo pipefail -c '
+        trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /out 2>/dev/null || true" EXIT
         export DEBIAN_FRONTEND=noninteractive
         dpkg --add-architecture armhf
         apt-get update -qq
@@ -154,6 +159,7 @@ for f in "$CLIENT" $PLUGINS; do
 done
 [ -z "$CHECK_DIR" ] || check_against "$STAGE/wl"
 
-rm -rf "$OUT" && mv "$STAGE/wl" "$OUT"
+# Another build may have filled the cache meanwhile; a complete one is kept.
+build_publish_dir "$STAGE/wl" "$OUT" "$FORCE" "$CLIENT"
 echo ""
 echo "Built: $OUT"

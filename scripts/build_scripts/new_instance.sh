@@ -48,6 +48,15 @@
 # The kernel and initrd are deliberately *not* per-instance: they are generic
 # distro kernels, identical for every instance of the same architecture. This script
 # builds the one it needs (get_kernel.sh --arch) if it is missing.
+#
+# Each run is a build job with its own ID and directory, build/builds/<ID>; see
+# build_job.sh. The rootfs and any new disk are built there and renamed into the
+# instance only once complete, so the instance stays as it was until the end, and
+# the instance's .run.lock is held throughout, so it cannot be rebuilt while it
+# runs or rebuilt twice at once. Interrupted, it stops its own containers and
+# loop devices and nothing else's (cancel_build.sh). A build that fails keeps its
+# directory for a look; one that succeeds removes it. The qengine CLI runs this
+# script for `qengine build`, starting the job itself.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -57,6 +66,8 @@ SCRIPT_DIR="$REPO_ROOT/scripts/build_scripts"
 # before choosing between them does not mean a third copy of the logic.
 # shellcheck source=extract_rootfs.sh
 . "$SCRIPT_DIR/extract_rootfs.sh"
+# shellcheck source=build_job.sh
+. "$SCRIPT_DIR/build_job.sh"
 INSTANCES_DIR="$REPO_ROOT/build/instances"
 
 NAME=""
@@ -94,6 +105,59 @@ case "$NAME" in
 esac
 # Read by extract_rootfs, both for the probe below and inside the builder.
 export BINWALK
+
+INSTANCE_DIR="$INSTANCES_DIR/$NAME"
+INSTANCE_CREATED=0
+[ -d "$INSTANCE_DIR" ] || INSTANCE_CREATED=1
+mkdir -p "$INSTANCE_DIR"
+build_lock_instance "$INSTANCE_DIR"
+
+# Where this instance's recorded build settings are read from: instance.env, or
+# .build when a build stopped after replacing the rootfs and before replacing
+# instance.env. Then .build holds what that rootfs was built with, and
+# instance.env what the one before it was.
+RECORDED="$INSTANCE_DIR/instance.env"
+if grep -q '^BUILD_ID=' "$INSTANCE_DIR/.build" 2>/dev/null; then
+    RECORDED="$INSTANCE_DIR/.build"
+fi
+
+BUILD_JOB_PARENT="$REPO_ROOT/build/builds"
+build_job_init
+WORK="$QENGINE_BUILD_DIR/work"
+echo "=== build $QENGINE_BUILD_ID in $QENGINE_BUILD_DIR"
+
+# What a run leaves: on success, no build directory (the CLI keeps its record and
+# log); otherwise the directory with everything the builder made, except after a
+# cancel that cancel_build.sh found fully cleaned up. A workspace something may
+# still be attached to is never removed. An instance directory this run created
+# and never put anything in goes too, so a failed first build leaves no instance.
+finish_build() {
+    _status="$1"
+    trap '' INT TERM
+    # A workspace that cannot be removed is left with a word, never turned into
+    # a failed build.
+    set +e
+    if [ "$_status" -eq 0 ]; then
+        build_note phase name=done
+        rm -rf "$WORK" || echo "WARNING: could not remove $WORK." >&2
+        [ "$BUILD_JOB_OWNER" != 1 ] || rm -rf "$QENGINE_BUILD_DIR"
+    elif [ "${BUILD_JOB_CLEAN:-}" = 1 ]; then
+        rm -rf "$WORK" || echo "WARNING: could not remove $WORK." >&2
+        [ "$BUILD_JOB_OWNER" != 1 ] || rm -rf "$QENGINE_BUILD_DIR"
+        echo "--- build $QENGINE_BUILD_ID cancelled; nothing of it is left running ---" >&2
+    else
+        [ -n "${BUILD_JOB_CLEAN:-}" ] || build_note phase name=failed status="$_status"
+        echo "--- build $QENGINE_BUILD_ID did not finish; its files are in $QENGINE_BUILD_DIR ---" >&2
+    fi
+    rm -f "$INSTANCE_DIR/.instance.env.$QENGINE_BUILD_ID"
+    if [ "$_status" -ne 0 ] && [ "$INSTANCE_CREATED" = 1 ] &&
+       [ -z "$(find "$INSTANCE_DIR" -mindepth 1 ! -name .run.lock -print -quit)" ]; then
+        rm -rf "$INSTANCE_DIR"
+    fi
+}
+trap 'finish_build $?' EXIT
+trap 'build_job_cancel 130' INT
+trap 'build_job_cancel 143' TERM
 
 # The display backend depends on the host OS, not on the device. Recorded in
 # instance.env rather than resolved at boot so it stays visible and editable there:
@@ -234,8 +298,8 @@ fi
 #
 # Order of preference: what was asked for, then what this instance was built as
 # before (free — its rootfs is already on disk), then the firmware itself.
-if [ -z "$DEVICE" ] && [ -f "$INSTANCES_DIR/$NAME/instance.env" ]; then
-    DEVICE="$(grep '^DEVICE=' "$INSTANCES_DIR/$NAME/instance.env" | cut -d= -f2)"
+if [ -z "$DEVICE" ] && [ -f "$RECORDED" ]; then
+    DEVICE="$(sed -n 's/^DEVICE=//p' "$RECORDED")"
     [ -n "$DEVICE" ] && echo "--- reusing this instance's recorded device family: $DEVICE ---"
 fi
 
@@ -246,10 +310,10 @@ fi
 PROBE_IMG=""
 ensure_probe() {
     [ -n "$PROBE_IMG" ] && return 0
+    build_phase probe
     echo "--- extracting $FIRMWARE to identify it ---"
-    PROBE_IMG="$(mktemp /tmp/qengine-probe.XXXXXX)"
-    trap 'rm -f "$PROBE_IMG"' EXIT
-    extract_rootfs "$FIRMWARE" "$PROBE_IMG" >/dev/null
+    PROBE_IMG="$(build_tmp qengine-probe)"
+    build_run extract_rootfs "$FIRMWARE" "$PROBE_IMG" >/dev/null
 }
 
 if [ -z "$DEVICE" ]; then
@@ -287,17 +351,14 @@ else
         exit 1; }
 fi
 
-rm -f "$PROBE_IMG"
-trap - EXIT
+[ -z "$PROBE_IMG" ] || rm -f "$PROBE_IMG"
 
 IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK _ <<EOF
 $DEVICE_ROW
 EOF
 
-INSTANCE_DIR="$INSTANCES_DIR/$NAME"
 ROOTFS_IMG="$INSTANCE_DIR/rootfs.img"
 DATA_IMG="$INSTANCE_DIR/$DATA_NAME"
-mkdir -p "$INSTANCE_DIR"
 
 echo "=== instance : $NAME"
 echo "=== device   : $DEVICE"
@@ -306,7 +367,11 @@ echo "=== directory: $INSTANCE_DIR"
 echo ""
 
 ### rootfs ####################################################################
-ROOTFS_ARGS=(--firmware "$FIRMWARE" --out "$ROOTFS_IMG")
+# Built in the job's directory, under a name with the build ID in it: that is
+# the path the privileged container's loop device shows, so cancel_build.sh can
+# tell it from another build's.
+WORK_ROOTFS="$WORK/rootfs-$QENGINE_BUILD_ID.img"
+ROOTFS_ARGS=(--firmware "$FIRMWARE" --out "$WORK_ROOTFS")
 [ -n "$SIZE" ] && ROOTFS_ARGS+=(--size "$SIZE")
 
 # The builders create and resize the image before installing the shim stack, so a
@@ -322,8 +387,8 @@ ROOTFS_ARGS=(--firmware "$FIRMWARE" --out "$ROOTFS_IMG")
 # three debugging steps later.
 if [ -n "$PRODUCT_CODE_ARG" ]; then
     PRODUCT_CODE="$PRODUCT_CODE_ARG"
-elif [ -f "$INSTANCE_DIR/instance.env" ]; then
-    PRODUCT_CODE="$(sed -n 's/^PRODUCT_CODE=//p' "$INSTANCE_DIR/instance.env")"
+elif [ -f "$RECORDED" ]; then
+    PRODUCT_CODE="$(sed -n 's/^PRODUCT_CODE=//p' "$RECORDED")"
 else
     PRODUCT_CODE=""
 fi
@@ -338,8 +403,8 @@ export ARCH="$ROW_ARCH"
 # MONTERO is build-time in the same way, so it is kept the same way.
 if [ -n "$MONTERO_ARG" ]; then
     MONTERO="$MONTERO_ARG"
-elif [ -f "$INSTANCE_DIR/instance.env" ]; then
-    MONTERO="$(sed -n 's/^MONTERO=//p' "$INSTANCE_DIR/instance.env")"
+elif [ -f "$RECORDED" ]; then
+    MONTERO="$(sed -n 's/^MONTERO=//p' "$RECORDED")"
 else
     MONTERO=0
 fi
@@ -360,13 +425,13 @@ export MONTERO
 # next, and a changed code should go back to detection.
 if [ -n "$AUDIO_CARD_NAME_ARG" ]; then
     AUDIO_CARD_NAME="$AUDIO_CARD_NAME_ARG"
-elif [ -f "$INSTANCE_DIR/instance.env" ] &&
+elif [ -f "$RECORDED" ] &&
      { [ -z "$PRODUCT_CODE_ARG" ] ||
-       [ "$PRODUCT_CODE_ARG" = "$(sed -n 's/^PRODUCT_CODE=//p' "$INSTANCE_DIR/instance.env")" ]; }; then
+       [ "$PRODUCT_CODE_ARG" = "$(sed -n 's/^PRODUCT_CODE=//p' "$RECORDED")" ]; }; then
     # Sourced, as run_instance.sh reads it, because the value is written quoted:
     # "PRIME 4 Audio" has spaces.
-    # shellcheck disable=SC1091
-    AUDIO_CARD_NAME="$(. "$INSTANCE_DIR/instance.env"; printf '%s' "${AUDIO_CARD_NAME:-}")"
+    # shellcheck source=/dev/null
+    AUDIO_CARD_NAME="$(. "$RECORDED"; printf '%s' "${AUDIO_CARD_NAME:-}")"
 else
     AUDIO_CARD_NAME=""
 fi
@@ -379,21 +444,45 @@ if [ -n "$AUDIO_CARD_NAME" ]; then
 fi
 
 STAMP="$INSTANCE_DIR/.rootfs.complete"
+# Written before the first file of the instance is replaced and removed once
+# instance.env is, so an instance a build stopped partway through committing says
+# which build it was, inspect reports it incomplete, and the next run builds with
+# the settings the replaced rootfs has, which instance.env does not hold yet.
+MARKER="$INSTANCE_DIR/.build"
+MARKER_WRITTEN=0
 
+BUILT_ROOTFS=""
 if [ -e "$ROOTFS_IMG" ] && [ -e "$STAMP" ] && [ "$FORCE" -ne 1 ]; then
     echo "--- rootfs.img exists, keeping it (pass --force to rebuild) ---"
+    CANDIDATE_ROOTFS="$ROOTFS_IMG"
 else
-    if [ -e "$ROOTFS_IMG" ]; then
-        if [ ! -e "$STAMP" ]; then
-            echo "--- rootfs.img is present but incomplete (a previous build failed) — rebuilding ---"
-        fi
-        # The builders refuse to overwrite an existing --out without this.
-        ROOTFS_ARGS+=(--force)
+    if [ -e "$ROOTFS_IMG" ] && [ ! -e "$STAMP" ]; then
+        echo "--- rootfs.img is present but incomplete (a previous build failed) — rebuilding ---"
     fi
-    rm -f "$STAMP"
-    "$SCRIPT_DIR/$ROOTFS_BUILDER" "${ROOTFS_ARGS[@]}"
-    touch "$STAMP"
+    build_phase rootfs
+    build_run "$SCRIPT_DIR/$ROOTFS_BUILDER" "${ROOTFS_ARGS[@]}"
+    BUILT_ROOTFS="$WORK_ROOTFS"
+    CANDIDATE_ROOTFS="$WORK_ROOTFS"
 fi
+
+# Renames into the instance happen with INT and TERM held back, so a cancel
+# arriving meanwhile takes effect between them rather than halfway through one.
+CANCEL_PENDING=""
+commit() {
+    trap 'CANCEL_PENDING=130' INT
+    trap 'CANCEL_PENDING=143' TERM
+    if [ "$MARKER_WRITTEN" = 0 ]; then
+        printf 'BUILD_ID=%s\nDEVICE=%s\nPRODUCT_CODE=%s\nMONTERO=%s\nAUDIO_CARD_NAME=%s\n' \
+            "$QENGINE_BUILD_ID" "$DEVICE" "$PRODUCT_CODE" "$MONTERO" "$(printf '%q' "$AUDIO_CARD_NAME")" \
+            > "$MARKER.$QENGINE_BUILD_ID"
+        mv -f "$MARKER.$QENGINE_BUILD_ID" "$MARKER"
+        MARKER_WRITTEN=1
+    fi
+    "$@"
+    trap 'build_job_cancel 130' INT
+    trap 'build_job_cancel 143' TERM
+    [ -z "$CANCEL_PENDING" ] || build_job_cancel "$CANCEL_PENDING"
+}
 
 ### device family #############################################################
 # Confirm the firmware really is the family that was asked for, now that there is a
@@ -406,9 +495,9 @@ fi
 # while the two families happen to differ in architecture. An arm64 MPC image built
 # as --device engine passes them and gets the entire Engine shim stack installed into
 # an MPC rootfs, producing an instance that boots and can never work.
-DETECTED_FAMILY="$(detect_family "$ROOTFS_IMG")"
+DETECTED_FAMILY="$(detect_family "$CANDIDATE_ROOTFS")"
 if [ -z "$DETECTED_FAMILY" ]; then
-    echo "ERROR: $ROOTFS_IMG matches no known device family." >&2
+    echo "ERROR: $CANDIDATE_ROOTFS matches no known device family." >&2
     echo "       Looked for the markers of: $(family_names)" >&2
     echo "       If this is a new family, add a row to DEVICE_FAMILIES in this script." >&2
     exit 1
@@ -425,10 +514,13 @@ echo "--- rootfs is $DETECTED_FAMILY ---"
 # Never rebuilt by --force: this is where the guest's own state lives, and its
 # partition GUIDs are fixed by the guest's mount units, so there is nothing
 # version-specific to regenerate. Delete it by hand for a factory-fresh guest.
+NEW_DATA=""
 if [ -e "$DATA_IMG" ]; then
     echo "--- $DATA_NAME exists, keeping it (delete it by hand for a clean /data) ---"
 else
-    "$SCRIPT_DIR/make_disk.sh" --family "$DISK_LAYOUT" "$DATA_IMG"
+    build_phase data-disk
+    NEW_DATA="$WORK/$DATA_NAME"
+    build_run "$SCRIPT_DIR/make_disk.sh" --family "$DISK_LAYOUT" "$NEW_DATA"
 fi
 
 # The drum module row's extra disk is LDMD's SD card. LDMF has none and keeps its
@@ -439,12 +531,14 @@ fi
 
 # Kept the same way as /data, since it holds what the guest writes.
 SD_IMG=""
+NEW_SD=""
 if [ "$EXTRA_DISK" != - ]; then
     SD_IMG="$INSTANCE_DIR/${EXTRA_DISK#*:}"
     if [ -e "$SD_IMG" ]; then
         echo "--- $(basename "$SD_IMG") exists, keeping it (delete it by hand for a blank card) ---"
     else
-        "$SCRIPT_DIR/make_disk.sh" --family "${EXTRA_DISK%%:*}" "$SD_IMG"
+        NEW_SD="$WORK/${EXTRA_DISK#*:}"
+        build_run "$SCRIPT_DIR/make_disk.sh" --family "${EXTRA_DISK%%:*}" "$NEW_SD"
     fi
 fi
 
@@ -458,17 +552,36 @@ fi
 # Probing after the rootfs build rather than before is what makes this work at all:
 # the kernel is not needed until boot, so by the time it is chosen the filesystem
 # that decides it already exists.
-ARCH="$(detect_arch "$ROOTFS_IMG")"
+ARCH="$(detect_arch "$CANDIDATE_ROOTFS")"
 if [ -z "$ARCH" ]; then
-    echo "ERROR: could not tell the architecture of $ROOTFS_IMG -- no known dynamic loader." >&2
+    echo "ERROR: could not tell the architecture of $CANDIDATE_ROOTFS -- no known dynamic loader." >&2
     exit 1
 elif [ "$ARCH" != "$ROW_ARCH" ]; then
     # The builders each guard their own architecture, so reaching here means one of
     # them accepted a rootfs it should have rejected, or a registry row names the
     # wrong builder. Either way the shim stack is now wrong for this rootfs.
-    echo "ERROR: built with the $ROW_ARCH row ($ROOTFS_BUILDER) but $ROOTFS_IMG is $ARCH." >&2
+    echo "ERROR: built with the $ROW_ARCH row ($ROOTFS_BUILDER) but $CANDIDATE_ROOTFS is $ARCH." >&2
     exit 1
 fi
+
+# The rootfs has passed every check, so it and any new disk go into the instance
+# now, ahead of the kernel: a kernel that fails to build leaves an instance whose
+# rootfs is complete and kept by the next run, as before.
+commit_disks() {
+    if [ -n "$BUILT_ROOTFS" ]; then
+        rm -f "$STAMP"
+        mv -f "$BUILT_ROOTFS" "$ROOTFS_IMG"
+        touch "$STAMP"
+    fi
+    [ -z "$NEW_DATA" ] || mv -f "$NEW_DATA" "$DATA_IMG"
+    [ -z "$NEW_SD" ] || mv -f "$NEW_SD" "$SD_IMG"
+}
+build_phase commit
+# The stamp goes before .build records the new settings, so a build killed in
+# between leaves the old rootfs without its stamp, which the next run rebuilds,
+# never a stamped rootfs beside settings that are not its own.
+[ -z "$BUILT_ROOTFS" ] || rm -f "$STAMP"
+commit commit_disks
 
 KERNEL_IMG="$REPO_ROOT/build/vmlinuz-generic-$ARCH"
 INITRD_IMG="$REPO_ROOT/build/initrd-generic-$ARCH"
@@ -477,9 +590,12 @@ echo "--- rootfs is $ARCH ---"
 
 # Built on demand rather than left as an instruction to follow: it is shared by
 # every instance of this architecture, so this happens once and is a no-op after.
+# Two builds of one architecture can both find it missing; get_kernel.sh
+# --if-missing makes the second wait for the first and then find it there.
 if [ ! -s "$KERNEL_IMG" ] || [ ! -s "$INITRD_IMG" ]; then
+    build_phase kernel
     echo "--- no $ARCH kernel yet, building it (once per architecture) ---"
-    "$SCRIPT_DIR/get_kernel.sh" --arch "$ARCH"
+    build_run "$SCRIPT_DIR/get_kernel.sh" --arch "$ARCH" --if-missing
     [ -s "$KERNEL_IMG" ] && [ -s "$INITRD_IMG" ] || {
         echo "ERROR: get_kernel.sh --arch $ARCH did not produce $KERNEL_IMG and $INITRD_IMG." >&2
         exit 1; }
@@ -527,7 +643,9 @@ fi
 # quoted. Only the firmware path can: every HeadRush updater's name has them
 # ("HeadRush Prime 5.2.0 Firmware Updater - Mac.zip"), and the rest are paths
 # QEngine itself chooses.
-cat > "$INSTANCE_DIR/instance.env" <<EOF
+# Written beside it and renamed over it, so an instance never has half a file.
+ENV_NEXT="$INSTANCE_DIR/.instance.env.$QENGINE_BUILD_ID"
+cat > "$ENV_NEXT" <<EOF
 # Generated by new_instance.sh — read by scripts/qemu/run_instance.sh.
 # Edit freely; nothing regenerates this file unless you delete it.
 INSTANCE_NAME=$NAME
@@ -548,7 +666,7 @@ SSH_PORT=$(( 2200 + OFFSET ))
 VNC_DISPLAY=$OFFSET
 EOF
 if [ -n "$ENGINE_VNC_PORT" ]; then
-    printf 'ENGINE_VNC_PORT=%s\nSMP=4\n' "$ENGINE_VNC_PORT" >> "$INSTANCE_DIR/instance.env"
+    printf 'ENGINE_VNC_PORT=%s\nSMP=4\n' "$ENGINE_VNC_PORT" >> "$ENV_NEXT"
 fi
 # A product with more than one screen gets as many outputs, from the product
 # registry, rather than relying on the key being added by hand after every
@@ -558,14 +676,19 @@ DISPLAYS="$(awk -F'|' -v code="$PRODUCT_CODE" \
     'code != "" && $1 == code { print $6; exit }' "$REGISTRY_DIR/products.txt")"
 case "$DISPLAYS" in
     ''|*[!0-9]*|1) ;;
-    *) printf 'GPU_MAX_OUTPUTS=%s\n' "$DISPLAYS" >> "$INSTANCE_DIR/instance.env" ;;
+    *) printf 'GPU_MAX_OUTPUTS=%s\n' "$DISPLAYS" >> "$ENV_NEXT" ;;
 esac
 # A builder that knows the app's screen better than run_qemu.sh's per-family
 # default leaves it in the rootfs, as the armv7 builder does for Flex Prime.
 SCREEN_SIZE="$("$DEBUGFS" -R 'cat /etc/qengine/screen' "$ROOTFS_IMG" 2>/dev/null | tr -d '[:space:]')"
 case "$SCREEN_SIZE" in
-    [0-9]*x[0-9]*) printf 'SCREEN=%s\n' "$SCREEN_SIZE" >> "$INSTANCE_DIR/instance.env" ;;
+    [0-9]*x[0-9]*) printf 'SCREEN=%s\n' "$SCREEN_SIZE" >> "$ENV_NEXT" ;;
 esac
+commit_env() {
+    mv -f "$ENV_NEXT" "$INSTANCE_DIR/instance.env"
+    rm -f "$MARKER"
+}
+commit commit_env
 
 echo ""
 echo "Created instance $NAME"

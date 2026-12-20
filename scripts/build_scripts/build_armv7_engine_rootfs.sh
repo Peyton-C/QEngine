@@ -50,11 +50,12 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT_DIR_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 SHIMS_DIR="$REPO_ROOT/shims"
-# The builders mount the whole shims tree, so a shim shared between them is
-# reached at the same path in either: /shims/<name> for the shared ones,
-# /shims/rk3288 or /shims/rk3588 for the two that are genuinely per-SoC.
-# Names the compiled output of the shared shims, so one source yields one
-# artifact per architecture: shims/<name>/<name>_$SHIM_ARCH.
+# The builders mount the whole shims tree read-only, so a shim shared between
+# them is reached at the same path in either: /shims/<name> for the shared ones,
+# /shims/rk3288 or /shims/rk3588 for the two that are genuinely per-SoC. What
+# they compile goes to the build's own directory, mounted at /built in the same
+# layout, as <name>/<name>_$SHIM_ARCH: one source, one artifact per architecture,
+# and never a file another build could be reading.
 SHIM_ARCH="armhf"
 
 OUT_PATH="$REPO_ROOT/build/rootfs_out.img"
@@ -93,17 +94,21 @@ OUT_DIR="$(cd "$(dirname "$OUT_PATH")" && pwd)"
 OUT_NAME="$(basename "$OUT_PATH")"
 mkdir -p "$OUT_DIR"
 
+# Every temporary file, compiled shim and container of this build belongs to one
+# build job; see build_job.sh. new_instance.sh starts the job and this joins it.
+# shellcheck source=build_job.sh
+. "$SCRIPT_DIR_SELF/build_job.sh"
+build_job_init
+trap 'build_job_finish $?' EXIT
+SHIM_OUT="$(build_tmp -d "shims-$SHIM_ARCH")"
+
 # Pin the host-architecture containers explicitly. Docker caches images under a
 # bare tag regardless of the platform they were pulled for, so once anything has
 # pulled debian:bookworm-slim for arm64 (this script's own shim container does,
 # and so does the documented binfmt check), a later `docker run` with no
 # --platform silently reuses the arm64 image and runs emulated. That made the
 # privileged container's architecture depend on pull order rather than on intent.
-case "$(uname -m)" in
-    x86_64|amd64)   HOST_PLATFORM="linux/amd64" ;;
-    aarch64|arm64)  HOST_PLATFORM="linux/arm64" ;;
-    *)              HOST_PLATFORM="" ;;
-esac
+HOST_PLATFORM="$(build_host_platform)"
 
 ### 1. Extract the rootfs partition #########################################
 
@@ -199,8 +204,7 @@ qemu-img resize -f raw "$OUT_PATH" "$SIZE"
 # debian:bookworm for glibc 2.36, comfortably older than the guest's 2.39
 # (older is the safe direction) — see docs/BUILDING.md, "Toolchain". One container for all
 # of them, since the apt-get dominates the cost.
-STAGE_DIR="$(mktemp -d /tmp/build-armv7-engine-rootfs-stage.XXXXXX)"
-trap 'rm -rf "$STAGE_DIR"' EXIT
+STAGE_DIR="$(build_tmp -d build-armv7-engine-rootfs-stage)"
 
 if [ "$LEGACY_ENGINE" = 1 ]; then
     [ "${MONTERO:-0}" != 1 ] || {
@@ -212,13 +216,16 @@ else
 echo "--- building shims from source ---"
 # `docker run --platform` does not re-pull: if the tag is already cached for a
 # different architecture Docker reuses that image, so the platform actually used
-# depends on pull order. The comment above pins intent; this pull makes it true.
-docker pull -q --platform linux/arm/v7 debian:bookworm >/dev/null
-docker run --rm --platform linux/arm/v7 \
+# depends on pull order. build_image pulls for the platform and pins the result.
+SHIM_IMAGE="$(build_image linux/arm/v7 debian:bookworm)"
+# shellcheck disable=SC2016
+build_docker_run shims --rm --platform linux/arm/v7 \
     -e SHIM_ARCH="$SHIM_ARCH" \
-    -v "$SHIMS_DIR:/shims" \
+    -v "$SHIMS_DIR:/shims:ro" \
+    -v "$SHIM_OUT:/built" \
     -v "$STAGE_DIR:/stage" \
-    debian:bookworm bash -c '
+    "$SHIM_IMAGE" bash -c '
+        trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /built /stage 2>/dev/null || true" EXIT
         set -e
         # These shims are copied straight into an armv7 rootfs, so a
         # wrong-architecture container here would graft foreign binaries in. Fail loudly instead.
@@ -231,30 +238,31 @@ docker run --rm --platform linux/arm/v7 \
         # unlike the RMZ2 rootfs this one already ships a complete Mesa, so
         # nothing foreign needs staging in. See the privileged container below.
         apt-get install -y -qq gcc libc6-dev libdrm-dev libasound2-dev libegl-dev libgles-dev >/dev/null 2>&1
+        (cd /shims && find . -type d) | (cd /built && xargs mkdir -p)
 
         gcc -shared -fPIC -O2 -Wall \
-            -o /shims/dtshim/dtshim_$SHIM_ARCH.so /shims/dtshim/dtshim.c -DSOC_RK3288 -ldl -lpthread
+            -o /built/dtshim/dtshim_$SHIM_ARCH.so /shims/dtshim/dtshim.c -DSOC_RK3288 -ldl -lpthread
         gcc -shared -fPIC -O2 -I/usr/include/libdrm \
-            -o /shims/drmatomic/drmatomic_$SHIM_ARCH.so /shims/drmatomic/drmatomic.c -ldl
+            -o /built/drmatomic/drmatomic_$SHIM_ARCH.so /shims/drmatomic/drmatomic.c -ldl
         gcc -O2 -Wall \
-            -o /shims/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
+            -o /built/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
         gcc -shared -fPIC -O2 -Wall \
-            -o /shims/alsashim/alsashim_$SHIM_ARCH.so /shims/alsashim/alsashim.c -ldl
+            -o /built/alsashim/alsashim_$SHIM_ARCH.so /shims/alsashim/alsashim.c -ldl
         gcc -shared -fPIC -O2 -Wall \
-            -o /shims/quitshim/quitshim_$SHIM_ARCH.so /shims/quitshim/quitshim.c -ldl -lpthread
+            -o /built/quitshim/quitshim_$SHIM_ARCH.so /shims/quitshim/quitshim.c -ldl -lpthread
         gcc -O2 -Wall \
-            -o /shims/midisurface/midisurface_$SHIM_ARCH /shims/midisurface/midisurface.c -lasound
+            -o /built/midisurface/midisurface_$SHIM_ARCH /shims/midisurface/midisurface.c -lasound
         gcc -O2 -Wall \
-            -o /shims/pcmhold/pcmhold_$SHIM_ARCH /shims/pcmhold/pcmhold.c -lasound
+            -o /built/pcmhold/pcmhold_$SHIM_ARCH /shims/pcmhold/pcmhold.c -lasound
         gcc -shared -fPIC -O2 -Wall \
-            -o /shims/rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
+            -o /built/rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
             /shims/rk3288/maliwindow/maliwindow.c -ldl -lEGL -lGLESv2
         # -lpthread for its upstream relay thread. Only this builder compiles it:
         # it proxies the Engine Qt VNC server, and Qt dropped the VNC platform
         # plugin, so there is nothing for it to proxy on arm64 or on armv7 Engine
         # from 5.0.4 on. See docs/engine/DISPLAY.md.
         gcc -O2 -Wall \
-            -o /shims/rk3288/vnctouchbridge/vnctouchbridge_$SHIM_ARCH \
+            -o /built/rk3288/vnctouchbridge/vnctouchbridge_$SHIM_ARCH \
                /shims/rk3288/vnctouchbridge/vnctouchbridge.c -lpthread
     '
 
@@ -326,9 +334,11 @@ elif [ "$MESA_LAYOUT" = mali ]; then
     # passes a qreal, so Debian's qreal-double headers suit HeadRush's float Qt.
     if "$DEBUGFS" -R 'stat /usr/Evil/Evil' "$OUT_PATH" 2>/dev/null | grep -q 'Inode:'; then
         echo "--- building qmlrotate ---"
-        docker run --rm --platform linux/arm/v7 \
+        # shellcheck disable=SC2016
+        build_docker_run qmlrotate --rm --platform linux/arm/v7 \
             -v "$SHIMS_DIR:/shims:ro" -v "$STAGE_DIR:/stage" \
-            debian:bookworm bash -c '
+            "$SHIM_IMAGE" bash -c '
+                trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /stage 2>/dev/null || true" EXIT
                 set -e
                 export DEBIAN_FRONTEND=noninteractive
                 apt-get update -qq
@@ -346,9 +356,12 @@ elif [ "$MESA_LAYOUT" = mali ]; then
     # Evil's panel (see the evil.service section), and pcmhold holds Looper's
     # loopback.
     if [ "$HR_OLD_LIBC" = 1 ]; then
-        docker pull -q --platform linux/arm/v7 debian:bullseye >/dev/null
-        docker run --rm --platform linux/arm/v7 -e SHIM_ARCH="$SHIM_ARCH" \
-            -v "$SHIMS_DIR:/shims" -v "$STAGE_DIR:/stage" debian:bullseye bash -c '
+        BULLSEYE_IMAGE="$(build_image linux/arm/v7 debian:bullseye)"
+        # shellcheck disable=SC2016
+        build_docker_run shims-bullseye --rm --platform linux/arm/v7 -e SHIM_ARCH="$SHIM_ARCH" \
+            -v "$SHIMS_DIR:/shims:ro" -v "$SHIM_OUT:/built" -v "$STAGE_DIR:/stage" \
+            "$BULLSEYE_IMAGE" bash -c '
+                trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /built /stage 2>/dev/null || true" EXIT
                 set -e
                 export DEBIAN_FRONTEND=noninteractive
                 # See build_mali_mesa.sh: bullseye-security now lives on the archive.
@@ -357,16 +370,16 @@ elif [ "$MESA_LAYOUT" = mali ]; then
                 apt-get install -y -qq gcc libc6-dev libasound2-dev libegl-dev libgles-dev >/dev/null 2>&1
                 M=/stage/mesa-mali
                 gcc -shared -fPIC -O2 -Wall -DSOC_RK3288 \
-                    -o /shims/dtshim/dtshim_$SHIM_ARCH.so /shims/dtshim/dtshim.c -ldl -lpthread
+                    -o /built/dtshim/dtshim_$SHIM_ARCH.so /shims/dtshim/dtshim.c -ldl -lpthread
                 gcc -shared -fPIC -O2 -Wall -Wl,-rpath-link,$M \
-                    -o /shims/rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
+                    -o /built/rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
                     /shims/rk3288/maliwindow/maliwindow.c -ldl $M/libEGL.so.1 $M/libGLESv2.so.2
                 gcc -O2 -Wall \
-                    -o /shims/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
+                    -o /built/touchbridge/touchbridge_$SHIM_ARCH /shims/touchbridge/touchbridge.c
                 gcc -O2 -Wall \
-                    -o /shims/midisurface/midisurface_$SHIM_ARCH /shims/midisurface/midisurface.c -lasound
+                    -o /built/midisurface/midisurface_$SHIM_ARCH /shims/midisurface/midisurface.c -lasound
                 gcc -O2 -Wall \
-                    -o /shims/pcmhold/pcmhold_$SHIM_ARCH /shims/pcmhold/pcmhold.c -lasound'
+                    -o /built/pcmhold/pcmhold_$SHIM_ARCH /shims/pcmhold/pcmhold.c -lasound'
     fi
 else
     "$SCRIPT_DIR_SELF/build_virgl_mesa.sh" --arch "$SHIM_ARCH" \
@@ -384,8 +397,8 @@ else
     cp -a "$VIRGL_BUILT" "$STAGE_DIR/$VIRGL_ARTIFACT"
 fi
 
-# The shared shims are checked separately: they live outside SHIMS_DIR, and each
-# one is named for the architecture it was built for rather than for a device.
+# Each shim is named for the architecture it was built for rather than for a
+# device.
 for artifact in alsashim/alsashim_$SHIM_ARCH.so \
                 quitshim/quitshim_$SHIM_ARCH.so \
                 drmatomic/drmatomic_$SHIM_ARCH.so \
@@ -395,7 +408,7 @@ for artifact in alsashim/alsashim_$SHIM_ARCH.so \
                 pcmhold/pcmhold_$SHIM_ARCH \
                 rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
                 dtshim/dtshim_$SHIM_ARCH.so; do
-    [ -s "$SHIMS_DIR/$artifact" ] || {
+    [ -s "$SHIM_OUT/$artifact" ] || {
         echo "ERROR: shim build produced no $artifact" >&2; exit 1; }
 done
 
@@ -406,8 +419,7 @@ fi # modern shim and graphics stack
 
 # BSD mktemp needs the Xs at the end; a suffix makes concurrent macOS builds
 # compete for a literal filename instead of getting independent scripts.
-INNER_SCRIPT="$(mktemp /tmp/build-armv7-engine-rootfs-inner.XXXXXX)"
-trap 'rm -rf "$STAGE_DIR"; rm -f "$INNER_SCRIPT"' EXIT
+INNER_SCRIPT="$(build_tmp build-armv7-engine-rootfs-inner)"
 
 cat > "$INNER_SCRIPT" <<'DOCKER_SCRIPT'
 set -euo pipefail
@@ -422,6 +434,12 @@ apt-get install -y -qq e2fsprogs util-linux >/dev/null 2>&1
 
 IMG="/out/$OUT_NAME"
 
+# The shims as root's, as they were when built. Their container hands the
+# build's copy back to the invoking user, and the cp -a calls below would carry
+# that owner into the guest.
+cp -a /built-host /built
+chown -R 0:0 /built
+
 # The steps the rootfs builders share, so a change to one lands in all of them.
 # Each file in rootfs_steps/ defines one function and explains what it is for. The
 # calls below read as the sequence they are.
@@ -430,21 +448,10 @@ for _step in /steps/*.sh; do . "$_step"; done
 resize_filesystem "$IMG"
 
 echo "--- mounting via loop device ---"
-LOOPDEV="$(losetup -f)"
-# losetup -f asks the kernel via /dev/loop-control for the next free number, but
-# the node itself only exists in this container's /dev if it already existed when
-# the container started. On a host with many loops already taken (snap mounts hold
-# dozens) the answer is a number above anything present, and losetup then fails
-# with "No such file or directory". Create the node ourselves — we are privileged,
-# loop is major 7, and the minor is the loop number.
-[ -e "$LOOPDEV" ] || mknod "$LOOPDEV" b 7 "${LOOPDEV##*/loop}"
-losetup "$LOOPDEV" "$IMG"
-mkdir -p /mnt/rootfs
-# extents/64bit are ext4 features even though `file` labels this ext2
-# (no journal) — mount as ext4 so the kernel driver understands them.
-mount -t ext4 "$LOOPDEV" /mnt/rootfs
-cleanup() { umount /mnt/rootfs || true; losetup -d "$LOOPDEV" || true; }
-trap cleanup EXIT
+# See mount_rootfs.sh: concurrent builds share the kernel's loop devices, and the
+# device is set to free itself even if this container is killed.
+trap 'unmount_rootfs /mnt/rootfs || true' EXIT
+mount_rootfs "$IMG" /mnt/rootfs
 
 # Guard against firmware from the wrong device family. Otherwise this build
 # completes happily and the guest panics ~45s into boot with an opaque
@@ -512,21 +519,21 @@ install_virgl_mesa "$MESA_LAYOUT" "$MESA_VERSION" /mnt/rootfs /stage
 # QT_QPA_EGLFS_INTEGRATION now settles.
 
 echo "--- inserting shims into /root ---"
-cp -a /shims/dtshim/dtshim_$SHIM_ARCH.so /mnt/rootfs/root/dtshim.so
-cp -a /shims/drmatomic/drmatomic_$SHIM_ARCH.so /mnt/rootfs/root/drmatomic.so
-cp -a /shims/touchbridge/touchbridge_$SHIM_ARCH /mnt/rootfs/root/touchbridge
-cp -a /shims/alsashim/alsashim_$SHIM_ARCH.so /mnt/rootfs/root/alsashim.so
-cp -a /shims/quitshim/quitshim_$SHIM_ARCH.so /mnt/rootfs/root/quitshim.so
+cp -a /built/dtshim/dtshim_$SHIM_ARCH.so /mnt/rootfs/root/dtshim.so
+cp -a /built/drmatomic/drmatomic_$SHIM_ARCH.so /mnt/rootfs/root/drmatomic.so
+cp -a /built/touchbridge/touchbridge_$SHIM_ARCH /mnt/rootfs/root/touchbridge
+cp -a /built/alsashim/alsashim_$SHIM_ARCH.so /mnt/rootfs/root/alsashim.so
+cp -a /built/quitshim/quitshim_$SHIM_ARCH.so /mnt/rootfs/root/quitshim.so
 # A service rather than a preload: it is a MIDI device Engine binds, not a
 # library Engine loads. It reads /root/fake-dt/inmusic,product-code itself to
 # decide which device to answer Engine's inquiry as, so one binary and one unit
 # serve every product this image can be built as.
-cp -a /shims/midisurface/midisurface_$SHIM_ARCH /mnt/rootfs/root/midisurface
+cp -a /built/midisurface/midisurface_$SHIM_ARCH /mnt/rootfs/root/midisurface
 # Not wired to a unit: it is started by hand from the prime4/primego launcher
 # scripts in scripts/vm, which invoke /root/vnctouchbridge by that name. Installed
 # unconditionally because it is 14KB and those scripts cannot work without it --
 # until now they expected a copy nothing in the build produced.
-cp -a /shims/rk3288/vnctouchbridge/vnctouchbridge_$SHIM_ARCH /mnt/rootfs/root/vnctouchbridge
+cp -a /built/rk3288/vnctouchbridge/vnctouchbridge_$SHIM_ARCH /mnt/rootfs/root/vnctouchbridge
 chmod 755 /mnt/rootfs/root/dtshim.so \
           /mnt/rootfs/root/drmatomic.so \
           /mnt/rootfs/root/touchbridge \
@@ -626,7 +633,7 @@ EOF
         # then segfaults overrunning buffers sized for the real card's 8 playback
         # and 2 capture channels. pcmhold pins the loopback to that shape; see
         # pcmhold.c.
-        cp -a /shims/pcmhold/pcmhold_$SHIM_ARCH /mnt/rootfs/root/pcmhold
+        cp -a /built/pcmhold/pcmhold_$SHIM_ARCH /mnt/rootfs/root/pcmhold
         chmod 755 /mnt/rootfs/root/pcmhold
         cat > /mnt/rootfs/etc/systemd/system/qengine-headrush-audio.service <<EOF
 [Unit]
@@ -679,7 +686,7 @@ EOF
             _id="$_id 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 01 F7"
             _fs="F0 00 01 05 00 $_prod 41 00 03 00 00 00 F7"
             echo "--- panel \"$_port\", product $_prod, firmware ${_ver:-none} ---"
-            cp -a /shims/midisurface/midisurface_$SHIM_ARCH /mnt/rootfs/root/midisurface
+            cp -a /built/midisurface/midisurface_$SHIM_ARCH /mnt/rootfs/root/midisurface
             cat > /mnt/rootfs/etc/systemd/system/qengine-headrush-panel.service <<EOF
 [Unit]
 Description=Stand in for $_port, the panel the app waits for
@@ -729,6 +736,8 @@ EOF
     # script, which sets it later.
     if [ ! -f /stage/mesa-only ]; then
         cp -a /stage/qmlrotate.so /mnt/rootfs/root/qmlrotate.so
+        # Root's, whoever owned the staged copy.
+        chown 0:0 /mnt/rootfs/root/qmlrotate.so
         chmod 755 /mnt/rootfs/root/qmlrotate.so
         cat > "$OVERRIDE" <<EOF
 [Unit]
@@ -746,7 +755,7 @@ EOF
         # Qt's Mali window into a Mesa pbuffer and turns each frame into the
         # landscape framebuffer instead, and Qt's own evdev handler turns touch to
         # match; see maliwindow.c. Qt is told the portrait panel's size.
-        cp -a /shims/rk3288/maliwindow/maliwindow_$SHIM_ARCH.so /mnt/rootfs/root/maliwindow.so
+        cp -a /built/rk3288/maliwindow/maliwindow_$SHIM_ARCH.so /mnt/rootfs/root/maliwindow.so
         case "$HR_ROTATE" in
             90) _mali=90 _touch=270 ;;
             *)  _mali=270 _touch=90 ;;
@@ -931,16 +940,17 @@ fi
 
 fi # modern rootfs installation
 
-umount /mnt/rootfs
-losetup -d "$LOOPDEV"
+unmount_rootfs /mnt/rootfs
 trap - EXIT
 
 verify_rootfs "$IMG"
 DOCKER_SCRIPT
 
 echo "--- running e2fsck/resize2fs/shim-install in a privileged container ---"
-docker pull -q ${HOST_PLATFORM:+--platform "$HOST_PLATFORM"} debian:bookworm-slim >/dev/null
-docker run --rm --privileged \
+ROOTFS_IMAGE="$(build_image "$HOST_PLATFORM" debian:bookworm-slim)"
+build_phase rootfs-privileged
+# shellcheck disable=SC2016
+build_docker_run rootfs --rm --privileged \
     ${HOST_PLATFORM:+--platform "$HOST_PLATFORM"} \
     -e OUT_NAME="$OUT_NAME" \
     -e SHIM_ARCH="$SHIM_ARCH" \
@@ -953,11 +963,13 @@ docker run --rm --privileged \
     -e AUDIO_CARD_NAME="$AUDIO_CARD_NAME" \
     -v "$OUT_DIR:/out" \
     -v "$SHIMS_DIR:/shims:ro" \
+    -v "$SHIM_OUT:/built-host:ro" \
     -v "$STAGE_DIR:/stage:ro" \
     -v "$SCRIPT_DIR_SELF/rootfs_steps:/steps:ro" \
     -v "$REPO_ROOT/scripts/vm:/vm:ro" \
     -v "$INNER_SCRIPT:/inner.sh:ro" \
-    debian:bookworm-slim bash /inner.sh
+    -v "$QENGINE_BUILD_DIR:/qengine-build" \
+    "$ROOTFS_IMAGE" bash /inner.sh
 
 if [ ! -s "$OUT_PATH" ]; then
     echo "FAILED: expected output file is missing from $OUT_PATH." >&2

@@ -66,6 +66,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=build_job.sh
+. "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
 OUT_DIR="$REPO_ROOT/build"
 mkdir -p "$OUT_DIR"
 
@@ -153,18 +155,21 @@ fi
 # cached for another architecture would be reused silently -- hence the explicit
 # pull, and the assertion inside.
 echo "--- building Mesa $MESA_VER ($LAYOUT layout, drivers: $GALLIUM_DRIVERS) for $ARCH ---"
-docker pull -q --platform linux/amd64 debian:trixie >/dev/null
+build_job_init
+trap 'build_job_finish $?' EXIT
+IMAGE="$(build_image linux/amd64 debian:trixie)"
 
-STAGE="$(mktemp -d /tmp/build-virgl-dri.XXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
+STAGE="$(build_tmp -d build-virgl-dri)"
 
-docker run --rm --platform linux/amd64 \
+# shellcheck disable=SC2016
+build_docker_run virgl-mesa --rm --platform linux/amd64 \
     -e TRIPLE="$TRIPLE" -e DEBARCH="$ARCH" -e MESA_VER="$MESA_VER" \
     -e CPU_FAMILY="$CPU_FAMILY" -e CPU="$CPU" \
     -e GALLIUM_DRIVERS="$GALLIUM_DRIVERS" -e ARTIFACT="$ARTIFACT" \
     -e PLATFORMS="$PLATFORMS" \
     -v "$STAGE:/out" \
-    debian:trixie bash -euo pipefail -c '
+    "$IMAGE" bash -euo pipefail -c '
+        trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /out 2>/dev/null || true" EXIT
         case "$(uname -m)" in x86_64|amd64) ;; *)
             echo "ERROR: builder is $(uname -m); a cross build needs a native host." >&2
             exit 1 ;;
@@ -317,11 +322,11 @@ esac
 if [ -n "$PLATFORMS" ]; then
     $READELF -d "$STAGE/libEGL.so.1" | grep NEEDED | grep libwayland-client >/dev/null || {
         echo "ERROR: the libEGL has no Wayland platform." >&2; exit 1; }
-    mv "$STAGE/libEGL.so.1" "$EGL_OUT"
-    rm -rf "$OUT_DIR/wayland-$ARCH" && mv "$STAGE/wayland" "$OUT_DIR/wayland-$ARCH"
+    build_publish_file "$STAGE/libEGL.so.1" "$EGL_OUT"
+    build_publish_dir "$STAGE/wayland" "$OUT_DIR/wayland-$ARCH" "$FORCE" libwayland-client.so.0
     echo "Built: $EGL_OUT, and $OUT_DIR/wayland-$ARCH/"
 fi
-mv "$STAGE/$ARTIFACT" "$OUT"
+build_publish_file "$STAGE/$ARTIFACT" "$OUT"
 echo ""
 echo "Built: $OUT ($(du -h "$OUT" | cut -f1))"
 $READELF -d "$OUT" | grep NEEDED | grep -oE '\[[^]]+\]' | tr -d '[]' |

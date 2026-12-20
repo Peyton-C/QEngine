@@ -90,7 +90,8 @@ detect_mesa() {
         awk -F/ '{ n = $6 }
                  n ~ /_dri\.so$/ && n != "virtio_gpu_dri.so" && !seen++ { print n }')"
     if [ -n "$_mega" ]; then
-        _tmp="$(mktemp -d /tmp/qengine-mesa.XXXXXX)"
+        # In the build's own directory when there is a build; see build_job.sh.
+        _tmp="$(mktemp -d "${QENGINE_BUILD_DIR:-/tmp}/${QENGINE_BUILD_DIR:+work/}qengine-mesa.XXXXXX")"
         "$_dbg" -R "dump /usr/lib/dri/$_mega $_tmp/mega.so" "$_img" 2>/dev/null
         # grep -a: the driver is a binary, and without it GNU grep reports a match
         # instead of printing it while BusyBox prints nothing at all.

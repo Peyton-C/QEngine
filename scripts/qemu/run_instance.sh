@@ -63,6 +63,43 @@ if [ ! -f "$ENV_FILE" ]; then
     exit 1
 fi
 
+# Refuse to run two QEMUs against one set of disks, or one against disks a build
+# is replacing. Taken before instance.env is read, so a build cannot replace it
+# and the rootfs between the reading and the launch. Two writers on one image
+# corrupt the filesystem (see docs/BUILDING.md), and it fails silently rather
+# than at startup. The fd stays open across the exec below, so the lock is held
+# for the VM's lifetime and released when it exits. Where there is no flock command, as on macOS, Python
+# takes the same flock(2) lock on the descriptor, which outlives Python, as
+# new_instance.sh does; without either, QEMU's own image locking is the only guard.
+#
+# A qengine session takes the same lock itself, on macOS too, before it gets here,
+# and passes the descriptor down so QEMU holds it. Opening the file again here
+# would be a second lock on it and fail against the session's own. The session's
+# supervisor checks it really holds the lock before getting here; exporting
+# QENGINE_SESSION by hand skips this lock and is on whoever does it.
+if [ -n "${QENGINE_SESSION:-}" ]; then
+    :
+elif command -v flock >/dev/null 2>&1; then
+    exec 9>"$INSTANCE_DIR/.run.lock"
+    if ! flock -n 9; then
+        echo "ERROR: instance $NAME is already running or being built." >&2
+        exit 1
+    fi
+elif command -v python3 >/dev/null 2>&1; then
+    exec 9>"$INSTANCE_DIR/.run.lock"
+    if ! python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+        echo "ERROR: instance $NAME is already running or being built." >&2
+        exit 1
+    fi
+fi
+
+# A build that stopped while replacing this instance's files leaves .build, and
+# the rootfs and instance.env may then belong to different builds.
+if [ -e "$INSTANCE_DIR/.build" ]; then
+    echo "ERROR: instance $NAME was left half rebuilt by build $(sed -n 's/^BUILD_ID=//p' "$INSTANCE_DIR/.build"); rerun new_instance.sh." >&2
+    exit 1
+fi
+
 # shellcheck source=/dev/null
 . "$ENV_FILE"
 
@@ -85,27 +122,6 @@ DISPLAY_MODE="${DISPLAY_MODE:-sdl}"
 for f in "$ROOTFS_IMG" "$DATA_IMG" ${SD_IMG:+"$SD_IMG"}; do
     [ -s "$f" ] || { echo "ERROR: required image missing or empty: $f" >&2; exit 1; }
 done
-
-# Refuse to run two QEMUs against one set of disks. Two writers on one image
-# corrupt the filesystem (see docs/BUILDING.md), and it fails silently
-# rather than at startup. The fd stays open across the exec below, so the lock is
-# held for the VM's lifetime and released when it exits. flock is Linux-only, so
-# on macOS QEMU's own image locking is the only guard.
-#
-# A qengine session takes the same lock itself, on macOS too, before it gets here,
-# and passes the descriptor down so QEMU holds it. Opening the file again here
-# would be a second lock on it and fail against the session's own. The session's
-# supervisor checks it really holds the lock before getting here; exporting
-# QENGINE_SESSION by hand skips this lock and is on whoever does it.
-if [ -n "${QENGINE_SESSION:-}" ]; then
-    :
-elif command -v flock >/dev/null 2>&1; then
-    exec 9>"$INSTANCE_DIR/.run.lock"
-    if ! flock -n 9; then
-        echo "ERROR: instance $NAME is already running." >&2
-        exit 1
-    fi
-fi
 
 echo "=== instance : $NAME (${DEVICE:-?}, from $(basename "${FIRMWARE_IMG:-unknown}"))"
 # What is printed here is what the instance asked for. display_modes.sh may promote

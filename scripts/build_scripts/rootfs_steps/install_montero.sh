@@ -22,10 +22,14 @@ install_montero() {
         echo "ERROR: no LD_PRELOAD line in $_override to add MONTERO to." >&2
         return 1
     }
-    cp -a "/shims/montero/montero_$_arch.so" "$_root/root/montero.so"
+    cp -a "$_stage/montero_$_arch.so" "$_root/root/montero.so"
     chmod 755 "$_root/root/montero.so"
     rm -rf "$_root/root/montero"
     mkdir -p "$_root/root/montero/mods"
     cp -a "$_stage/montero-mods/." "$_root/root/montero/mods/"
-    sed -i 's|^Environment=LD_PRELOAD=.*|&:/root/montero.so|' "$_override"
+    # Root's, whoever owned the staged copies.
+    chown -R 0:0 "$_root/root/montero.so" "$_root/root/montero"
+    # Once, so the step can run twice over the same image.
+    grep -q '^Environment=LD_PRELOAD=.*/root/montero\.so' "$_override" ||
+        sed -i 's|^Environment=LD_PRELOAD=.*|&:/root/montero.so|' "$_override"
 }

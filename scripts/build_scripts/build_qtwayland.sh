@@ -36,6 +36,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=build_job.sh
+. "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
 OUT_DIR="$REPO_ROOT/build"
 mkdir -p "$OUT_DIR"
 
@@ -70,17 +72,20 @@ if [ -s "$OUT/libQt6WaylandClient.so.$QT_VER" ] && [ "$FORCE" -ne 1 ]; then
 fi
 
 echo "--- building QtWaylandClient $QT_VER for $ARCH ---"
-docker pull -q --platform "$PLATFORM" debian:bookworm >/dev/null
+build_job_init
+trap 'build_job_finish $?' EXIT
+IMAGE="$(build_image "$PLATFORM" debian:bookworm)"
 
-STAGE="$(mktemp -d /tmp/build-qtwayland.XXXXXX)"
-trap 'rm -rf "$STAGE"' EXIT
+STAGE="$(build_tmp -d build-qtwayland)"
 cp "$PATCH" "$STAGE/engine.patch"
 
 # debian:bookworm for a glibc and libstdc++ older than the rootfs's, as for the
 # shims.
-docker run --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -e MACHINE="$MACHINE" -v "$STAGE:/out" \
+# shellcheck disable=SC2016
+build_docker_run qtwayland --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -e MACHINE="$MACHINE" -v "$STAGE:/out" \
     ${CHECK_DIR:+-v "$CHECK_DIR:/engine-qt:ro"} \
-    debian:bookworm bash -euo pipefail -c '
+    "$IMAGE" bash -euo pipefail -c '
+        trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /out 2>/dev/null || true" EXIT
         uname -m | grep -qxE "$MACHINE" || {
             echo "ERROR: builder is $(uname -m), expected $MACHINE." >&2; exit 1; }
         export DEBIAN_FRONTEND=noninteractive
@@ -188,7 +193,7 @@ docker run --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -e MACHINE="$MACHINE"
 
 [ -s "$STAGE/result/libQt6WaylandClient.so.$QT_VER" ] || {
     echo "ERROR: the build produced no libQt6WaylandClient." >&2; exit 1; }
-rm -rf "$OUT"
-mv "$STAGE/result" "$OUT"
+# Another build may have filled the cache meanwhile; a complete one is kept.
+build_publish_dir "$STAGE/result" "$OUT" "$FORCE" "libQt6WaylandClient.so.$QT_VER"
 echo ""
 echo "Built: $OUT"

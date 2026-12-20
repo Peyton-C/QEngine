@@ -2,12 +2,15 @@
 # get_kernel.sh — builds a distribution kernel and initrd for booting this
 # project's targets under QEMU, with the modules it actually needs bundled in.
 #
-# Usage: get_kernel.sh --arch <arm64|armhf> [--distro <ubuntu|debian>]
+# Usage: get_kernel.sh --arch <arm64|armhf> [--distro <ubuntu|debian>] [--if-missing]
 #   arm64 boots the RK3588 targets (RANE SYSTEM ONE / RMZ2), armhf the RK3288 ones
 #   (Akai MPC, and the armv7 Engine OS devices).
 #   Writes vmlinuz-generic-<arch> and initrd-generic-<arch> to the repo's build/,
 #   and vmlinuz-generic-<arch>.info beside them saying which kernel that is.
 #   Requires Docker.
+#
+#   --if-missing builds only when the pair is not there yet, as new_instance.sh
+#   asks: two builds that both find it missing build it once.
 #
 #   --distro picks whose kernel: ubuntu (26.04, the default) or debian (trixie).
 #   Both write the same two files, since instances reference those shared paths;
@@ -35,15 +38,19 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=build_job.sh
+. "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
 OUT_DIR="$REPO_ROOT/build"
 mkdir -p "$OUT_DIR"
 
 ARCH=""
 DISTRO="ubuntu"
+IF_MISSING=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --arch) ARCH="$2"; shift 2 ;;
         --distro) DISTRO="$2"; shift 2 ;;
+        --if-missing) IF_MISSING=1; shift ;;
         *) echo "ERROR: unrecognized argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -159,8 +166,19 @@ MODULES+=("${EXTRA_MODULES[@]+"${EXTRA_MODULES[@]}"}")
 # Ubuntu's own copy lacks the qengine-ac50 model added there.
 ON_DEMAND_MODULES=(snd_dummy)
 
-INNER_SCRIPT="$(mktemp /tmp/qengine-get-kernel-inner.XXXXXX)"
-trap 'rm -f "$INNER_SCRIPT"' EXIT
+# One build of an architecture's kernel at a time, whoever runs it: every
+# instance of the architecture boots these two files. A second build waits here,
+# and with --if-missing finds the first one's result and stops.
+exec 8>>"$OUT_DIR/.kernel-$ARCH.lock"
+python3 -I -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX)'
+if [ "$IF_MISSING" = 1 ] && [ -s "$OUT_DIR/$VMLINUZ" ] && [ -s "$OUT_DIR/$INITRD" ]; then
+    echo "--- $VMLINUZ and $INITRD are there, keeping them ---"
+    exit 0
+fi
+
+build_job_init
+trap 'build_job_finish $?' EXIT
+INNER_SCRIPT="$(build_tmp qengine-get-kernel-inner)"
 
 # Written to a real file and mounted in, not piped via stdin
 # (`docker run ... bash -s <<EOF`) — that pattern silently swallows the
@@ -353,7 +371,9 @@ if [ -n "\$MISSING" ]; then
     echo "WARNING: these modules didn't make it into the built initrd:\$MISSING" >&2
 fi
 
-cp /tmp/$INITRD /out/$INITRD
+# Written under other names and renamed over the real ones at the end, so a
+# build stopped partway never leaves a truncated kernel another build would take.
+cp /tmp/$INITRD /out/.$INITRD.part
 cp /boot/vmlinuz-"\$KVER" /tmp/$VMLINUZ
 
 # QEMU's -kernel wants a plain arm64 Image, which carries "ARMd" at offset 56.
@@ -397,34 +417,41 @@ if data[56:60] != b"ARMd":
 open(path, "wb").write(data)
 PYEOF_INNER
 fi
-cp /tmp/$VMLINUZ /out/$VMLINUZ
-chmod 644 /out/$VMLINUZ /out/$INITRD
+cp /tmp/$VMLINUZ /out/.$VMLINUZ.part
+chmod 644 /out/.$VMLINUZ.part /out/.$INITRD.part
 
 # Which kernel these two files are. Both distributions write the same names, and
 # what a guest can be given depends on which it is: KERNEL_HDA says whether this
 # kernel can drive QEMU's ich9-intel-hda.
 if find /tmp/verify -name 'snd-hda-intel.ko*' | grep -q .; then HDA=1; else HDA=0; fi
-cat > /out/$VMLINUZ.info <<EOF
+cat > /out/.$VMLINUZ.info.part <<EOF
 KERNEL_DISTRO=$DISTRO
 KERNEL_IMAGE=$IMAGE
 KERNEL_VERSION=\$KVER
 KERNEL_HDA=\$HDA
 EOF
-if [ ! -s /out/$INITRD ] || [ ! -s /out/$VMLINUZ ]; then
+if [ ! -s /out/.$INITRD.part ] || [ ! -s /out/.$VMLINUZ.part ]; then
     echo "ERROR: output file(s) missing or empty" >&2
     exit 1
 fi
+# The old kernel goes first and the new one comes last, so a build stopped
+# between the renames leaves no kernel, which the next build rebuilds, rather
+# than an old kernel beside a new initrd.
+rm -f /out/$VMLINUZ
+mv -f /out/.$VMLINUZ.info.part /out/$VMLINUZ.info
+mv -f /out/.$INITRD.part /out/$INITRD
+mv -f /out/.$VMLINUZ.part /out/$VMLINUZ
 echo "--- done: kernel \$KVER ---"
 DOCKER_SCRIPT
 
 # `docker run --platform` does not re-pull: if the tag is already cached for a
 # different architecture Docker reuses that image, so the platform actually used
-# depends on pull order. The comment above pins intent; this pull makes it true.
-docker pull -q --platform "$DOCKER_PLATFORM" "$IMAGE" >/dev/null
-docker run --rm --platform "$DOCKER_PLATFORM" \
+# depends on pull order. build_image pulls for the platform and pins the result.
+IMAGE_ID="$(build_image "$DOCKER_PLATFORM" "$IMAGE")"
+build_docker_run kernel --rm --platform "$DOCKER_PLATFORM" \
     -v "$OUT_DIR:/out" \
     -v "$INNER_SCRIPT:/inner.sh:ro" \
-    "$IMAGE" bash /inner.sh
+    "$IMAGE_ID" bash /inner.sh
 
 if [ ! -s "$OUT_DIR/$INITRD" ] || [ ! -s "$OUT_DIR/$VMLINUZ" ]; then
     echo "FAILED: expected output files are missing from $OUT_DIR" >&2

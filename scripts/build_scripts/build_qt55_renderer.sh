@@ -14,6 +14,10 @@ STAGE="${1:?stage directory required}"
 STAGE="$(cd "$STAGE" && pwd)"
 CACHE="$REPO_ROOT/build/qt55-renderer-armhf"
 mkdir -p "$CACHE"
+# shellcheck source=build_job.sh
+. "$SCRIPT_DIR/build_job.sh"
+build_job_init
+trap 'build_job_finish $?' EXIT
 
 # Include the shim, adaptation and target ABI in the cache identity. --force on
 # an instance still rebuilds anything affected by a source or firmware change.
@@ -39,23 +43,27 @@ if [ ! -s "$OUT/libsoftwarecontext.so" ] || [ ! -s "$OUT/qt55vnc.so" ]; then
         arm64|aarch64) PLATFORM=linux/arm64 ;;
         *) PLATFORM=linux/amd64 ;;
     esac
-    docker pull -q --platform "$PLATFORM" debian:bookworm >/dev/null
-    docker run --rm -i --platform "$PLATFORM" -e FINGERPRINT="$FINGERPRINT" \
+    IMAGE="$(build_image "$PLATFORM" debian:bookworm)"
+    # shellcheck disable=SC2016
+    build_docker_run qt55-renderer --rm -i --platform "$PLATFORM" -e FINGERPRINT="$FINGERPRINT" \
         -v "$STAGE:/stage:ro" -v "$CACHE:/cache" \
         -v "$SCRIPT_DIR:/scripts:ro" -v "$REPO_ROOT/shims:/shims:ro" \
-        debian:bookworm bash -euo pipefail <<'BUILD'
+        "$IMAGE" bash -euo pipefail <<'BUILD'
+trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /cache/sources /cache/$FINGERPRINT 2>/dev/null || true" EXIT
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
 apt-get install -y -qq --no-install-recommends g++ g++-arm-linux-gnueabihf make \
     qtbase5-dev libgles2-mesa-dev python3 curl ca-certificates xz-utils patch >/dev/null 2>&1
 mkdir -p /cache/sources
 cd /cache/sources
+# Each container downloads under a name of its own, so two builds fetching at
+# once never rename or remove each other's partial file.
 fetch() {
     local file="$1" digest="$2" url="$3"
     if ! printf '%s  %s\n' "$digest" "$file" | sha256sum -c - >/dev/null 2>&1; then
-        curl -fL --retry 2 "$url" -o "$file.part"
-        printf '%s  %s\n' "$digest" "$file.part" | sha256sum -c -
-        mv "$file.part" "$file"
+        curl -fL --retry 2 "$url" -o "$file.part.$HOSTNAME"
+        printf '%s  %s\n' "$digest" "$file.part.$HOSTNAME" | sha256sum -c -
+        mv "$file.part.$HOSTNAME" "$file"
     fi
 }
 fetch qtbase-5.5.1.tar.xz dfa4e8a4d7e4c6b69285e7e8833eeecd819987e1bdbe5baa6b6facd4420de916 \
@@ -63,7 +71,8 @@ fetch qtbase-5.5.1.tar.xz dfa4e8a4d7e4c6b69285e7e8833eeecd819987e1bdbe5baa6b6fac
 fetch render2d-5.7.1.tar.xz 831913488bb887993ae8701e5966f53875667a774c0230fc5dc39d6077828c7f \
     https://download.qt.io/archive/qt/5.7/5.7.1/submodules/qtdeclarative-render2d-opensource-src-5.7.1.tar.xz
 work="$(mktemp -d /tmp/qengine-qt55.XXXXXX)"
-trap 'rm -rf "$work"' EXIT
+# Added to the trap above rather than replacing it.
+trap "rm -rf $work; chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /cache/sources /cache/$FINGERPRINT 2>/dev/null || true" EXIT
 cd "$work"
 tar -xf /cache/sources/qtbase-5.5.1.tar.xz
 tar -xf /cache/sources/render2d-5.7.1.tar.xz
@@ -130,8 +139,19 @@ arm-linux-gnueabihf-g++ -shared -nostdlib -Wl,-z,defs -o libsoftwarecontext.so \
 arm-linux-gnueabihf-g++ "${flags[@]}" -Wall -Wextra -c /shims/rk3288/qt55vnc/qt55vnc.cpp -o qt55vnc.o
 arm-linux-gnueabihf-g++ -shared -nostdlib -Wl,-z,defs -o qt55vnc.so "$crtbegin" qt55vnc.o \
     "${libs[@]}" /stage/legacy/lib/libdl.so /stage/legacy/lib/libpthread.so -lgcc "$crtend"
-mkdir -p "/cache/$FINGERPRINT"
-cp libsoftwarecontext.so qt55vnc.so "/cache/$FINGERPRINT/"
+# Filled beside the cache entry and renamed into place, so another build checking
+# for the two files never finds one half written. One another build finished
+# meanwhile is kept, as it may be copying from it; an incomplete one is set aside
+# before it goes.
+mkdir -p "/cache/.$FINGERPRINT.$HOSTNAME"
+cp libsoftwarecontext.so qt55vnc.so "/cache/.$FINGERPRINT.$HOSTNAME/"
+if [ -s "/cache/$FINGERPRINT/libsoftwarecontext.so" ] && [ -s "/cache/$FINGERPRINT/qt55vnc.so" ]; then
+    rm -rf "/cache/.$FINGERPRINT.$HOSTNAME"
+else
+    [ ! -e "/cache/$FINGERPRINT" ] || mv "/cache/$FINGERPRINT" "/cache/.$FINGERPRINT.old.$HOSTNAME"
+    mv "/cache/.$FINGERPRINT.$HOSTNAME" "/cache/$FINGERPRINT"
+    rm -rf "/cache/.$FINGERPRINT.old.$HOSTNAME"
+fi
 BUILD
 fi
 cp "$OUT/libsoftwarecontext.so" "$OUT/qt55vnc.so" "$STAGE/legacy/"

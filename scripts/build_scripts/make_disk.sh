@@ -94,18 +94,18 @@ mkdir -p "$OUT_DIR"
 # regardless of the platform they were pulled for: once something has pulled
 # debian:bookworm-slim for arm64, a bare `docker run` reuses that and runs the
 # whole thing emulated for no reason.
-case "$(uname -m)" in
-    x86_64|amd64)   HOST_PLATFORM="linux/amd64" ;;
-    aarch64|arm64)  HOST_PLATFORM="linux/arm64" ;;
-    *)              HOST_PLATFORM="" ;;
-esac
+# shellcheck source=build_job.sh
+. "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
+build_job_init
+trap 'build_job_finish $?' EXIT
+HOST_PLATFORM="$(build_host_platform)"
 
 if [ "$FAMILY" = internal-sd ]; then
     # mke2fs writes into a plain file and needs no loop device, so the host's own
     # e2fsprogs does, the keg-only brew one on macOS as new_instance.sh finds it.
     MKE2FS="$(command -v mke2fs || echo /opt/homebrew/opt/e2fsprogs/sbin/mke2fs)"
     [ -x "$MKE2FS" ] || { echo "ERROR: mke2fs is required (package e2fsprogs)." >&2; exit 1; }
-    _root="$(mktemp -d)"
+    _root="$(build_tmp -d sdcard-root)"
     mkdir "$_root/bfd"
     rm -f "$OUT_PATH"
     "$MKE2FS" -q -t ext4 -U "$FS_UUID" -L internal-sd -d "$_root" "$OUT_PATH" 8G
@@ -147,8 +147,7 @@ mke2fs -q -t ext4 -L content -d /tmp/content -E offset=$((_start * 512)) "$IMG" 
 '
 fi
 
-INNER_SCRIPT="$(mktemp /tmp/make-disk-inner.XXXXXX)"
-trap 'rm -f "$INNER_SCRIPT"' EXIT
+INNER_SCRIPT="$(build_tmp make-disk-inner)"
 
 # Written to a real file and mounted in, not piped via stdin — the other
 # scripts in this directory found that pattern silently swallows the
@@ -191,12 +190,13 @@ DOCKER_SCRIPT
 
 echo "Building $OUT_PATH ..."
 
-docker run --rm \
+IMAGE="$(build_image "$HOST_PLATFORM" debian:bookworm-slim)"
+build_docker_run make-disk --rm \
     ${HOST_PLATFORM:+--platform "$HOST_PLATFORM"} \
     -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
     -v "$OUT_DIR:/out" \
     -v "$INNER_SCRIPT:/inner.sh:ro" \
-    debian:bookworm-slim bash /inner.sh
+    "$IMAGE" bash /inner.sh
 
 if [ ! -s "$OUT_PATH" ]; then
     echo "FAILED: expected output file is missing from $OUT_PATH — see output above for where the container script stopped." >&2

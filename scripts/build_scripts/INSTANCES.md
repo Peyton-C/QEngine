@@ -22,7 +22,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 | `--force` | Rebuilds the rootfs while keeping writable disks |
 | `--binwalk` | Uses unverified extraction for this invocation |
 
-Use a new name for another device or firmware version. Build one architecture at a time.
+Use a new name for another device or firmware version. Builds of different instances can run at once; see [Isolation](../../docs/BUILDING.md#isolation).
 
 ## Run
 ```sh
@@ -111,7 +111,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 
 QEngine keeps the recorded product-code and MONTERO choices unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
 
-Every creation run rewrites `instance.env`, even when it reuses a completed rootfs. Save custom ports, display settings and other overrides before running it, then reapply them. Without `--force`, changed firmware or build options do not replace an existing completed rootfs. Failed rootfs builds lack `.rootfs.complete` and are rebuilt on the next attempt.
+Every creation run rewrites `instance.env`, even when it reuses a completed rootfs. Save custom ports, display settings and other overrides before running it, then reapply them. Without `--force`, changed firmware or build options do not replace an existing completed rootfs. A build that fails or is cancelled leaves the instance as it was, unless it stopped while replacing files, which `.build` marks; rerun it.
 
 ## Files
 | Path | Contents |
@@ -123,11 +123,13 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 | `build/instances/<name>/content.img` | Core Drum Module's content partition |
 | `build/instances/<name>/instance.env` | Instance configuration |
 | `build/instances/<name>/.rootfs.complete` | Successful rootfs-build marker |
+| `build/instances/<name>/.build` | ID of a build that stopped while replacing files |
+| `build/builds/<ID>/` | A build's record, log and, after a failure, its files |
 | `build/vmlinuz-generic-<arch>`, `build/initrd-generic-<arch>` | Kernel and initrd shared by architecture |
 
 Back up writable disks before resetting guest state. With the guest stopped, removing its data or SD image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
 
 ## Stopping
-Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. A session started with [`qengine start`](../../docs/CLI.md#sessions) stops with `qengine stop`. Never run two guests against the same disks. The launcher takes an instance lock when `flock` is available; otherwise QEMU's image locking is the remaining guard.
+Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. A session started with [`qengine start`](../../docs/CLI.md#sessions) stops with `qengine stop`. Never run two guests against the same disks. The launcher takes an instance lock with `flock`, or through Python where there is no `flock` command, as on macOS; without either, QEMU's image locking is the remaining guard. `new_instance.sh` and `qengine` take the same lock. The launcher refuses an instance holding `.build`.
 
 For feature support, use the [device tables](../../README.md). Target-specific instructions live in [arm64 Engine](BUILD_ARM64.md), [armv7 Engine](BUILD_ARMV7_ENGINE.md), [MPC](BUILD_MPC.md), [MPC Sample](BUILD_MPC_SAMPLE.md), [Alesis](BUILD_ALESIS.md) and [HeadRush](BUILD_HEADRUSH.md).

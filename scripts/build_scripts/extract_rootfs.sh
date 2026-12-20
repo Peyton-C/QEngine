@@ -81,7 +81,8 @@ _extract_rootfs_binwalk() {
     command -v binwalk >/dev/null 2>&1 || {
         echo "ERROR: BINWALK=1 was given but 'binwalk' is not on PATH." >&2
         return 1; }
-    _scratch="$(mktemp -d /tmp/qengine-extract.XXXXXX)"
+    # In the build's own directory when there is a build; see build_job.sh.
+    _scratch="$(mktemp -d "${QENGINE_BUILD_DIR:-/tmp}/${QENGINE_BUILD_DIR:+work/}qengine-extract.XXXXXX")"
 
     echo "--- extracting $1 with binwalk (this scans the whole image, ~10s+) ---"
     if ! binwalk -e -C "$_scratch" "$1"; then

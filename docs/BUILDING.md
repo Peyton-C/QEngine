@@ -18,8 +18,6 @@ Run commands from the repository root. Start Docker before building; the builder
 export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 ```
 
-Build one architecture at a time. The builders reuse Docker image tags across architectures, so concurrent arm64 and armv7 builds can select the wrong cached image.
-
 ## Instance
 Point `--firmware` at an update image, a zipped image, a Mac updater zip or a Windows updater executable. QEngine detects the family and architecture from the extracted rootfs.
 
@@ -42,9 +40,25 @@ The launcher prints the serial, SSH and VNC connection details. Log in as `root`
 | `--force` | Rebuilds the rootfs and keeps the writable disks |
 | `--binwalk` | Uses unverified binwalk extraction for this invocation |
 
-Use a new instance name for another device or firmware version. Use `--force` to apply changed shims, firmware or build options to an existing instance. Without it, QEngine keeps a completed rootfs. Stop that instance before rebuilding it.
+Use a new instance name for another device or firmware version. Use `--force` to apply changed shims, firmware or build options to an existing instance. Without it, QEngine keeps a completed rootfs. `new_instance.sh` refuses an instance that a session, `run_instance.sh` or another build is using. A `--force` rebuild needs room for a second rootfs until it replaces the first.
 
 `new_instance.sh` rewrites `instance.env` when it runs. It carries forward recorded product-code and MONTERO choices, but custom launch settings should be saved and reapplied after a rebuild. Pass `--size` again when rebuilding a non-default image size.
+
+## Isolation
+Builds of different instances can run at once, on any mix of architectures, and one can be cancelled without touching the others. Each run of `new_instance.sh` is a build job with an ID and a directory, `build/builds/<ID>`. Everything the build makes goes under the job's `work/`: extracted firmware, compiled shims, staging and the rootfs itself. No builder writes into `shims/` or a fixed path under `/tmp`. Every container is named `qengine-<ID>-<step>.<suffix>` and labelled `org.qengine.build=<ID>`, and runs from an image pinned by ID as the build pulls it. The scripts record the build's phases, images, containers, and the privileged container's loop device and mount in the job's `events.jsonl` as they make them.
+
+`new_instance.sh` holds the instance's `.run.lock` for the whole build, the lock `qengine` sessions and `run_instance.sh` take. It moves the rootfs and any new disk into the instance only once they pass its checks, then replaces `instance.env`, so until the end the instance stays as it was. An instance holding `.build` was interrupted while its files were being replaced: `run_instance.sh` refuses it, and the next run of `new_instance.sh` builds it with the settings recorded in `.build`, those of the rootfs already moved in.
+
+Interrupt `new_instance.sh`, with Ctrl-C or SIGTERM, and it kills its own processes, removes its own containers and detaches its own loop devices, then runs `cancel_build.sh` to check that nothing of it is left. A loop device is detached only while it still belongs to that build's image and was never set to free itself; one the kernel frees with its mount is left to the kernel, since its number may be another build's a moment later. A build that succeeds or is cancelled cleanly removes its directory. One that fails keeps it, with every file it made, for a look; delete it when done. If a build was killed outright, `scripts/build_scripts/cancel_build.sh build/builds/<ID>` removes what it left.
+
+| Path in `build/builds/<ID>` | Holds |
+| --- | --- |
+| `events.jsonl` | Phases, pinned images, containers, loop devices and mounts, one JSON object a line |
+| `containers/` | The ID of each container, written by Docker as it starts |
+| `work/` | Everything the build makes before it moves into the instance |
+| `build.json`, `build.log` | The record and log of a build run by [qengine build](CLI.md#builds) |
+
+The caches in `build/` are shared: the virgl and Mali Mesa builds, the Qt plugins and the kernels. Two builds that fill the same cache at once both build it and the first to finish is kept. Two builds that need the same missing kernel take turns.
 
 ## Targets
 | Family | Architecture | Guide |
@@ -77,7 +91,7 @@ The builder grows the raw image with `qemu-img`, checks the filesystem with `e2f
 
 Shared steps live in [rootfs_steps/](../scripts/build_scripts/rootfs_steps/). Builders source them inside the privileged container; they are safe to apply again to the same image. See [Identity](engine/IDENTITY.md), [Display and input](engine/DISPLAY.md) and [Audio and MIDI](engine/AUDIO_MIDI.md) for Engine's shim mechanisms.
 
-`new_instance.sh` writes `.rootfs.complete` only after the rootfs builder succeeds. If a build fails, rerun the same command; an image without that marker is rebuilt. Later failures, such as kernel preparation, can reuse the completed rootfs.
+`new_instance.sh` writes `.rootfs.complete` when it moves a finished rootfs into the instance. If a build fails, rerun the same command; an image without that marker is rebuilt. The rootfs and disks move in before the kernel is prepared, so a kernel failure leaves a completed rootfs the next run keeps.
 
 ## Toolchain
 Build userspace tools for the guest's architecture and against a glibc no newer than the guest's. The contemporary shim builders use Debian bookworm; legacy Engine shims link against the extracted firmware's own libraries. Qt-linked plugins also need matching Qt headers and libraries. Follow the target builder rather than copying libraries from the host.
@@ -145,7 +159,7 @@ For JP22, `new_instance.sh` records `GPU_MAX_OUTPUTS=3` in `instance.env`, from 
 ## Changes
 Use `new_instance.sh --force` to rebuild after editing a shim or builder. For manual image work, stop the guest before using `debugfs` or other filesystem tools. To install a diagnostic file while the guest runs, transfer it through the guest instead; [Remote access](REMOTE_ACCESS.md) covers that workflow. Remount `/` writable if the destination requires it.
 
-Direct rootfs builders accept `--firmware`, `--out`, `--size` and `--force`, but do not assemble a complete instance. Their default output is the shared `build/rootfs_out.img`. Use explicit output paths and prepare the matching kernel and data disk if you run them by hand.
+Direct rootfs builders accept `--firmware`, `--out`, `--size` and `--force`, but do not assemble a complete instance. Their default output is the shared `build/rootfs_out.img`. Use explicit output paths and prepare the matching kernel and data disk if you run them by hand. Run on their own, they keep their work in `/tmp/qengine-build-<ID>`, removed when they succeed.
 
 After booting, check the application itself, then the input or playback behavior you changed. A serial login or rendered frame does not establish those features. Record the architecture, product code, firmware version and interaction tried.
 

@@ -330,8 +330,9 @@ fn settings_report_their_source() {
         l["qemu"]["cpu"],
         serde_json::json!({ "value": "cortex-a72", "source": "instance" })
     );
-    assert_ne!(
-        l["qemu"]["accel"]["value"], "tcg",
+    // On x86_64 the host default matches the fixture's unexported ACCEL=tcg.
+    assert_eq!(
+        l["qemu"]["accel"]["source"], "derived",
         "plain ACCEL in instance.env never reaches the launcher"
     );
     let ignored: Vec<(&str, &str)> = l["ignored"]
@@ -591,7 +592,12 @@ fn local_instances_match_the_launcher() {
         if src.join(".rootfs.complete").exists() {
             std::fs::write(dir.join(".rootfs.complete"), b"").unwrap();
         }
-        let e = env(&[("FAKE_QEMU_REAL", bin)]);
+        // The stub heads PATH in the scratch checkout. A bare name would make
+        // it exec itself again for every QEMU help query.
+        let real_bin = qengine_core::host::which(bin, std::env::var_os("PATH").as_ref())
+            .unwrap_or_else(|| panic!("{name}: cannot find {bin} on the host"));
+        let real_bin = std::path::absolute(real_bin).unwrap();
+        let e = env(&[("FAKE_QEMU_REAL", real_bin.to_str().unwrap())]);
         let argv = root
             .run_launcher(name, &[], &e)
             .unwrap_or_else(|o| panic!("{name}: launcher failed: {o}"));

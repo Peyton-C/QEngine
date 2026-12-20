@@ -229,7 +229,31 @@ pub fn print(env: &Envelope) {
             "lost {}, removed {}, expired reservations {}",
             r["lost"], r["removed"], r["expired_reservations"]
         ),
-        "session.supervise" => {}
+        "session.supervise" | "build.supervise" => {}
+        "build.start" => println!("{}", s(&r["id"])),
+        "build.inspect" | "build.wait" | "build.cancel" => build(r),
+        "build.list" => {
+            for b in r["builds"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<10} {:<10} {:<17} {:<24} {}",
+                    s(&b["id"]),
+                    s(&b["observed"]["effective_state"]),
+                    s(&b["observed"]["phase"]),
+                    s(&b["instance"]),
+                    s(&b["created_at"])
+                );
+            }
+        }
+        "build.prune" => {
+            for (label, key) in [("lost", "lost"), ("removed", "removed"), ("unmanaged", "unmanaged")] {
+                for id in r[key].as_array().into_iter().flatten() {
+                    println!("{label:<9} {}", s(id));
+                }
+            }
+            for k in r["kept"].as_array().into_iter().flatten() {
+                println!("kept      {} ({})", s(&k["id"]), s(&k["reason"]));
+            }
+        }
         _ => println!("{}", serde_json::to_string_pretty(r).unwrap()),
     }
 }
@@ -408,6 +432,59 @@ fn session(r: &Value) {
             "stopped   {} in {} ms",
             steps.join(", "),
             st.get("elapsed_ms").map(s).unwrap_or_default()
+        );
+    }
+}
+
+fn build(r: &Value) {
+    let o = &r["observed"];
+    println!(
+        "build     {} {} (phase {})",
+        s(&r["id"]),
+        s(&o["effective_state"]),
+        s(&o["phase"])
+    );
+    println!("instance  {}", s(&r["instance"]));
+    println!("firmware  {}", s(&r["request"]["firmware"]));
+    println!("started   {}", s(&r["created_at"]));
+    println!("log       {}", s(&r["paths"]["log"]));
+    if let Some(f) = r["failure"].as_object() {
+        println!("failure   {}: {}", s(&f["code"]), s(&f["message"]));
+    }
+    let c = &r["cleanup"];
+    if !c.is_null() {
+        let count = |k: &str| c[k].as_array().map(|a| a.len()).unwrap_or(0);
+        println!(
+            "cleanup   {}: {} containers removed, {} left; {} loop devices detached, {} left",
+            if c["ok"] == true { "nothing left" } else { "INCOMPLETE" },
+            count("containers_removed"),
+            count("containers_left"),
+            count("loops_detached"),
+            count("loops_left")
+        );
+    }
+    let res = &o["resources"];
+    for c in res["containers"].as_array().into_iter().flatten() {
+        println!(
+            "container {} {}",
+            s(&c["name"]),
+            if c["released"] == true {
+                "exited"
+            } else {
+                "not recorded as exited"
+            }
+        );
+    }
+    for l in res["loops"].as_array().into_iter().flatten() {
+        println!(
+            "loop      {} {} {}",
+            s(&l["device"]),
+            s(&l["backing"]),
+            if l["released"] == true {
+                "released"
+            } else {
+                "not recorded as released"
+            }
         );
     }
 }

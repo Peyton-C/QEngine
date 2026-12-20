@@ -1,5 +1,5 @@
 # CLI
-`qengine` inspects products, firmware and instances, and runs instances as detached sessions. It reads the same registry and `instance.env` the shell scripts do and starts QEMU through `run_instance.sh`, so the scripts stay the only QEMU command line. It needs Rust to build and nothing else at run time: no Python, SDL or GStreamer.
+`qengine` inspects products, firmware and instances, builds instances and runs them as detached sessions. It reads the same registry and `instance.env` the shell scripts do, builds through `new_instance.sh` and starts QEMU through `run_instance.sh`, so the scripts stay the only place a rootfs is assembled and the only QEMU command line. It needs Rust to build. Inspection and sessions need nothing else at run time: no Python, SDL or GStreamer. `build` needs what `new_instance.sh` needs, Docker and Python 3 among it; see [Build](BUILDING.md#requirements).
 
 ## Build
 ```sh
@@ -27,6 +27,11 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 | `collect ID --out DIR` | Copies the session's diagnostics into a directory |
 | `stop ID` | Powers the guest off, then quits QEMU if it does not; safe to repeat |
 | `session prune [--remove]` | Marks sessions whose processes are gone as lost, removes expired reservations, and with `--remove` deletes finished ones |
+| `build NAME --firmware PATH` | Builds or rebuilds an instance with `new_instance.sh` as a detached job and prints its ID |
+| `build list`, `build inspect ID` | Builds on this host, with each one's phase, containers, loop devices and log |
+| `build wait ID` | Waits for a build to end; the exit code follows its outcome |
+| `build cancel ID` | Cancels a build and checks that nothing of it is left; safe to repeat |
+| `build prune [--remove]` | Settles builds whose processes are gone, and with `--remove` deletes finished ones |
 
 `inspect` takes `--display`, `--gl` and `--no-gl` as the launcher does. It resolves from the current shell's environment, since `run_instance.sh` would; `--ignore-env` resolves as if from a clean one. `--require-ready` fails unless the instance can launch here.
 
@@ -53,7 +58,7 @@ It follows the launcher's rules for what reaches QEMU. A plain `MEM=2048` in `in
 Inspect runs QEMU's help queries to learn whether it serves virgl and which sound devices it has, as the launcher does. It does not run a QEMU binary that `instance.env` itself chooses through `QEMU_BIN` or `BUILD_DIR`; those answers are reported as unprobed. `--no-host-probe` skips the queries altogether.
 
 ## Sessions
-`start` takes the instance's `.run.lock`, the lock `run_instance.sh` takes on Linux, on macOS as well, and QEMU holds it until it exits. A second start of the same instance fails with `conflict` and names the running session. A start that cannot work, a missing disk, an unknown display mode or a required accelerator this host lacks, fails before anything is created or locked. So does a shell with `QEMU_EXTRA_ARGS` set, since those arguments could add a listener or a process the session cannot follow.
+`start` takes the instance's `.run.lock`, the lock `run_instance.sh` and builds take, and QEMU holds it until it exits. A second start of the same instance fails with `conflict` and names the running session. A start that cannot work, a missing disk, an unknown display mode or a required accelerator this host lacks, fails before anything is created or locked. So does a shell with `QEMU_EXTRA_ARGS` set, since those arguments could add a listener or a process the session cannot follow.
 
 Every session listener is private. The SSH forward, QEMU VNC and any `--forward` bind to 127.0.0.1; QMP and the serial console are unix sockets in a directory only you can enter, under `$XDG_RUNTIME_DIR/qengine` or `/tmp/qengine-UID`. Records, logs and the serial log stay in `build/sessions/ID` after QEMU exits, or under `QENGINE_STATE_DIR`.
 
@@ -69,6 +74,22 @@ Every session listener is private. The SSH forward, QEMU VNC and any `--forward`
 | `--lease 15m` | Stops the VM that long after start, with or without a client |
 
 The session record holds the resolved launch, the architecture, product and firmware, and the accelerator QEMU actually used. A later client finds the session by ID and talks to QMP directly, so the starting terminal can close. Processes are recorded by PID and start time, and `stop` never signals a PID that now belongs to something else.
+
+## Builds
+`build` runs `new_instance.sh` with the options it would take by hand, `--device`, `--size`, `--product-code`, `--audio-card-name`, `--montero`, `--no-montero`, `--binwalk` and `--force`, under a supervisor in its own process session, as `start` runs `run_instance.sh`. It takes the instance's `.run.lock` first and passes it down, so a build of an instance that a session or another build is using fails with `conflict` and names it, and a session cannot start on an instance while it builds. A firmware path that is not a file is refused before anything is created. `build` returns once `new_instance.sh` runs and prints the build's ID; `--wait` waits for the outcome instead.
+
+The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside the build's own files, described in [Isolation](BUILDING.md#isolation). `build inspect` adds what the scripts recorded as they went: the phase, every container with its Docker ID, the pinned images, the privileged container's loop device and mount, and whether each has been released.
+
+`build cancel` sends `new_instance.sh` SIGTERM, and it removes its own containers and loop devices and nothing else's. Once it has exited, after any build, the supervisor runs `cancel_build.sh` again and records the result as `cleanup`; `cancel` fails with `cleanup_incomplete` if anything of the build is left. A new instance the build created is removed if the build put nothing in it. An existing one keeps its files unless the build had begun replacing them, and then `inspect` reports it incomplete with `build_unfinished`, `run_instance.sh` refuses it, and the next build uses the settings the replaced rootfs was built with. If the supervisor has died, `cancel` and `prune` clean up themselves, killing only a builder that is still the recorded process.
+
+| Outcome | `build wait` status | Code |
+| --- | --- | --- |
+| Succeeded | `ok` | |
+| Failed | `guest_failure` | `build_failed`, with the log's last error as the message |
+| Cancelled | `cancelled` | `build_cancelled` |
+| Lost | `internal_error` | `build_lost` |
+
+A failed build keeps its workspace for a look. `build prune --remove` deletes it with the record, but never a build whose cleanup still finds something of it attached.
 
 ## Reservations and leases
 `reserve` gives a caller a session ID before launch, so a test that is interrupted mid-start can still find, collect from and stop what it started. A reservation locks nothing and expires unused after `--ttl`, ten minutes by default; `start --session ID` takes it up. `stop` works on a reservation too, and a start after that is refused with `session_stopped`.
@@ -140,4 +161,4 @@ uv run --project python python python/examples/first_slice.py api-boot-jp24 --ac
 Paths must be absolute, without commas or whitespace.
 
 ## Tests
-`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, engine.service, a journal and a display, so nothing boots. The stand-in recognises qengine's probes by their shape, so only a real boot checks the scripts the guest runs. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.
+`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, engine.service, a journal and a display, so nothing boots. Build tests run a stand-in `new_instance.sh` with the real `build_job.sh` and `cancel_build.sh` against a fake `docker` that runs containers as host processes and keeps a loop-device table, so nothing is built. The stand-in recognises qengine's probes by their shape, so only a real boot checks the scripts the guest runs. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.

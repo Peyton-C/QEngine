@@ -285,7 +285,7 @@ pub fn rfc3339(d: Duration) -> String {
     )
 }
 
-fn hostname() -> String {
+pub(crate) fn hostname() -> String {
     let mut buf = [0u8; 256];
     // SAFETY: gethostname writes at most the buffer's length.
     let ok = unsafe { libc::gethostname(buf.as_mut_ptr() as *mut libc::c_char, buf.len()) } == 0;
@@ -458,7 +458,7 @@ impl Paths {
     }
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
     let mut f = OpenOptions::new()
         .write(true)
@@ -479,7 +479,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-fn flock(file: &File, op: i32) -> std::io::Result<()> {
+pub(crate) fn flock(file: &File, op: i32) -> std::io::Result<()> {
     // SAFETY: flock on a descriptor this File owns.
     if unsafe { libc::flock(file.as_raw_fd(), op) } == 0 {
         Ok(())
@@ -596,7 +596,7 @@ impl InstanceLock {
             Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Err(Error::conflict(
                 "instance_busy",
                 format!(
-                    "{} is locked: a session or run_instance.sh is already running it",
+                    "{} is locked: a session, a build or run_instance.sh is using it",
                     instance_dir.display()
                 ),
             )),
@@ -962,11 +962,13 @@ pub fn start(req: StartRequest) -> Result<Record> {
         // give it that moment so the refusal can name the session.
         let until = Instant::now() + Duration::from_secs(1);
         let mut active = active_for(&state, &report.directory);
-        while active.is_empty() && Instant::now() < until {
+        let mut builds = crate::build::active_for(req.repo, &report.directory);
+        while active.is_empty() && builds.is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
             active = active_for(&state, &report.directory);
+            builds = crate::build::active_for(req.repo, &report.directory);
         }
-        e.with_details(json!({ "sessions": active }))
+        e.with_details(json!({ "sessions": active, "builds": builds }))
     })?;
 
     for f in &report.launch.forwards {
@@ -1797,7 +1799,7 @@ pub fn effective_state(r: &Record) -> SessionState {
     }
 }
 
-fn age_secs(rfc3339: &str) -> u64 {
+pub(crate) fn age_secs(rfc3339: &str) -> u64 {
     // Records are written by this module, so the prefix is fixed width.
     let parse = || -> Option<u64> {
         let (y, mo, d) = (

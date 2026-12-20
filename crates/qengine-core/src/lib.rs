@@ -1,6 +1,7 @@
 //! QEngine's host-side model: the device registry, instances and how they
 //! launch. Shared by the qengine CLI and, later, the host service.
 
+pub mod build;
 pub mod collect;
 pub mod envelope;
 pub mod envfile;

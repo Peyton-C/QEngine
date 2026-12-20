@@ -4,6 +4,7 @@
 //! stdout, success or failure, and diagnostics go to stderr. Without it the same
 //! result is printed for people. The exit code follows the result's status.
 
+mod build_cmd;
 mod guest_cmd;
 mod human;
 mod session_cmd;
@@ -70,8 +71,13 @@ enum Command {
     Screenshot(guest_cmd::ScreenshotArgs),
     /// Copy a session's diagnostics into a directory.
     Collect(guest_cmd::CollectArgs),
+    /// Build an instance with new_instance.sh as a detached job, or list,
+    /// inspect, wait for, cancel and prune builds.
+    Build(build_cmd::BuildArgs),
     #[command(name = "__supervise", hide = true)]
     Supervise(session_cmd::SuperviseArgs),
+    #[command(name = "__build-supervise", hide = true)]
+    BuildSupervise(build_cmd::SuperviseArgs),
 }
 
 #[derive(Subcommand)]
@@ -300,6 +306,8 @@ fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
         Command::Health(a) => guest_cmd::health(ctx, a),
         Command::Screenshot(a) => guest_cmd::screenshot(ctx, a),
         Command::Collect(a) => guest_cmd::collect(ctx, a),
+        Command::Build(a) => build_cmd::run(ctx, a),
+        Command::BuildSupervise(a) => build_cmd::supervise(ctx, a),
     }
 }
 

@@ -128,6 +128,7 @@ pub struct InstanceReport {
 /// Launch problems that are about this host rather than the instance.
 const HOST_PROBLEMS: &[&str] = &["qemu_not_found", "qemu_not_executable", "dumpe2fs_missing"];
 const INCOMPLETE_PROBLEMS: &[&str] = &[
+    "build_unfinished",
     "image_missing",
     "kernel_missing",
     "root_uuid_unreadable",
@@ -298,6 +299,20 @@ pub fn inspect(
             message:
                 "no .rootfs.complete marker; the last rootfs build did not finish and new_instance.sh will rebuild it"
                     .into(),
+        });
+    }
+    // new_instance.sh writes .build before it replaces anything in the instance
+    // and removes it with the new instance.env, so its presence means a build
+    // stopped partway through, or is replacing files right now.
+    if let Ok(marker) = std::fs::read_to_string(dir.join(".build")) {
+        let id = marker
+            .lines()
+            .find_map(|l| l.strip_prefix("BUILD_ID="))
+            .unwrap_or("unknown")
+            .to_string();
+        problems.push(Note {
+            code: "build_unfinished",
+            message: format!("build {id} started replacing this instance's files and did not finish; build it again"),
         });
     }
     let build_info_path = dir.join("build-info.json");

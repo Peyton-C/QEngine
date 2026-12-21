@@ -44,7 +44,7 @@ build_info_ensure_draft() {
         HEALTH_PROBES="$([ "${HEALTH_PROBES:-}" = effective ] && [ "${MONTERO:-0}" = 1 ] && echo effective)" \
         MONTERO="${MONTERO:-0}" \
         MONTERO_MODS_DIR="$([ "${MONTERO:-0}" != 1 ] || echo "${MONTERO_MODS_DIR:-/root/montero/mods}")" \
-        MONTERO_MODS_ONLY="${MONTERO_MODS_ONLY:-0}" >&2
+        MONTERO_MODS_ONLY="${MONTERO_MODS_ONLY:-0}" PRELOAD_OWNER="${PRELOAD_OWNER:-qengine}" >&2
 }
 
 # build_info_display STAGE: writes STAGE/qengine-display.js and prints its path.

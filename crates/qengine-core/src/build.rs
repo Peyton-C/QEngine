@@ -92,6 +92,10 @@ pub struct BuildRequest {
     pub overlay: Option<PathBuf>,
     #[serde(default)]
     pub no_overlay: bool,
+    /// --preload-owner: qengine, or launcher for a firmware whose own launcher
+    /// sets Engine's LD_PRELOAD.
+    #[serde(default)]
+    pub preload_owner: Option<String>,
     pub binwalk: bool,
     pub force: bool,
 }
@@ -131,6 +135,10 @@ impl BuildRequest {
         }
         if self.no_overlay {
             a.push("--no-overlay".into());
+        }
+        if let Some(o) = &self.preload_owner {
+            a.push("--preload-owner".into());
+            a.push(o.clone());
         }
         if self.binwalk {
             a.push("--binwalk".into());

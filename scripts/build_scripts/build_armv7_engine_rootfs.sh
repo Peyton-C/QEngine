@@ -43,7 +43,7 @@
 #                 build, which costs this build its own container. Refused unless
 #                 the rootfs has Qt 6 and says its Engine release (detect_guest.sh).
 #   MONTERO_MODS_LIST, MONTERO_MODS_DIR, MONTERO_MODS_ONLY, OVERLAY_DIR,
-#   REQUIRE_UNINSTRUMENTED, HEALTH_PROBES  as for build_arm64_rootfs.sh.
+#   REQUIRE_UNINSTRUMENTED, HEALTH_PROBES, PRELOAD_OWNER  as for build_arm64_rootfs.sh.
 #   BINWALK       1 to extract with binwalk instead of QEngine's readers. See
 #                 extract_rootfs.sh.
 #
@@ -176,6 +176,13 @@ if "$DEBUGFS" -R 'stat /usr/JP07/JP07' "$OUT_PATH" 2>/dev/null | grep -q 'Inode:
         "$DEBUGFS" -R 'ls /usr/lib' "$OUT_PATH" 2>/dev/null |
             tr -s ' ' '\n' | grep -E '^libc-2\.([0-9]|[12][0-9]|3[0-3])\.so$' >/dev/null; }; then
     LEGACY_ENGINE=1
+fi
+# Legacy Engine runs from QEngine's own unit and launcher, and HeadRush has no Engine:
+# there is no firmware launcher to leave the preload to.
+if [ "${PRELOAD_OWNER:-qengine}" = launcher ] &&
+   { [ "$LEGACY_ENGINE" = 1 ] || ! "$DEBUGFS" -R 'stat /usr/Engine/Engine' "$OUT_PATH" 2>/dev/null | grep 'Inode:' >/dev/null; }; then
+    echo "ERROR: --preload-owner launcher needs a firmware whose own launcher starts Engine; this is Legacy Engine or not Engine." >&2
+    exit 1
 fi
 # Evil 2.7 (Pedalboard, Gigboard, MX5) and Looperboard 2.0.5 are Buildroot 2021
 # with glibc 2.32. As for
@@ -545,7 +552,8 @@ if [ "$LEGACY_ENGINE" = 1 ]; then
     write_fake_dt /mnt/rootfs "$PRODUCT_CODE" "" rk3288
     install_legacy_engine /mnt/rootfs /stage
     # Its preload is in QEngine's own unit file; nothing may change it after.
-    guard_unit_env /mnt/rootfs "$APP_UNIT"
+    # Strict whatever --preload-owner says: Legacy's launcher is QEngine's.
+    PRELOAD_OWNER=qengine guard_unit_env /mnt/rootfs "$APP_UNIT"
 else
 # Engine's control-surface firmware check; Evil has no such flag to pass.
 if [ "$APP_UNIT" = engine.service ]; then skip_firmware_update /mnt/rootfs; fi
@@ -1036,6 +1044,7 @@ build_docker_run rootfs --rm --privileged \
     -e MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" \
     -e OVERLAY="${OVERLAY_DIR:+1}" \
     -e REQUIRE_UNINSTRUMENTED="${REQUIRE_UNINSTRUMENTED:-0}" \
+    -e PRELOAD_OWNER="${PRELOAD_OWNER:-qengine}" \
     -e COLLECTOR="$COLLECTOR" \
     -e MESA_LAYOUT="$MESA_LAYOUT" \
     -e MESA_VERSION="$MESA_VERSION" \

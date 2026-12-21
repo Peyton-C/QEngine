@@ -563,3 +563,77 @@ fn a_supervisor_without_the_lock_launches_nothing() {
     assert!(!marker.exists(), "QEMU was launched without the lock");
     assert_eq!(record_of(&s, "bbbbbbbbbb")["failure"]["code"], "lock_not_held");
 }
+
+#[test]
+fn an_instance_in_use_is_not_removed() {
+    let s = S::new();
+    s.instance("rm");
+    let dir = s.root.instance_dir("rm");
+    let (code, v) = s.q(&["start", "rm", "--audio-backend", "none"]);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["instance", "remove", "rm"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (4, Some("instance_busy")), "{v}");
+    assert_eq!(v["error"]["details"]["sessions"][0], id.as_str(), "{v}");
+    assert!(dir.join("instance.env").is_file());
+    let (code, v) = s.q(&["stop", &id, "--force"]);
+    assert_eq!(code, 0, "{v}");
+
+    let (code, v) = s.q(&["instance", "remove", "rm"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["operation"], "instance.remove");
+    assert!(!dir.exists());
+    let left: Vec<_> = std::fs::read_dir(dir.parent().unwrap())
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains("rm"))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+
+    let (code, v) = s.q(&["instance", "remove", "rm"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("instance_not_found")));
+    let (code, v) = s.q(&["instance", "remove", ".."]);
+    assert_eq!((code, v["error"]["code"].as_str()), (2, Some("invalid_instance_name")));
+
+    // A link is refused, and what it points at is kept.
+    s.instance("real");
+    let real = s.root.instance_dir("real");
+    std::os::unix::fs::symlink(&real, real.with_file_name("alias")).unwrap();
+    let (code, v) = s.q(&["instance", "remove", "alias"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (2, Some("instance_not_directory")),
+        "{v}"
+    );
+    assert!(real.join("instance.env").is_file());
+}
+
+/// ACCEL may carry the accelerator's options; --require-accel names the
+/// accelerator, as QMP and the command line report it.
+#[test]
+fn a_required_accelerator_with_options_is_met() {
+    let s = S::new();
+    s.instance("t");
+    for qmp in ["tcg", "none"] {
+        let env = s.with(&[("ACCEL", "tcg,thread=multi,tb-size=1024"), ("FAKE_QEMU_ACCEL", qmp)]);
+        let (code, v) = s.q_env(
+            &["start", "t", "--audio-backend", "none", "--require-accel", "tcg"],
+            &env,
+        );
+        assert_eq!(code, 0, "{qmp}: {v}");
+        let r = &v["result"];
+        assert_eq!(r["accel_actual"], "tcg", "{qmp}: {v}");
+        assert_eq!(r["summary"]["accel_planned"], "tcg,thread=multi,tb-size=1024");
+        s.q(&["stop", r["id"].as_str().unwrap(), "--force"]);
+    }
+    let env = s.with(&[("ACCEL", "tcg,thread=multi")]);
+    let (code, v) = s.q_env(
+        &["start", "t", "--audio-backend", "none", "--require-accel", "kvm"],
+        &env,
+    );
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (3, Some("accel_unavailable")),
+        "{v}"
+    );
+}

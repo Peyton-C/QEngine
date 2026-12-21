@@ -35,6 +35,7 @@ pub fn print(env: &Envelope) {
     let Some(r) = &env.result else { return };
     match env.operation.as_str() {
         "version" => println!("qengine {} (API {})", s(&r["qengine_version"]), s(&r["api_version"])),
+        "instance.remove" => println!("removed   {}", s(&r["removed"])),
         "product.list" => {
             for p in r["products"].as_array().into_iter().flatten() {
                 println!(
@@ -359,6 +360,9 @@ fn plan(p: &Value) {
     }
     if let Some(ov) = p["overlay"].as_object() {
         println!("overlay   {} {}", s(&ov["path"]), s(&ov["digest"]));
+    }
+    if p["preload_owner"] == "launcher" {
+        println!("preload   left to the firmware's launcher");
     }
     for f in p["features"].as_array().into_iter().flatten() {
         if f["requested"] == true {

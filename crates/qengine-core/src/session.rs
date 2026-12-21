@@ -599,6 +599,8 @@ impl InstanceLock {
             .create(true)
             .truncate(false)
             .mode(0o644)
+            // A link in its place is refused, never followed.
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| Error::io("opening", &path, e))?;
         match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
@@ -612,6 +614,19 @@ impl InstanceLock {
             )),
             Err(e) => Err(Error::io("locking", &path, e)),
         }
+    }
+
+    /// Whether this lock is still the file at `instance_dir`'s lock path,
+    /// not one a remover unlinked with an earlier directory of the name.
+    pub fn is_current(&self, instance_dir: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(held), Ok(now)) = (
+            self.file.metadata(),
+            std::fs::symlink_metadata(instance_dir.join(".run.lock")),
+        ) else {
+            return false;
+        };
+        now.file_type().is_file() && held.dev() == now.dev() && held.ino() == now.ino()
     }
 
     /// Whether anything holds the lock now, without keeping it.
@@ -921,8 +936,10 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             json!({ "state": report.state, "problems": report.problems, "launch_problems": report.launch.problems }),
         ));
     }
+    // ACCEL may carry the accelerator's options, as tcg,thread=multi does; the
+    // requirement names the accelerator, which QMP later reports bare.
     if let Some(want) = &req.options.require_accel
-        && report.launch.qemu.accel.value != *want
+        && report.launch.qemu.accel.value.split(',').next() != Some(want.as_str())
     {
         return Err(Error::unsupported(
             "accel_unavailable",
@@ -2157,6 +2174,22 @@ pub fn wait(repo: &Repo, id: &str, until: Until, timeout: Duration) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_lock_left_behind_with_its_directory_is_not_current() {
+        let base = std::env::temp_dir().join(format!("qengine-lock-{}", std::process::id()));
+        let dir = base.join("i");
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock = InstanceLock::acquire(&dir).unwrap();
+        assert!(lock.is_current(&dir));
+        std::fs::rename(&dir, base.join("old")).unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!lock.is_current(&dir));
+        std::fs::write(dir.join(".run.lock"), b"").unwrap();
+        assert!(!lock.is_current(&dir));
+        drop(lock);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
 
     #[test]
     fn ids_and_times() {

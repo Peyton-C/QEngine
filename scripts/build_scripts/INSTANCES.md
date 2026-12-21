@@ -143,6 +143,8 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 
 Back up writable disks before resetting guest state. With the guest stopped, removing its data or SD image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
 
+`qengine instance remove NAME` deletes an instance with its disks, and refuses while a session, a build or `run_instance.sh` is using it. Build records and finished sessions that name it go with `build prune --remove` and `session prune --remove`.
+
 ## Stopping
 Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. A session started with [`qengine start`](../../docs/CLI.md#sessions) stops with `qengine stop`. Never run two guests against the same disks. The launcher takes an instance lock with `flock`, or through Python where there is no `flock` command, as on macOS; without either, QEMU's image locking is the remaining guard. `new_instance.sh` and `qengine` take the same lock. The launcher refuses an instance holding `.build`.
 

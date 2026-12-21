@@ -146,6 +146,8 @@ def begin(a):
                 "product_code": get("PRODUCT_CODE") if get("PRODUCT_CODE_SOURCE") in ("argument", "instance") else None,
                 "overlay": {"digest": overlay_digest} if overlay_digest else None,
                 "audio_card_name": get("AUDIO_CARD_NAME"),
+                # The firmware's launcher sets Engine's preload (--preload-owner).
+                "preload_owner": "launcher" if get("PRELOAD_OWNER") == "launcher" else None,
             },
         },
         "features": {

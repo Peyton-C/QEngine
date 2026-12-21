@@ -23,6 +23,19 @@
 # The preload goes on this unit alone, so it reaches Engine's launcher and what
 # that starts and nothing else on the system. /etc/ld.so.preload is refused
 # (refuse_global_preload), for every Engine build including Legacy.
+#
+# A downstream firmware can take Engine's preload over from the unit. EngineX
+# 5.4.0.4's engine.service drop-in says UnsetEnvironment=LD_PRELOAD, which
+# systemd applies after every Environment= whatever the drop-ins' order, and
+# its engine-ui-guard starts Engine with LD_PRELOAD set from its own variable;
+# another of its drop-ins reads /data/enginex/ui-scale.env, which only exists
+# at run time. The guard refuses both, as it should for a firmware QEngine's
+# preload is meant to reach. PRELOAD_OWNER=launcher, from new_instance.sh
+# --preload-owner launcher, says the firmware's launcher owns it: the guard
+# then lets LD_PRELOAD and environment files absent from the image be, still
+# guards MONTERO_MODS and QENGINE_PRELOAD, and set_unit_preload writes QEngine's list as QENGINE_PRELOAD
+# too, for a launcher to compose with. Whether the shims reach Engine is then
+# the caller's to arrange and to check in the running guest.
 
 QENGINE_DROPIN=qengine.conf
 
@@ -92,6 +105,13 @@ QENGINE_UNIT_VARS="LD_PRELOAD MONTERO_MODS"
 guard_unit_env() {
     _ge_root="$1" _ge_unit="$2" _ge_owner="${3:-}"
     _ge_bad=""
+    _ge_vars="$QENGINE_UNIT_VARS"
+    _ge_launcher=0
+    if [ "${PRELOAD_OWNER:-qengine}" = launcher ]; then
+        _ge_launcher=1
+        # The list handed to the launcher is QEngine's, as LD_PRELOAD is otherwise.
+        _ge_vars="MONTERO_MODS QENGINE_PRELOAD"
+    fi
     while read -r _ge_name _ge_file; do
         [ -n "$_ge_file" ] || continue
         [ "$_ge_name" != "$_ge_owner" ] || continue
@@ -106,7 +126,11 @@ guard_unit_env() {
         if [ "$_ge_late" = 1 ] && printf '%s\n' "$_ge_d" | grep -qx 'Environment='; then
             _ge_bad="$_ge_bad ${_ge_file#"$_ge_root"} clears the environment;"
         fi
-        for _ge_var in $QENGINE_UNIT_VARS; do
+        if [ "$_ge_launcher" = 1 ] &&
+           printf '%s\n' "$_ge_d" | grep -E '^(Environment|UnsetEnvironment)=' | grep -q -w LD_PRELOAD; then
+            echo "    ${_ge_file#"$_ge_root"} changes LD_PRELOAD, left to the firmware's launcher"
+        fi
+        for _ge_var in $_ge_vars; do
             if [ "$_ge_late" = 1 ] &&
                printf '%s\n' "$_ge_d" | grep '^Environment=' | grep -q "$_ge_var="; then
                 _ge_bad="$_ge_bad ${_ge_file#"$_ge_root"} sets $_ge_var;"
@@ -119,10 +143,17 @@ guard_unit_env() {
         for _ge_env in $(printf '%s\n' "$_ge_d" | sed -n 's/^EnvironmentFile=//p'); do
             _ge_env="${_ge_env#-}"
             if [ ! -f "$_ge_root$_ge_env" ] || [ -L "$_ge_root$_ge_env" ]; then
-                _ge_bad="$_ge_bad ${_ge_file#"$_ge_root"} reads $_ge_env, which the image does not hold as a file;"
+                # Only a file absent from the image is left to run time, and
+                # what it sets then, MONTERO_MODS included, cannot be checked
+                # here. A link is refused either way.
+                if [ "$_ge_launcher" = 1 ] && [ ! -L "$_ge_root$_ge_env" ] && [ ! -e "$_ge_root$_ge_env" ]; then
+                    echo "    ${_ge_file#"$_ge_root"} reads $_ge_env, which the image does not hold, left to the firmware's launcher"
+                else
+                    _ge_bad="$_ge_bad ${_ge_file#"$_ge_root"} reads $_ge_env, which the image does not hold as a file;"
+                fi
                 continue
             fi
-            for _ge_var in $QENGINE_UNIT_VARS; do
+            for _ge_var in $_ge_vars; do
                 if grep -q -E "^[[:space:]]*(export[[:space:]]+)?${_ge_var}[[:space:]]*=" "$_ge_root$_ge_env"; then
                     _ge_bad="$_ge_bad $_ge_env, read by ${_ge_file#"$_ge_root"}, sets $_ge_var;"
                 fi
@@ -190,9 +221,13 @@ EOF
     _sp_list="$_sp_list${_sp_montero:+:$_sp_montero}"
 
     # Once, so the step can run twice over the same image.
-    grep -v -E '^Environment="?LD_PRELOAD=' "$_sp_dropin" > "$_sp_dropin.new" || true
+    grep -v -E '^Environment="?(LD_PRELOAD|QENGINE_PRELOAD)=' "$_sp_dropin" > "$_sp_dropin.new" || true
     mv -f "$_sp_dropin.new" "$_sp_dropin"
     # In the [Service] section, which the builders write last.
     printf 'Environment=LD_PRELOAD=%s\n' "$_sp_list" >> "$_sp_dropin"
     echo "    $_sp_unit preload: $_sp_list"
+    if [ "${PRELOAD_OWNER:-qengine}" = launcher ]; then
+        printf 'Environment=QENGINE_PRELOAD=%s\n' "$_sp_list" >> "$_sp_dropin"
+        echo "    $_sp_unit preload left to the firmware's launcher, as QENGINE_PRELOAD"
+    fi
 }

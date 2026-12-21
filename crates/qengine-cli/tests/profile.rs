@@ -1276,3 +1276,186 @@ fn every_engine_invocation_gets_the_flag() {
     let (ok, out) = steps("skip_firmware_update \"$R\"", r);
     assert!(!ok && out.contains("no line"), "{out}");
 }
+
+#[test]
+fn an_engine_handed_to_a_wrapper_script_gets_the_flag() {
+    // EngineX 5.4.0.4's launcher, with a plain line beside it.
+    let t = rootfs();
+    let r = t.path();
+    fs::create_dir_all(r.join("etc/enginex")).unwrap();
+    let guard = r.join("etc/enginex/engine-ui-guard");
+    fs::write(&guard, "#!/bin/sh\nshift; exec \"$@\"\n").unwrap();
+    fs::set_permissions(&guard, fs::Permissions::from_mode(0o755)).unwrap();
+    let launcher = r.join("usr/Engine/Scripts/engine");
+    fs::write(
+        &launcher,
+        "#!/bin/sh\n\t/etc/enginex/engine-ui-guard launch /usr/Engine/Engine -d0 -loggerOptions \"Type\"\n\
+         [ -x /usr/Engine/Engine ] && echo present\n/usr/Engine/Engine -x\n",
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let (ok, out) = steps("skip_firmware_update \"$R\"", r);
+        assert!(
+            ok && out.contains("Engine runs through /etc/enginex/engine-ui-guard"),
+            "{out}"
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&launcher).unwrap(),
+        "#!/bin/sh\n\t/etc/enginex/engine-ui-guard launch /usr/Engine/Engine -skipFirmwareUpdate -d0 \
+         -loggerOptions \"Type\"\n[ -x /usr/Engine/Engine ] && echo present\n/usr/Engine/Engine -skipFirmwareUpdate -x\n"
+    );
+
+    // A wrapper that is not a script of the rootfs is refused and nothing changes.
+    for (wrapper, setup) in [
+        ("/bin/pidof", "elf"),
+        ("/etc/enginex/missing", "none"),
+        ("/etc/enginex/linked", "link"),
+        ("/etc/enginex/../enginex/engine-ui-guard", "none"),
+        // A link along the way, which the builder would follow out of the rootfs.
+        ("/etc/viadir/engine-ui-guard", "dirlink"),
+        // Not executable, and a pattern that must not be expanded.
+        ("/etc/enginex/plain", "plain"),
+        ("/etc/enginex/*", "none"),
+    ] {
+        match setup {
+            "elf" => {
+                fs::create_dir_all(r.join("bin")).unwrap();
+                fs::write(r.join("bin/pidof"), b"\x7fELF").unwrap();
+            }
+            "dirlink" => std::os::unix::fs::symlink("enginex", r.join("etc/viadir")).unwrap(),
+            "plain" => fs::write(r.join("etc/enginex/plain"), "#!/bin/sh\n").unwrap(),
+            "link" => std::os::unix::fs::symlink("/etc/enginex/engine-ui-guard", r.join("etc/enginex/linked")).unwrap(),
+            _ => {}
+        }
+        let body = format!("#!/bin/sh\n{wrapper} /usr/Engine/Engine\n/usr/Engine/Engine -x\n");
+        fs::write(&launcher, &body).unwrap();
+        let (ok, out) = steps("skip_firmware_update \"$R\"", r);
+        assert!(
+            !ok && out.contains("which is not a script in this rootfs"),
+            "{wrapper}: {out}"
+        );
+        assert_eq!(fs::read_to_string(&launcher).unwrap(), body);
+    }
+}
+
+#[test]
+fn a_launcher_that_owns_the_preload_is_left_to_it() {
+    // EngineX 5.4.0.4's drop-ins: the unit's LD_PRELOAD is unset for a guard
+    // script to set, and an environment file appears only at run time.
+    let t = rootfs();
+    let r = t.path();
+    let d = r.join("etc/systemd/system/engine.service.d");
+    fs::write(
+        d.join("60-ui-hook.conf"),
+        "[Service]\nUnsetEnvironment=LD_PRELOAD\nExecStart=\nExecStart=/etc/enginex/engine-ui-guard service /usr/Engine/Scripts/runengine\n",
+    )
+    .unwrap();
+    fs::write(
+        d.join("70-ui-scale.conf"),
+        "[Service]\nEnvironmentFile=-/data/enginex/ui-scale.env\n",
+    )
+    .unwrap();
+    fs::write(d.join("qengine.conf"), "[Service]\n").unwrap();
+    let compose = "set_unit_preload \"$R\" engine.service /root/dtshim.so /root/alsashim.so";
+    let (ok, out) = steps(compose, r);
+    assert!(!ok && out.contains("unsets LD_PRELOAD"), "{out}");
+    assert!(out.contains("ui-scale.env, which the image does not hold"), "{out}");
+
+    let launcher = format!("PRELOAD_OWNER=launcher; {compose}");
+    for _ in 0..2 {
+        let (ok, out) = steps(&launcher, r);
+        assert!(ok, "{out}");
+        assert!(
+            out.contains("60-ui-hook.conf changes LD_PRELOAD, left to the firmware's launcher"),
+            "{out}"
+        );
+        assert!(out.contains("as QENGINE_PRELOAD"), "{out}");
+    }
+    let text = fs::read_to_string(d.join("qengine.conf")).unwrap();
+    assert_eq!(text.matches("Environment=QENGINE_PRELOAD=").count(), 1, "{text}");
+    assert!(
+        text.contains("Environment=QENGINE_PRELOAD=/root/dtshim.so:/root/alsashim.so:/usr/lib/vendor.so\n"),
+        "{text}"
+    );
+    assert_eq!(text.matches("Environment=LD_PRELOAD=").count(), 1, "{text}");
+
+    // MONTERO_MODS stays QEngine's, and an emptied environment is still refused.
+    for (name, body, want) in [
+        (
+            "zz-mods.conf",
+            "[Service]\nEnvironment=MONTERO_MODS=\n",
+            "sets MONTERO_MODS",
+        ),
+        ("zz-clear.conf", "[Service]\nEnvironment=\n", "clears the environment"),
+        (
+            "zz-list.conf",
+            "[Service]\nEnvironment=QENGINE_PRELOAD=/x.so\n",
+            "sets QENGINE_PRELOAD",
+        ),
+    ] {
+        let f = d.join(name);
+        fs::write(&f, body).unwrap();
+        let (ok, out) = steps(&launcher, r);
+        assert!(!ok && out.contains(want), "{name}: {out}");
+        fs::remove_file(&f).unwrap();
+    }
+    // An environment file in the image as a link is still refused.
+    std::os::unix::fs::symlink("/etc/hosts", r.join("etc/linked.env")).unwrap();
+    let f = d.join("80-linked.conf");
+    fs::write(&f, "[Service]\nEnvironmentFile=/etc/linked.env\n").unwrap();
+    let (ok, out) = steps(&launcher, r);
+    assert!(!ok && out.contains("which the image does not hold as a file"), "{out}");
+    fs::remove_file(&f).unwrap();
+
+    // Back to QEngine owning it, the extra variable goes.
+    fs::remove_file(d.join("60-ui-hook.conf")).unwrap();
+    fs::remove_file(d.join("70-ui-scale.conf")).unwrap();
+    let (ok, out) = steps(compose, r);
+    assert!(ok, "{out}");
+    assert!(
+        !fs::read_to_string(d.join("qengine.conf"))
+            .unwrap()
+            .contains("QENGINE_PRELOAD")
+    );
+}
+
+#[test]
+fn the_preload_owner_is_planned_and_kept() {
+    let p = P::new();
+    p.instance("ex", "6.7.2", DESKTOP);
+    let (code, v) = p.plan("ex", &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["preload_owner"], "qengine");
+
+    // Handing the preload over changes the rootfs, so a kept one needs --force.
+    let (code, v) = p.plan("ex", &["--preload-owner", "launcher"]);
+    assert_eq!(code, 4, "{v}");
+    assert_eq!(v["error"]["code"], "rebuild_required");
+    assert!(v["error"]["message"].as_str().unwrap().contains("preload owner"), "{v}");
+    let plan = &v["error"]["details"]["plan"];
+    assert_eq!(plan["preload_owner"], "launcher");
+    assert!(
+        plan["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w.as_str().unwrap().contains("launcher")),
+        "{plan}"
+    );
+
+    // Recorded, it is the instance's from then on, and inspect says so.
+    let env = p.s.root.instance_dir("ex").join("instance.env");
+    let text = fs::read_to_string(&env).unwrap();
+    fs::write(&env, format!("{text}PRELOAD_OWNER=launcher\n")).unwrap();
+    let (code, v) = p.plan("ex", &[]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["preload_owner"], "launcher");
+    let (_, i) = p.q(&["inspect", "ex", "--no-host-probe"]);
+    assert_eq!(i["result"]["build"]["plan"]["preload_owner"], "launcher");
+    let (code, v) = p.plan("ex", &["--preload-owner", "qengine"]);
+    assert_eq!(code, 4, "{v}");
+
+    let (code, v) = p.plan("ex", &["--preload-owner", "guard"]);
+    assert_eq!(code, 2, "{v}");
+}

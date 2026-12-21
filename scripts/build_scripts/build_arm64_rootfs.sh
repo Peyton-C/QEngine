@@ -47,6 +47,9 @@
 #                 name qengine-health in MONTERO_MODS_LIST too, as "all" leaves
 #                 QEngine's own mods out; the manifest check refuses a probe
 #                 without its mod.
+#   PRELOAD_OWNER launcher when the firmware's own launcher sets Engine's
+#                 LD_PRELOAD; see unit_dropin.sh's guard_unit_env. qengine, the
+#                 default, refuses a unit that could change QEngine's preload.
 #
 # Every build writes its manifest, build-info.json, into the job directory and
 # the guest (build_info.sh); new_instance.sh begins it, and a run by hand
@@ -573,6 +576,7 @@ build_docker_run rootfs --rm --privileged \
     -e MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" \
     -e OVERLAY="${OVERLAY_DIR:+1}" \
     -e REQUIRE_UNINSTRUMENTED="${REQUIRE_UNINSTRUMENTED:-0}" \
+    -e PRELOAD_OWNER="${PRELOAD_OWNER:-qengine}" \
     -e COLLECTOR="$COLLECTOR" \
     -e MESA_LAYOUT="$MESA_LAYOUT" \
     -e MESA_VERSION="$MESA_VERSION" \

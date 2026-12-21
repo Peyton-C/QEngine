@@ -492,3 +492,155 @@ pub fn list(
     }
     Ok((out, notes))
 }
+
+/// Removes an instance's directory and everything in it, its data disk
+/// included, under the instance's lock, so nothing that is using it, a
+/// session, a build or run_instance.sh, can lose it underneath. The directory
+/// is first renamed aside while the lock is held, so a start racing this one
+/// finds no instance rather than half of one. An instance directory that is a
+/// link is refused: following it would delete what it points at, and removing
+/// it alone is better done by hand. Build records and finished sessions that
+/// name the instance are left to their own prune.
+pub fn remove(repo: &Repo, name: &str) -> Result<Value> {
+    let dir = repo.instance_dir(name)?;
+    let meta = match std::fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(Error::invalid(
+                "instance_not_found",
+                format!("no instance named {name} in {}", repo.instances_dir().display()),
+            )
+            .with_details(json!({ "directory": dir })));
+        }
+        Err(e) => return Err(Error::io("reading", &dir, e)),
+    };
+    if !meta.is_dir() {
+        return Err(Error::invalid(
+            "instance_not_directory",
+            format!(
+                "{} is not a directory{}; remove it by hand",
+                dir.display(),
+                if meta.file_type().is_symlink() {
+                    " but a link"
+                } else {
+                    ""
+                }
+            ),
+        ));
+    }
+    // The lock is opened by path, so a link there would lock whatever it
+    // names.
+    if std::fs::symlink_metadata(dir.join(".run.lock")).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(Error::invalid(
+            "instance_not_directory",
+            format!(
+                "{} is a link; remove the instance by hand",
+                dir.join(".run.lock").display()
+            ),
+        ));
+    }
+    let lock = crate::session::InstanceLock::acquire(&dir).map_err(|e| {
+        if e.code != "instance_busy" {
+            return e;
+        }
+        let sessions = crate::session::active_for(&crate::session::state_root(repo), &dir);
+        let builds = crate::build::active_for(repo, &dir);
+        e.with_details(json!({ "sessions": sessions, "builds": builds }))
+    })?;
+    // Another remover may have taken this name's directory away, and a new
+    // instance of the name been made, while this one waited to open the old
+    // lock: that lock is no longer the instance's, and the directory there now
+    // is not the one checked above.
+    let same_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| {
+        use std::os::unix::fs::MetadataExt;
+        m.is_dir() && m.dev() == meta.dev() && m.ino() == meta.ino()
+    });
+    if !same_dir || !lock.is_current(&dir) {
+        return Err(Error::conflict(
+            "instance_busy",
+            format!("{} changed while it was being locked; try again", dir.display()),
+        ));
+    }
+    // Deleting through a mount point would delete what is mounted there.
+    let mounts = mounts_under(&dir)?;
+    if !mounts.is_empty() {
+        return Err(Error::conflict(
+            "instance_mounted",
+            format!("{} has something mounted in it; unmount it first", dir.display()),
+        )
+        .with_details(json!({ "mounts": mounts })));
+    }
+    let aside = repo
+        .instances_dir()
+        .join(format!(".{name}.removing.{}", crate::session::new_id()?));
+    std::fs::rename(&dir, &aside).map_err(|e| Error::io("moving aside", &dir, e))?;
+    // A mount made between the check and the rename moved with it.
+    let late = mounts_under(&aside)?;
+    if !late.is_empty() {
+        let _ = std::fs::rename(&aside, &dir);
+        return Err(Error::conflict(
+            "instance_mounted",
+            format!("{} has something mounted in it; unmount it first", dir.display()),
+        )
+        .with_details(json!({ "mounts": late })));
+    }
+    let removed = std::fs::remove_dir_all(&aside);
+    drop(lock);
+    removed.map_err(|e| Error::io("removing", &aside, e))?;
+    Ok(json!({ "instance": name, "removed": dir }))
+}
+
+/// Mount points at or below `dir`, from /proc/self/mountinfo. On Linux a
+/// mountinfo that cannot be read fails the removal rather than passing as no
+/// mounts. On macOS nothing QEngine runs mounts into an instance on the host.
+fn mounts_under(dir: &Path) -> Result<Vec<String>> {
+    let info = Path::new("/proc/self/mountinfo");
+    let text = match std::fs::read_to_string(info) {
+        Ok(t) => t,
+        Err(_) if !cfg!(target_os = "linux") => return Ok(Vec::new()),
+        Err(e) => return Err(Error::io("reading", info, e)),
+    };
+    let dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    Ok(text
+        .lines()
+        .filter_map(|l| l.split(' ').nth(4))
+        .map(unescape_mountinfo)
+        .filter(|m| Path::new(m).starts_with(&dir))
+        .collect())
+}
+
+/// mountinfo writes space, tab, newline and backslash as octal escapes.
+fn unescape_mountinfo(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && (b'0'..=b'3').contains(&b[i + 1])
+            && b[i + 2..i + 4].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mountinfo_escapes_are_read() {
+        assert_eq!(unescape_mountinfo("/a\\040b\\011c\\134d"), "/a b\tc\\d");
+        assert_eq!(unescape_mountinfo("/plain\\04"), "/plain\\04");
+        // The root is a mount point above every instance, never below one.
+        assert_eq!(unescape_mountinfo("/x\\777"), "/x\\777");
+        let none = mounts_under(Path::new("/nonexistent/qengine/instance")).unwrap();
+        assert!(!none.iter().any(|m| m == "/"));
+    }
+}

@@ -105,6 +105,12 @@ enum InstanceCmd {
     List(EnvArgs),
     /// Show an instance's configuration and resolved launch settings.
     Inspect(InspectArgs),
+    /// Remove an instance and its disks, unless a session, a build or
+    /// run_instance.sh is using it.
+    Remove {
+        /// The instance under build/instances.
+        name: String,
+    },
 }
 
 #[derive(Args, Clone, Default)]
@@ -289,6 +295,11 @@ fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
                 let (entries, notes) = instance::list(&repo, &registry, &req, &host)?;
                 Ok(json!({ "instances_dir": repo.instances_dir(), "instances": entries, "warnings": notes }))
             }),
+        },
+        Command::Instance(InstanceCmd::Remove { name }) => Outcome {
+            operation: "instance.remove",
+            id: Some(name.clone()),
+            result: ctx.repo().and_then(|repo| instance::remove(&repo, &name)),
         },
         Command::Instance(InstanceCmd::Inspect(a)) | Command::Inspect(a) => Outcome {
             operation: "instance.inspect",

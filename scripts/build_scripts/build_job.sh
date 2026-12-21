@@ -128,6 +128,20 @@ _build_containerd_store() {
 # repoints it, which is why builds used to run one architecture at a time. There
 # the ID is that one image, so it is checked against the platform asked for and
 # pulled again if another build's pull got in between.
+# A pull reaches the registry even when the image is already here, so a
+# registry that is briefly unreachable, or answers a request with a spurious
+# 401, would fail a build that needed nothing new. Seen on a Fedora 44 host
+# whose dockerd picked an IPv6 route that was down. It is tried three times.
+_build_pull() {
+    local _try
+    for _try in 1 2 3; do
+        docker pull -q ${1:+--platform "$1"} "$2" >/dev/null && return 0
+        [ "$_try" = 3 ] || { echo "    docker pull ${1:+--platform $1 }$2 failed, trying again" >&2; sleep $((_try * 5)); }
+    done
+    echo "ERROR: docker pull ${1:+--platform $1 }$2 failed." >&2
+    return 1
+}
+
 build_image() {
     local _platform _ref _want _image _attempt
     _platform="$1"
@@ -139,9 +153,7 @@ build_image() {
     # not apply set -e, and a failed pull must not fall back to whatever the tag
     # held before.
     for _attempt in 1 2 3 4 5; do
-        docker pull -q ${_platform:+--platform "$_platform"} "$_ref" >/dev/null || {
-            echo "ERROR: docker pull ${_platform:+--platform $_platform }$_ref failed." >&2
-            return 1; }
+        _build_pull "$_platform" "$_ref" || return 1
         _image="$(docker image inspect --format '{{.Id}}' "$_ref")" || return 1
         if [ -z "$_platform" ] || _build_containerd_store; then
             break

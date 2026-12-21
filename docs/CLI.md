@@ -15,6 +15,7 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 | `product list`, `product inspect CODE` | Registry rows: family, architecture, SoC, display count, booted releases |
 | `firmware inspect PATH [--digest]` | Container header, the product codes it names, a release from the file name, what stays unknown until extraction |
 | `instance list` | Every instance, its state and ports, and port collisions between them |
+| `instance remove NAME` | Deletes an instance and its disks, refused with `instance_busy` while a session, a build or `run_instance.sh` holds it, and with `instance_mounted` while anything is mounted in it |
 | `inspect NAME` | An instance's configuration, its build's identity and the launch `run_instance.sh` would make, with the source of every value |
 | `reserve NAME` | Reserves a session ID before anything starts and prints only the ID |
 | `start NAME`, `start --session ID` | Starts a detached session, under a reservation's ID when given one |
@@ -70,7 +71,7 @@ Every session listener is private. The SSH forward, QEMU VNC and any `--forward`
 | `--display MODE`, `--gl`, `--no-gl` | As `run_instance.sh` |
 | `--audio-backend none` | Keeps the guest's sound card with no host audio device |
 | `--forward tcp:8086:80` | Forwards a host port to the guest; `tcp::80` takes any free one |
-| `--require-accel hvf` | Fails unless QEMU runs on that accelerator |
+| `--require-accel hvf` | Fails unless QEMU runs on that accelerator; it names the accelerator alone, so `tcg` is met by an `ACCEL` of `tcg,thread=multi` |
 | `--timeout SECONDS` | How long `start` waits; the session continues past it |
 | `--session ID` | Starts under a reservation from `reserve` |
 | `--lease 15m` | Stops the VM that long after start, with or without a client |
@@ -79,7 +80,7 @@ Every session listener is private. The SSH forward, QEMU VNC and any `--forward`
 The session record holds the resolved launch, the launch profile, the architecture, product and firmware, the instance's build profile, build ID and whether it has MONTERO, and the accelerator QEMU actually used. It also holds the runtime's identity, the QEngine version and revision that started the session as they were compiled into it, and the last check of the guest against its build, kept in the session and nowhere else. Every session passes its ID to the guest as `MONTERO_SESSION`, which MONTERO's probe puts on its channel name, so probes cannot reach another session's collector where sessions share a network namespace. A later client finds the session by ID and talks to QMP directly, so the starting terminal can close. Processes are recorded by PID and start time, and `stop` never signals a PID that now belongs to something else.
 
 ## Builds
-`build` runs `new_instance.sh` with the options it would take by hand, `--device`, `--size`, `--product-code`, `--audio-card-name`, `--profile`, `--montero`, `--no-montero`, `--montero-auto`, `--mods`, `--overlay`, `--no-overlay`, `--binwalk` and `--force`, under a supervisor in its own process session, as `start` runs `run_instance.sh`. It takes the instance's `.run.lock` first and passes it down, so a build of an instance that a session or another build is using fails with `conflict` and names it, and a session cannot start on an instance while it builds. A firmware path that is not a file is refused before anything is created. `build` returns once `new_instance.sh` runs and prints the build's ID; `--wait` waits for the outcome instead.
+`build` runs `new_instance.sh` with the options it would take by hand, `--device`, `--size`, `--product-code`, `--audio-card-name`, `--profile`, `--montero`, `--no-montero`, `--montero-auto`, `--mods`, `--overlay`, `--no-overlay`, `--preload-owner`, `--binwalk` and `--force`, under a supervisor in its own process session, as `start` runs `run_instance.sh`. It takes the instance's `.run.lock` first and passes it down, so a build of an instance that a session or another build is using fails with `conflict` and names it, and a session cannot start on an instance while it builds. A firmware path that is not a file is refused before anything is created. `build` returns once `new_instance.sh` runs and prints the build's ID; `--wait` waits for the outcome instead.
 
 The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside the build's own files, described in [Isolation](BUILDING.md#isolation). `build inspect` adds what the scripts recorded as they went: the phase, every container with its Docker ID, the pinned images, the privileged container's loop device and mount, and whether each has been released.
 
@@ -92,7 +93,7 @@ The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside th
 | Cancelled | `cancelled` | `build_cancelled` |
 | Lost | `internal_error` | `build_lost` |
 
-`build --dry-run` runs `new_instance.sh --dry-run` in the foreground and reports the build plan it resolved: the profile, the MONTERO override, whether MONTERO goes in, where each came from, the target's Qt and Engine release, the mods, the overlay and its digest, the health probe and the Settings entry, each `effective` or why not, and whether the rootfs would be rebuilt. It locks and writes nothing. `build inspect` reports the plan the build followed, and `inspect` the one recorded in `instance.env`, in the same form; an instance from before profiles is reported with MONTERO alone. See [Profiles](BUILDING.md#profiles).
+`build --dry-run` runs `new_instance.sh --dry-run` in the foreground and reports the build plan it resolved: the profile, the MONTERO override, whether MONTERO goes in, where each came from, the target's Qt and Engine release, the mods, the overlay and its digest, who owns Engine's preload, the health probe and the Settings entry, each `effective` or why not, and whether the rootfs would be rebuilt. It locks and writes nothing. `build inspect` reports the plan the build followed, and `inspect` the one recorded in `instance.env`, in the same form; an instance from before profiles is reported with MONTERO alone. See [Profiles](BUILDING.md#profiles).
 
 | Refused plan | Status | Code |
 | --- | --- | --- |
@@ -103,6 +104,7 @@ The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside th
 | `--mods` without `ci`, or a mod that does not exist | `invalid_request` | `mods_need_ci`, `unknown_mod` |
 | `ci` asking for `qengine-settings` on a release it is not fitted to | `unsupported` | `settings_unsupported` |
 | An overlay with something it may not replace | `invalid_request` | `overlay_refused` |
+| `--preload-owner launcher` for a firmware without Engine | `unsupported` | `preload_owner_unsupported` |
 | A change to a kept rootfs without `--force` | `conflict` | `rebuild_required` |
 
 A build started with a plan `new_instance.sh` refuses fails before any container runs, with the same message.

@@ -62,6 +62,10 @@ pub struct StartArgs {
     /// Drop a recorded overlay.
     #[arg(long)]
     pub no_overlay: bool,
+    /// Who sets Engine's LD_PRELOAD: qengine, or launcher for a firmware whose
+    /// own launcher does, as EngineX's does. Recorded for later rebuilds
+    #[arg(long, value_name = "OWNER", value_parser = ["qengine", "launcher"])]
+    pub preload_owner: Option<String>,
     /// Extract with binwalk, unverified.
     #[arg(long)]
     pub binwalk: bool,
@@ -140,6 +144,7 @@ fn start(ctx: &Ctx, a: StartArgs) -> Result<Value> {
         mods: a.mods,
         overlay: a.overlay,
         no_overlay: a.no_overlay,
+        preload_owner: a.preload_owner,
         binwalk: a.binwalk,
         force: a.force,
     };

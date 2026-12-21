@@ -33,6 +33,7 @@ pub const PLAN_KEYS: &[&str] = &[
     "MONTERO_UNAVAILABLE",
     "OVERLAY",
     "OVERLAY_DIGEST",
+    "PRELOAD_OWNER",
     "SETTINGS_ENTRY",
 ];
 
@@ -221,6 +222,9 @@ pub fn report(file: &EnvFile, origin: Origin) -> Value {
             "requested": profile.as_deref().filter(|p| *p == "ci").map(|_| words(file.get("CI_MODS"))),
         },
         "overlay": overlay,
+        // Who sets Engine's LD_PRELOAD; launcher only when the firmware's own
+        // launcher was declared to (new_instance.sh --preload-owner).
+        "preload_owner": opt(file, "PRELOAD_OWNER").unwrap_or_else(|| "qengine".into()),
         "features": features(file, profile.as_deref(), montero),
         "warnings": warnings,
         "error": error,
@@ -241,9 +245,11 @@ pub fn rejection(file: &EnvFile) -> Option<Error> {
     let code = opt(file, "PLAN_ERROR_CODE")?;
     let message = opt(file, "PLAN_ERROR").unwrap_or_else(|| code.clone());
     let status = match code.as_str() {
-        "montero_unsupported" | "instrumentation_unavailable" | "overlay_unsupported" | "settings_unsupported" => {
-            Status::Unsupported
-        }
+        "montero_unsupported"
+        | "instrumentation_unavailable"
+        | "overlay_unsupported"
+        | "settings_unsupported"
+        | "preload_owner_unsupported" => Status::Unsupported,
         "rebuild_required" => Status::Conflict,
         _ => Status::InvalidRequest,
     };

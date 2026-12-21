@@ -50,6 +50,15 @@
 #               anything else of QEngine's; see rootfs_steps/apply_overlay.sh for
 #               what it may not replace. Recorded with its digest, and taken
 #               again by a --force rebuild; --no-overlay drops it.
+#   --preload-owner  qengine (the default) or launcher. launcher is for a firmware
+#               whose own launcher sets Engine's LD_PRELOAD itself, as EngineX's
+#               engine-ui-guard does: the build then accepts that unit unsetting
+#               LD_PRELOAD and reading environment files it does not hold, which
+#               it otherwise refuses, and also writes QEngine's list as
+#               QENGINE_PRELOAD. QEngine's shims reach Engine only through that
+#               launcher then, which is the caller's to arrange, by an overlay.
+#               Recorded, and taken again by --force; --preload-owner qengine
+#               drops it.
 #   --dry-run   print the resolved build plan, as instance.env would record it,
 #               and build nothing. The firmware is extracted to look at when the
 #               rootfs would be rebuilt; nothing is locked or written.
@@ -112,6 +121,7 @@ MODS_ARG=""
 MODS_ARG_GIVEN=0
 OVERLAY_ARG=""
 NO_OVERLAY=0
+PRELOAD_OWNER_ARG=""
 DRY_RUN=0
 AUDIO_CARD_NAME_ARG=""
 BINWALK="${BINWALK:-0}"
@@ -132,6 +142,7 @@ while [ $# -gt 0 ]; do
         --mods) MODS_ARG="$2"; MODS_ARG_GIVEN=1; shift 2 ;;
         --overlay) OVERLAY_ARG="$2"; shift 2 ;;
         --no-overlay) NO_OVERLAY=1; shift ;;
+        --preload-owner) PRELOAD_OWNER_ARG="$2"; shift 2 ;;
         --dry-run) DRY_RUN=1; shift ;;
         --binwalk) BINWALK=1; shift ;;
         --force) FORCE=1; shift ;;
@@ -150,6 +161,10 @@ if [ -n "$OVERLAY_ARG" ]; then
     [ -d "$OVERLAY_ARG" ] || { echo "ERROR: --overlay $OVERLAY_ARG is not a directory." >&2; exit 1; }
     OVERLAY_ARG="$(cd "$OVERLAY_ARG" && pwd)"
 fi
+case "$PRELOAD_OWNER_ARG" in
+    ''|qengine|launcher) ;;
+    *) echo "ERROR: --preload-owner is qengine or launcher (got '$PRELOAD_OWNER_ARG')." >&2; exit 1 ;;
+esac
 # Read by extract_rootfs, both for the probe below and inside the builder.
 export BINWALK
 
@@ -552,7 +567,7 @@ write_plan() {
                   MONTERO_REQUESTED MONTERO_SOURCE MONTERO MONTERO_UNAVAILABLE GUEST_QT \
                   ENGINE_RELEASE INSTALLED_MODS MONTERO_MODS_DIR MONTERO_MODS_ONLY CI_MODS \
                   HEALTH_PROBES HEALTH_PROBES_REASON SETTINGS_ENTRY SETTINGS_ENTRY_REASON \
-                  OVERLAY OVERLAY_DIGEST KEEP_ROOTFS PLAN_ERROR_CODE PLAN_ERROR; do
+                  OVERLAY OVERLAY_DIGEST PRELOAD_OWNER KEEP_ROOTFS PLAN_ERROR_CODE PLAN_ERROR; do
             # The reason MONTERO is out of this build, not every reason it
             # could not go into this rootfs.
             if [ "$_k" = MONTERO_UNAVAILABLE ]; then
@@ -631,10 +646,23 @@ if [ -n "$OVERLAY" ]; then
     fi
 fi
 
+# Who sets Engine's LD_PRELOAD: QEngine's drop-in, or the firmware's own
+# launcher (see --preload-owner above). The one given, else the one recorded.
+PRELOAD_OWNER="${PRELOAD_OWNER_ARG:-$(recorded PRELOAD_OWNER)}"
+PRELOAD_OWNER="${PRELOAD_OWNER:-qengine}"
+if [ "$PRELOAD_OWNER" = launcher ]; then
+    if [ "$ENGINE_BUILDER" != 1 ] || [ "$DEVICE" != engine ]; then
+        PLAN_ERROR_CODE=preload_owner_unsupported
+        PLAN_ERROR="--preload-owner launcher is for Engine rootfs images, and this firmware is $DEVICE, built with $ROOTFS_BUILDER."
+        reject_plan
+    fi
+    _plan_warn "Engine's LD_PRELOAD is the firmware launcher's to set: QEngine's shims$([ "$MONTERO" != 1 ] || echo " and MONTERO") reach Engine only if the launcher is given them, which QEngine does not check at build time."
+fi
+
 # A kept rootfs has what it was built with. Settings that would put something
 # else in it need it rebuilt, rather than an instance.env that says otherwise.
 if [ "$KEEP_ROOTFS" = 1 ] && [ "$REC_EXISTS" != 1 ] &&
-   { [ -n "$BUILD_PROFILE" ] || [ "$MONTERO" = 1 ] || [ -n "$OVERLAY" ]; }; then
+   { [ -n "$BUILD_PROFILE" ] || [ "$MONTERO" = 1 ] || [ -n "$OVERLAY" ] || [ "$PRELOAD_OWNER" = launcher ]; }; then
     # Nothing says what the kept rootfs was built with, so it cannot be
     # labelled with a profile, MONTERO or an overlay it may not have.
     # shellcheck disable=SC2034 # written into the plan by write_plan
@@ -651,6 +679,8 @@ if [ "$KEEP_ROOTFS" = 1 ] && [ "$REC_EXISTS" = 1 ]; then
         _changed="$_changed, mods"
     fi
     [ "$OVERLAY_DIGEST" = "$(recorded OVERLAY_DIGEST)" ] || _changed="$_changed, overlay"
+    _rec_owner="$(recorded PRELOAD_OWNER)"
+    [ "$PRELOAD_OWNER" = "${_rec_owner:-qengine}" ] || _changed="$_changed, preload owner"
     if [ -n "$_changed" ]; then
         # shellcheck disable=SC2034 # written into the plan by write_plan
         PLAN_ERROR_CODE=rebuild_required
@@ -677,7 +707,7 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 # Exported for the builders, which read these from the environment.
-export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR HEALTH_PROBES
+export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR HEALTH_PROBES PRELOAD_OWNER
 if [ "$MONTERO" = 1 ]; then export MONTERO_MODS_LIST; fi
 REQUIRE_UNINSTRUMENTED=0
 [ "$BUILD_PROFILE" != ci-minimal ] || REQUIRE_UNINSTRUMENTED=1
@@ -717,7 +747,7 @@ else
         MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" CI_MODS="$CI_MODS" CI_MODS_GIVEN="$ARG_MODS_GIVEN" \
         HEALTH_PROBES="$HEALTH_PROBES" HEALTH_PROBES_REASON="$HEALTH_PROBES_REASON" \
         SETTINGS_ENTRY="$SETTINGS_ENTRY" SETTINGS_ENTRY_REASON="$SETTINGS_ENTRY_REASON" \
-        OVERLAY_DIGEST="$OVERLAY_DIGEST"
+        OVERLAY_DIGEST="$OVERLAY_DIGEST" PRELOAD_OWNER="$PRELOAD_OWNER"
     build_phase rootfs
     build_run "$SCRIPT_DIR/$ROOTFS_BUILDER" "${ROOTFS_ARGS[@]}"
     BUILT_ROOTFS="$WORK_ROOTFS"
@@ -729,7 +759,8 @@ fi
 # Only once there is something beyond MONTERO to say: an unprofiled build
 # without an override or overlay records what it did before profiles.
 plan_settings() {
-    if [ -z "$BUILD_PROFILE" ] && [ "$RECORD_OVERRIDE" != 1 ] && [ -z "$OVERLAY" ]; then
+    if [ -z "$BUILD_PROFILE" ] && [ "$RECORD_OVERRIDE" != 1 ] && [ -z "$OVERLAY" ] &&
+       [ "$PRELOAD_OWNER" != launcher ]; then
         return 0
     fi
     printf 'BUILD_PROFILE=%s\n' "$BUILD_PROFILE"
@@ -743,6 +774,7 @@ plan_settings() {
     printf 'HEALTH_PROBES=%s\nSETTINGS_ENTRY=%s\n' "$HEALTH_PROBES" "$SETTINGS_ENTRY"
     [ "$BUILD_PROFILE" != ci ] || printf 'CI_MODS=%s\n' "$(printf '%q' "$CI_MODS")"
     printf 'OVERLAY=%s\nOVERLAY_DIGEST=%s\n' "$(printf '%q' "$OVERLAY")" "$OVERLAY_DIGEST"
+    [ "$PRELOAD_OWNER" != launcher ] || printf 'PRELOAD_OWNER=launcher\n'
 }
 
 # Renames into the instance happen with INT and TERM held back, so a cancel

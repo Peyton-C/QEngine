@@ -13,8 +13,8 @@
 # Lines starting with # and blank lines are ignored.
 JC16|engine|armhf|RK3288|N|1|Denon DJ Prime 2|PRIME2|1.5.1-1.6.2,2.0.0,5.3.0
 JC11|engine|armhf|RK3288|N|1|Denon DJ Prime 4|PRIME4|1.3.2-1.6.2,2.0.0,2.4.0,3.4.0,4.0.0-4.3.0,5.3.0
-JC11S|engine|armhf|RK3288|Y|1|Denon DJ Prime 4+|PRIME4PLUS|5.0.4-5.3.0
-JP24|engine|arm64|RK3588|Y|1|Denon DJ Prime 4 G2|PRIME4G2|5.1.0-5.3.0
+JC11S|engine|armhf|RK3288|Y|1|Denon DJ Prime 4+|PRIME4PLUS|5.0.4-5.4.0
+JP24|engine|arm64|RK3588|Y|1|Denon DJ Prime 4 G2|PRIME4G2|5.1.0-5.4.0
 JP11|engine|armhf|RK3288|N|1|Denon DJ Prime GO|PRIMEGO|1.5.1-1.6.2,2.0.0,4.3.0,5.0.4-5.3.0
 JP11S|engine|armhf|RK3288|Y|1|Denon DJ Prime GO+|PRIMEGOPLUS|4.3.4,5.3.0
 JP07|engine|armhf|RK3288|N|1|Denon DJ SC5000 Prime|SC5000|1.0.1-1.6.2,2.0.0,5.0.4-5.3.0
@@ -33,8 +33,8 @@ ACV5S|mpc|armhf|RK3288|3.x only|1|MPC X SE|MPC-|3.9.1-3.10.0
 ACVC|mpc|arm64|RK3588|Y|1|MPC XL|MPC-|3.10.0
 ACV8|mpc|armhf|RK3288|3.x only|1|MPC Live|MPC-|3.9.1-3.10.0
 ACVB|mpc|armhf|RK3288|3.x only|1|MPC Live Mk 2|MPC-|3.9.1-3.10.0
-ACVG|mpc|arm64|RK3588|Y|1|MPC Live III|MPC-|3.10.0
-ACVA|mpc|armhf|RK3288|3.x only|1|MPC One|MPC-|3.9.1-3.10.0
+ACVG|mpc|arm64|RK3588|Y|1|MPC Live III|MPC-|3.10.0,3.11.0
+ACVA|mpc|armhf|RK3288|3.x only|1|MPC One|MPC-|3.9.1-3.10.0,3.11.0
 ACVA2|mpc|armhf|RK3288|3.x only|1|MPC One+|MPC-|3.9.1-3.10.0
 ACVA3|mpc|arm64|RK3588|Y|1|MPC One (Gen 2)|MPC-|3.10.0
 ACVM|mpc|armhf|RK3288|3.x only|1|MPC Key 61|MPC-|3.9.1-3.10.0
@@ -43,7 +43,7 @@ ACVR|mpc|armhf|RK3288|3.x only|1|MPC Key 37|MPC-|3.9.1-3.10.0
 ACVR2|mpc|arm64|RK3588|Y|1|MPC Key 37 (Gen 2)|MPC-|3.10.0
 ADA2|mpc|armhf|RK3288|?|1|Force|Force-|3.10.0
 ADA2S|mpc|arm64|RK3588|Y|1|Force (Gen 2)|Force-|3.10.0
-AC50|mpc-sample|arm64|RK3566|?|1|Akai MPC Sample|MPC Sample|1.3.0
+AC50|mpc-sample|arm64|RK3566|?|1|Akai MPC Sample|MPC Sample|1.3.0,1.4.0
 LDMD|drummodule|armhf|RK3288|?|1|Alesis Prime Drum Module|drummodule|1.5.2.3
 LDMF|drummodule|armhf|RK3288|?|1|Alesis Core Drum Module|drummodule|1.5.2.3
 HG06|headrush|armhf|RK3288|?|1|HeadRush Prime|HeadRush Prime|4.1.1,5.0.0,5.0.1,5.1.0,5.2.0

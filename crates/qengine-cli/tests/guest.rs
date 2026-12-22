@@ -268,6 +268,19 @@ fn transport_failures_and_timeouts() {
     assert_eq!((code, v["error"]["code"].as_str()), (4, Some("session_not_running")));
 }
 
+/// Typing before the guest's getty has the UART can deafen the console for the
+/// whole boot, so `access prepare` waits for the prompt first.
+#[test]
+fn prepare_types_nothing_before_the_prompt() {
+    let s = S::new();
+    let env = s.with(&[("FAKE_GUEST_BOOT", "6"), ("FAKE_GUEST_DEAF", "1")]);
+    s.instance("early");
+    let (_, v) = s.q_env(&["start", "early", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "30"]);
+    assert_eq!(code, 0, "{v}");
+}
+
 #[test]
 fn health_requires_one_stable_engine() {
     let s = S::new();

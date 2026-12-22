@@ -56,8 +56,8 @@ Code selects the product identity with `--product-code`. Version cells list firm
 |-------------------------|-------|--------|--------|-------|-------------|-------|-------|---------------|-------------|
 | Denon DJ Prime 2        | JC16  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | ?             | 5.3.0 |
 | Denon DJ Prime 4        | JC11  | RK3288 | N      | armv7 | 1.3.2-1.6.2 | 2.0.0, 2.4.0 | 3.4.0 | 4.0.0-4.3.0   | 5.3.0       |
-| Denon DJ Prime 4+       | JC11S | RK3288 | Y      | armv7 | –           | –     | ?     | ?             | 5.0.4-5.3.0 |
-| Denon DJ Prime 4 G2     | JP24  | RK3588 | Y      | arm64 | –           | –     | –     | –             | 5.1.0-5.3.0 |
+| Denon DJ Prime 4+       | JC11S | RK3288 | Y      | armv7 | –           | –     | ?     | ?             | 5.0.4-5.4.0 |
+| Denon DJ Prime 4 G2     | JP24  | RK3588 | Y      | arm64 | –           | –     | –     | –             | 5.1.0-5.4.0 |
 | Denon DJ Prime GO       | JP11  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | 4.3.0         | 5.0.4-5.3.0 |
 | Denon DJ Prime GO+      | JP11S | RK3288 | Y      | armv7 | –           | –     | –     | 4.3.4         | 5.3.0       |
 | Denon DJ SC5000 Prime   | JP07  | RK3288 | N      | armv7 | 1.0.1-1.6.2 | 2.0.0 | ?     | ?             | 5.0.4-5.3.0 |
@@ -83,8 +83,8 @@ Gen 1 and Gen 2 firmware use the same build command, with architecture detected 
 | MPC XL             | ACVC  | RK3588 | Y         | arm64 | –   | 3.10.0       |
 | MPC Live           | ACV8  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
 | MPC Live Mk 2      | ACVB  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC Live III       | ACVG  | RK3588 | Y         | arm64 | –   | 3.10.0       |
-| MPC One            | ACVA  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
+| MPC Live III       | ACVG  | RK3588 | Y         | arm64 | –   | 3.10.0, 3.11.0 |
+| MPC One            | ACVA  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0, 3.11.0 |
 | MPC One+           | ACVA2 | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
 | MPC One (Gen 2)    | ACVA3 | RK3588 | Y         | arm64 | –   | 3.10.0       |
 | MPC Key 61         | ACVM  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
@@ -101,7 +101,7 @@ QEngine supplies a virtual panel and host audio with silent inputs. Audio was he
 
 | Device | Code | Architecture | Firmware booted | Limits |
 | --- | --- | --- | --- | --- |
-| Akai MPC Sample | `AC50` | arm64, RK3566 | 1.3.0 | Host audio and virtual panel; factory library absent |
+| Akai MPC Sample | `AC50` | arm64, RK3566 | 1.3.0, 1.4.0 | Host audio and virtual panel; factory library absent |
 | Alesis Prime Drum Module | `LDMD` | armv7, RK3288 | 1.5.2.3 | Kit screen and touch; no audio device or full sample library |
 | Alesis Core Drum Module | `LDMF` | armv7, RK3288 | 1.5.2.3 | Kit screen and touch; no audio device or factory samples |
 | HeadRush Prime | `HG06` | armv7, RK3288 | 4.1.1, 5.0.0, 5.0.1, 5.1.0, 5.2.0 | Touch; silent audio |

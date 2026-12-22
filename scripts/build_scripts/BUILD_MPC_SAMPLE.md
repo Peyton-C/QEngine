@@ -1,5 +1,5 @@
 # MPC Sample
-QEngine boots MPC Sample 1.3.0 as `AC50` on RK3566 arm64, with a virtual panel and host audio. Install Docker, QEMU, Python 3, e2fsprogs and `file`; [Build](../../docs/BUILDING.md) covers host setup.
+QEngine boots MPC Sample 1.3.0 and 1.4.0 as `AC50` on RK3566 arm64, with a virtual panel and host audio. Install Docker, QEMU, Python 3, e2fsprogs and `file`; [Build](../../docs/BUILDING.md) covers host setup.
 
 ## Build
 Run from the repository root with Docker running:
@@ -21,7 +21,7 @@ QEngine detects the `mpc-sample` family and uses `build_mpc_rootfs.sh`. Each ins
 | Content | Bundled temporary project loads; separate factory content partition absent |
 | TEE | No extra shim needed to start the interface |
 
-Only arm64 `AC50` firmware 1.3.0 has been booted.
+Only arm64 `AC50` firmware 1.3.0 and 1.4.0 have been booted; audio and the panel were tried on 1.3.0.
 
 ## Controls
 Write commands to the panel FIFO in the guest:

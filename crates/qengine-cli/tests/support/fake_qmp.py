@@ -19,6 +19,9 @@ Environment:
   FAKE_QEMU_POWERDOWN "ignore" to ignore system_powerdown, as Engine OS does
   FAKE_QEMU_FAIL      exit 1 at once, as QEMU does on a bad option
   FAKE_GUEST_BOOT     seconds before the console answers, per boot
+  FAKE_GUEST_DEAF     bytes typed before the console answers that leave it deaf
+                      for good, as a full UART does; the prompt then shows on
+                      time in the log but nothing typed is read
   FAKE_GUEST_STATE    JSON file read on every probe: n_restarts, engine (false
                       for the wrapper alone), engine_pid, engine_start, active
   FAKE_GUEST_NO_DIAG  the guest has no diagnostics port
@@ -468,14 +471,24 @@ console_files = {}
 MARKED = re.compile(r"^echo (\S+)''BEGIN; (.*); echo \1''END \$\?$", re.S)
 
 
+typed_early = 0
+
+
 def serve_console(conn):
     """A serial console that echoes, asks for a login and runs marked commands."""
+    global typed_early
+    deaf_after = int(os.environ.get("FAKE_GUEST_DEAF", "0"))
     buf = b""
     try:
         while True:
             d = conn.recv(4096)
             if not d:
                 return
+            if deaf_after:
+                if not guest.ready():
+                    typed_early += len(d)
+                if typed_early > deaf_after:
+                    continue
             buf += d
             while b"\n" in buf:
                 raw, buf = buf.split(b"\n", 1)
@@ -538,7 +551,18 @@ for chardev in option("-chardev"):
     if f.get("logfile"):
         serial_log = f["logfile"]
         with open(serial_log, "a") as log:
-            log.write("fake console: login:\n")
+            if not os.environ.get("FAKE_GUEST_DEAF"):
+                log.write("fake console: login:\n")
+            else:
+                log.write("[    0.000000] Booting Linux on physical CPU 0x0\n")
+
+        def prompt():
+            while not guest.ready():
+                time.sleep(0.1)
+            with open(serial_log, "a") as log:
+                log.write("localhost login: ")
+        if os.environ.get("FAKE_GUEST_DEAF"):
+            threading.Thread(target=prompt, daemon=True).start()
     threading.Thread(target=accept_loop, args=(u, serve_console), daemon=True).start()
 
 

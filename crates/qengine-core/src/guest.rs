@@ -631,6 +631,14 @@ impl Console {
             deadline.min(Instant::now() + Duration::from_secs(3)),
         )?;
         let seen = self.take();
+        // Nothing back, not even the echo: no getty is reading yet, and more
+        // would only fill the UART (await_prompt).
+        if seen.is_empty() {
+            return Err(Error::timeout(
+                "serial_not_ready",
+                "the serial console did not answer a newline",
+            ));
+        }
         if wants_login(&seen) {
             self.send("root\n")?;
             self.read(
@@ -734,9 +742,51 @@ fn wants_login(seen: &str) -> bool {
     login.is_some_and(|l| shell.is_none_or(|p| l > p))
 }
 
+/// Whether this boot has put a login or shell prompt on the console. A session's
+/// log runs on across the guest's reboots, so only the last kernel's part counts.
+fn prompt_seen(log: &str) -> bool {
+    let boot = &log[log.rfind("Booting Linux on").unwrap_or(0)..];
+    boot.contains("login:") || boot.lines().last().is_some_and(|l| l.trim_end().ends_with('#'))
+}
+
+/// Wait, typing nothing, until the guest has shown a prompt. What is typed before
+/// the getty opens the UART waits in QEMU, and with more than the FIFO holds the
+/// console can stay deaf for that boot: ACVG 3.11.0 and JC11S 5.4.0 under TCG
+/// never echoed a byte when prepared from QEMU's start, and logged in at once
+/// when left alone until the prompt. A console gone quiet for QUIET without a
+/// prompt this knows is tried anyway, and so is one with no log.
+fn await_prompt(r: &Record, deadline: Instant) -> Result<()> {
+    const QUIET: Duration = Duration::from_secs(30);
+    let mut size = 0;
+    let mut changed = Instant::now();
+    while Instant::now() < deadline {
+        if session::effective_state(&session::read_record(&r.paths.dir)?).terminal() {
+            return Err(session_over(r));
+        }
+        let Ok(log) = std::fs::read(&r.paths.serial_log) else {
+            return Ok(());
+        };
+        if prompt_seen(&String::from_utf8_lossy(&log)) {
+            return Ok(());
+        }
+        if log.len() != size {
+            size = log.len();
+            changed = Instant::now();
+        } else if size > 0 && changed.elapsed() >= QUIET {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    Err(Error::timeout(
+        "serial_not_ready",
+        format!("session {} showed no prompt on its serial console in time", r.id),
+    ))
+}
+
 /// Wait for a shell on the serial console, logging in when asked.
 fn serial_ready(r: &Record, deadline: Instant) -> Result<(Console, u128)> {
     let started = Instant::now();
+    await_prompt(r, deadline)?;
     let mut last_err = None;
     while Instant::now() < deadline {
         if session::effective_state(&session::read_record(&r.paths.dir)?).terminal() {
@@ -1321,6 +1371,20 @@ mod tests {
         assert!(check_unit("a;b").is_err() && check_unit("").is_err());
         assert_eq!(base64ish::encode(b"\xffab"), "/2Fi");
         assert_eq!(base64ish::encode(b"a"), "YQ==");
+    }
+
+    #[test]
+    fn prompts_in_the_log() {
+        assert!(!prompt_seen(""));
+        assert!(!prompt_seen(
+            "[    0.0] Booting Linux on physical CPU 0x0\n[  1.0] more"
+        ));
+        assert!(prompt_seen("localhost login: [   58.6] audit: type=1334"));
+        assert!(prompt_seen("Booting Linux on physical CPU 0x0\nroot@localhost:~# "));
+        // Rebooted: the old boot's prompt says nothing about this one.
+        assert!(!prompt_seen(
+            "Booting Linux on x\nlocalhost login: \nBooting Linux on x\n[ 1.0] a"
+        ));
     }
 
     #[test]

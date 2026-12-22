@@ -418,7 +418,14 @@ ln -sf /dev/null /mnt/rootfs/etc/systemd/system/autovt@tty1.service
 
 
 echo "--- preloading dtshim into $APP_UNIT ---"
-# A drop-in rather than an edit, so the vendor unit stays as shipped. systemd
+# A drop-in rather than an edit, so the vendor unit stays as shipped. It is named
+# to sort first, unlike Engine's qengine.conf: MPC's mods set LD_PRELOAD from
+# drop-ins of their own, and open-mpc's addin installer writes 90-mpc-addins.conf
+# where /etc is read-only, which this file's old name, override.conf, sorted after
+# and overrode (MPC Remote on ACVG 3.11.0). keep_unit_preload covers a mod that
+# then replaces the list instead of adding to it. On RK3288 an override.conf that
+# an installer edited in the guest stays in /etc's overlay across --force and
+# still wins, with the shims it was written with. systemd
 # reads drop-ins after the main unit and last assignment wins for a given
 # variable, so this would silently replace an LD_PRELOAD the vendor unit set.
 # Nothing in this firmware sets one; the guard keeps that from becoming a silent
@@ -457,10 +464,12 @@ if [ "$IS_MPC" = 1 ] || [ "$APP_UNIT" = ac50.service ] ||
     PRELOAD="$PRELOAD:/root/alsashim.so"
 fi
 mkdir -p "/mnt/rootfs/etc/systemd/system/$APP_UNIT.d"
-cat > "/mnt/rootfs/etc/systemd/system/$APP_UNIT.d/override.conf" <<EOF
+APP_DROPIN="/mnt/rootfs/etc/systemd/system/$APP_UNIT.d/10-qengine.conf"
+cat > "$APP_DROPIN" <<EOF
 [Service]
 Environment=LD_PRELOAD=$PRELOAD
 EOF
+keep_unit_preload /mnt/rootfs "$APP_UNIT" "$PRELOAD"
 
 if [ "$IS_MPC" = 1 ] || [ "$APP_UNIT" = ac50.service ]; then
     echo "--- giving MPC a sound card, and its output to QEMU's ---"
@@ -538,7 +547,7 @@ pcm.qengine_mpc {
 EOF
         MAIN_PCM_ENV=" ALSASHIM_MAIN_PCM=default"
     fi
-    cat >> "/mnt/rootfs/etc/systemd/system/$APP_UNIT.d/override.conf" <<EOF
+    cat >> "$APP_DROPIN" <<EOF
 Environment=ALSASHIM_AS=off ALSASHIM_NOPLUG=1 ALSASHIM_BUFFER_SCALE=1 ALSASHIM_MIDI_CARD=-1
 Environment=ALSASHIM_CUE_PCM=plughw:$QEMU_CARD ALSASHIM_CUE_CHANNEL=1$MAIN_PCM_ENV
 
@@ -606,7 +615,7 @@ EOF
     ln -sf ../vx5surface.service \
         /mnt/rootfs/etc/systemd/system/multi-user.target.wants/vx5surface.service
 
-    cat >> /mnt/rootfs/etc/systemd/system/HV03.service.d/override.conf <<'EOF'
+    cat >> "$APP_DROPIN" <<'EOF'
 Environment=ALSASHIM_AS=off ALSASHIM_NOPLUG=1 ALSASHIM_BUFFER_SCALE=1 ALSASHIM_MIDI_CARD=-1
 Environment=ALSASHIM_CUE_PCM=plughw:Intel ALSASHIM_CUE_CHANNEL=1
 Environment=ALSASHIM_INPUT_WAV=/data/input.wav

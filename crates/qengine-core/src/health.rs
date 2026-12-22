@@ -2,12 +2,18 @@
 //!
 //! Each observation carries its source, status and age, so a caller can tell a
 //! fresh failure from a stale success and a probe that cannot run here from one
-//! that ran and failed. The stable-Engine check samples engine.service over a
-//! window and passes only if every sample saw the unit active and running,
-//! zero restarts and the same live /usr/Engine/Engine in the unit's cgroup:
-//! same PID, same start time, same boot. The unit's MainPID is the launcher
-//! shell, which outlives Engine across a soft reset, so it alone never passes.
-//! A stable process proves neither a responsive UI nor playback.
+//! that ran and failed. The stable-application check samples the family's unit
+//! over a window and passes only if every sample saw the unit active and
+//! running, zero restarts and the same live application in the unit's cgroup:
+//! same PID, same start time, same boot. The unit and the executables come from
+//! the registry (guest.rs). On Engine the unit's MainPID is the launcher shell,
+//! which outlives Engine across a soft reset, so it alone never passes, and an
+//! older MPC's is systemd-inhibit. A stable process proves neither a responsive
+//! UI nor playback.
+//!
+//! `app_process` is that check for every family. `engine_process` is the same
+//! one on Engine, as it was before there was another, and unsupported elsewhere,
+//! as are the observations MONTERO makes.
 //!
 //! Where the build has MONTERO's health probe, UI responsiveness and
 //! initialization come from it, through the guest's collector (identity.rs),
@@ -17,7 +23,7 @@
 
 use crate::collect;
 use crate::error::{Error, Result, Status};
-use crate::guest::{self, GuestProc, SshTarget, UnitProbe};
+use crate::guest::{self, GuestApp, GuestProc, SshTarget, UnitProbe};
 use crate::identity;
 use crate::instance::Repo;
 use crate::qmp::Qmp;
@@ -66,15 +72,19 @@ pub struct Sample {
     pub sub_state: Option<String>,
     pub n_restarts: Option<u32>,
     pub main_pid: Option<i32>,
-    pub engine: Option<GuestProc>,
+    /// The application, serialized as `engine` in engine_process.
+    pub app: Option<GuestProc>,
     pub error: Option<String>,
 }
 
 pub struct HealthRequest<'a> {
-    /// None for whichever unit runs Engine in this guest.
+    /// None for whichever unit runs the application in this guest.
     pub unit: Option<&'a str>,
     pub observe: Duration,
     pub interval: Duration,
+    /// The application, whatever the family.
+    pub require_stable_app: bool,
+    /// The same on Engine, refused elsewhere.
     pub require_stable_engine: bool,
     /// How old the probe's last sample may be before the UI is stale.
     pub stale_after: Duration,
@@ -86,6 +96,7 @@ pub struct HealthRequest<'a> {
 pub const OBSERVATIONS: &[&str] = &[
     "vm",
     "guest_access",
+    "app_process",
     "engine_process",
     "quit_history",
     "build_identity",
@@ -98,15 +109,16 @@ pub const OBSERVATIONS: &[&str] = &[
     "audio_output",
 ];
 
-/// Why a window of samples is not a stable Engine, or nothing if it is.
-pub fn stability_problems(samples: &[Sample], observe: Duration, interval: Duration) -> Vec<String> {
+/// Why a window of samples is not a stable application, or nothing if it is.
+/// `name` is what the reasons call it: Engine, MPC, MPC Sample.
+pub fn stability_problems(samples: &[Sample], observe: Duration, interval: Duration, name: &str) -> Vec<String> {
     let mut why = Vec::new();
     let Some(first) = samples.first() else {
         return vec!["no samples".into()];
     };
-    let identity = first.engine.clone();
+    let identity = first.app.clone();
     if identity.is_none() {
-        why.push("no Engine process in the unit's cgroup".into());
+        why.push(format!("no {name} process in the unit's cgroup"));
     }
     let mut prev = 0u128;
     // An interval, plus the time a probe may take.
@@ -142,10 +154,10 @@ pub fn stability_problems(samples: &[Sample], observe: Duration, interval: Durat
         if s.boot_id != first.boot_id {
             why.push(format!("the guest rebooted by {} ms", s.t_ms));
         }
-        if identity.is_some() && s.engine != identity {
-            why.push(match &s.engine {
-                None => format!("Engine gone at {} ms", s.t_ms),
-                Some(e) => format!("Engine replaced by pid {} at {} ms", e.pid, s.t_ms),
+        if identity.is_some() && s.app != identity {
+            why.push(match &s.app {
+                None => format!("{name} gone at {} ms", s.t_ms),
+                Some(e) => format!("{name} replaced by pid {} at {} ms", e.pid, s.t_ms),
             });
         }
     }
@@ -160,31 +172,59 @@ pub fn stability_problems(samples: &[Sample], observe: Duration, interval: Durat
     why
 }
 
-fn sample_of(t_ms: u128, p: &Result<UnitProbe>) -> Sample {
-    match p {
-        Ok(p) => Sample {
-            t_ms,
-            ok: true,
-            boot_id: Some(p.boot_id.clone()),
-            active_state: Some(p.active_state.clone()),
-            sub_state: Some(p.sub_state.clone()),
-            n_restarts: p.n_restarts,
-            main_pid: p.main_pid,
-            engine: p.engine().cloned(),
-            error: None,
-        },
-        Err(e) => Sample {
-            t_ms,
-            ok: false,
-            boot_id: None,
-            active_state: None,
-            sub_state: None,
-            n_restarts: None,
-            main_pid: None,
-            engine: None,
-            error: Some(format!("{}: {}", e.code, e.message)),
-        },
+/// What one look at the guest gave: the unit's probe, or the boot alone where
+/// there is no unit to look at.
+enum Look {
+    Unit(UnitProbe),
+    Boot(String),
+}
+
+impl Look {
+    fn unit(&self) -> Option<&UnitProbe> {
+        match self {
+            Look::Unit(p) => Some(p),
+            Look::Boot(_) => None,
+        }
     }
+
+    fn boot_id(&self) -> &str {
+        match self {
+            Look::Unit(p) => &p.boot_id,
+            Look::Boot(b) => b,
+        }
+    }
+}
+
+fn app_of(p: &UnitProbe, app: &GuestApp) -> Option<GuestProc> {
+    app.application.as_ref().and_then(|a| p.app(a)).cloned()
+}
+
+fn sample_of(t_ms: u128, look: &Result<Look>, app: &GuestApp) -> Sample {
+    let p = look.as_ref().ok().and_then(Look::unit);
+    Sample {
+        t_ms,
+        ok: look.is_ok(),
+        boot_id: look.as_ref().ok().map(|l| l.boot_id().to_string()),
+        active_state: p.map(|p| p.active_state.clone()),
+        sub_state: p.map(|p| p.sub_state.clone()),
+        n_restarts: p.and_then(|p| p.n_restarts),
+        main_pid: p.and_then(|p| p.main_pid),
+        app: p.and_then(|p| app_of(p, app)),
+        error: look.as_ref().err().map(|e| format!("{}: {}", e.code, e.message)),
+    }
+}
+
+/// The samples as engine_process has always had them, with `engine` for `app`.
+fn engine_samples(samples: &[Sample]) -> Value {
+    let mut v = serde_json::to_value(samples).unwrap_or_default();
+    for s in v.as_array_mut().into_iter().flatten() {
+        if let Some(o) = s.as_object_mut()
+            && let Some(p) = o.remove("app")
+        {
+            o.insert("engine".into(), p);
+        }
+    }
+    v
 }
 
 fn vm_observation(r: &Record) -> Observation {
@@ -214,19 +254,33 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     }
     let r = session::find(repo, id)?;
     guest::running(&r)?;
+    let app = GuestApp::of(repo, &r)?;
+    if req.require_stable_engine {
+        app.require_engine("--require-stable-engine", "--require-stable-app")?;
+    }
+    if req.require_stable_app {
+        app.require()?;
+    }
     let target = SshTarget::from_record(&r)?;
-    let unit = match req.unit {
-        Some(u) => u.to_string(),
-        None => guest::engine_unit(&r, &target, Instant::now() + Duration::from_secs(10))
-            .unwrap_or_else(|| guest::ENGINE_UNITS[0].to_string()),
+    // None for a family with nothing recorded, never another family's unit.
+    let unit = match (req.unit, &app.application) {
+        (Some(u), _) => Some(u.to_string()),
+        (None, Some(a)) => guest::app_unit(&r, &target, a, Instant::now() + Duration::from_secs(10))
+            .or_else(|| a.units.first().cloned()),
+        (None, None) => None,
     };
-    guest::check_unit(&unit)?;
-    let unit = unit.as_str();
+    if let Some(u) = &unit {
+        guest::check_unit(u)?;
+    }
+    let unit = unit.as_deref();
     let mut observations = Vec::new();
 
     // The probe's collector, once before the window and once after it, so
     // the heartbeat has to advance across it.
-    let early = identity::probe(&r, &target, None, Instant::now() + Duration::from_secs(10)).ok();
+    let early = app
+        .is_engine()
+        .then(|| identity::probe(&r, &target, None, Instant::now() + Duration::from_secs(10)).ok())
+        .flatten();
     let started = Instant::now();
     let window_end = started + req.observe;
     let mut samples = Vec::new();
@@ -234,8 +288,12 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     // so the last sample is never short of it.
     let (probe_at, probe) = loop {
         let t = Instant::now();
-        let p = guest::unit_probe(&r, &target, unit, t + Duration::from_secs(5));
-        samples.push(sample_of(t.duration_since(started).as_millis(), &p));
+        let until = t + Duration::from_secs(5);
+        let p = match unit {
+            Some(u) => guest::unit_probe(&r, &target, u, &app, until).map(Look::Unit),
+            None => guest::boot_probe(&r, &target, until).map(Look::Boot),
+        };
+        samples.push(sample_of(t.duration_since(started).as_millis(), &p, &app));
         if t >= window_end {
             break (t, p);
         }
@@ -260,21 +318,31 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
         Some(probe_at),
         json!({ "samples": samples.len(), "failed": samples.iter().filter(|s| !s.ok).count() }),
     ));
-    // Quit history for this boot, from what the launcher and systemd logged.
+    // Quit history for this boot, from what systemd and Engine's launcher
+    // logged.
     let qat = Instant::now();
     let r = session::find(repo, id).unwrap_or(r);
-    let q = guest::run(
-        &r,
-        &target,
-        &format!("journalctl -b 0 -u {} -o json --no-pager", guest::shell_quote(unit)),
-        qat + Duration::from_secs(10),
-        16 << 20,
-    );
+    let q = unit.map(|u| {
+        guest::run(
+            &r,
+            &target,
+            &format!("journalctl -b 0 -u {} -o json --no-pager", guest::shell_quote(u)),
+            qat + Duration::from_secs(10),
+            16 << 20,
+        )
+    });
     let mut starts = None;
     let quit_obs = match q {
-        Ok(o) if o.exit_code == 0 => {
+        None => obs(
+            "quit_history",
+            "journal",
+            "unsupported",
+            None,
+            json!({ "reason": app.unknown_reason() }),
+        ),
+        Some(Ok(o)) if o.exit_code == 0 => {
             let mut lines = o.stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
-            let events = collect::quit_events(&r, unit, &mut lines);
+            let events = collect::quit_events(&r, unit.unwrap_or_default(), app.is_engine(), &mut lines);
             starts = Some(events.iter().filter(|e| e.kind == "unit_started").count());
             let exits = events
                 .iter()
@@ -293,14 +361,14 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
                 json!({ "boot": "current", "exits": exits, "events": events }),
             )
         }
-        Ok(o) => obs(
+        Some(Ok(o)) => obs(
             "quit_history",
             "journal",
             "unavailable",
             Some(qat),
             json!({ "exit_code": o.exit_code, "stderr": o.stderr }),
         ),
-        Err(e) => obs(
+        Some(Err(e)) => obs(
             "quit_history",
             "journal",
             "unavailable",
@@ -314,10 +382,10 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     // firmware is too much to read through in time under TCG.
     let mut restarts_source = "systemd";
     let no_nrestarts = samples.iter().filter(|s| s.ok).all(|s| s.n_restarts.is_none());
-    if no_nrestarts {
+    if no_nrestarts && let Some(u) = unit {
         let cmd = format!(
             "journalctl -b 0 _PID=1 UNIT={} -o cat --no-pager",
-            guest::shell_quote(unit)
+            guest::shell_quote(u)
         );
         starts = guest::run(&r, &target, &cmd, Instant::now() + Duration::from_secs(10), 1 << 20)
             .ok()
@@ -325,44 +393,72 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
             .map(|o| o.stdout.lines().filter(|l| l.starts_with("Started ")).count())
             .or(starts);
     }
-    if no_nrestarts && let Some(n) = starts {
+    // No start at all is a journal that lost them, not a unit that never
+    // restarted: the count stays unknown, which is not stable.
+    if no_nrestarts && let Some(n) = starts.and_then(|n| n.checked_sub(1)) {
         restarts_source = "journal";
         for s in samples.iter_mut().filter(|s| s.ok) {
-            s.n_restarts = Some(n.saturating_sub(1) as u32);
+            s.n_restarts = Some(n as u32);
         }
     }
-    let problems = stability_problems(&samples, req.observe, req.interval);
-    let stable = problems.is_empty();
-    let engine_detail = json!({
-        "unit": unit,
-        "stable": stable,
-        "problems": problems,
-        "identity": samples.first().and_then(|s| s.engine.clone()),
-        "main_pid": samples.first().and_then(|s| s.main_pid),
-        "restarts_source": restarts_source,
-        "window_ms": req.observe.as_millis(),
-        "interval_ms": req.interval.as_millis(),
-        "last": probe.as_ref().ok(),
-        "samples": samples,
+    // Whether it was stable, None for a family whose application is unknown.
+    let name = app.application.as_ref().map(|a| a.name());
+    let problems = name
+        .as_ref()
+        .map(|n| stability_problems(&samples, req.observe, req.interval, n));
+    let stable = problems.as_ref().map(|p| p.is_empty());
+    let detail = |samples: Value| {
+        json!({
+            "unit": unit,
+            "stable": stable,
+            "problems": problems.clone().unwrap_or_default(),
+            "identity": samples_identity(&samples),
+            "main_pid": samples[0]["main_pid"],
+            "restarts_source": restarts_source,
+            "window_ms": req.observe.as_millis(),
+            "interval_ms": req.interval.as_millis(),
+            "last": probe.as_ref().ok().and_then(Look::unit),
+            "samples": samples,
+        })
+    };
+    let process_status = match (&probe, stable) {
+        (_, None) => "unsupported",
+        (Err(_), _) => "unavailable",
+        (Ok(_), Some(true)) => "ok",
+        (Ok(_), Some(false)) => "failed",
+    };
+    let mut d = detail(serde_json::to_value(&samples).unwrap_or_default());
+    d["name"] = json!(name);
+    d["family"] = json!(app.family);
+    d["executables"] = json!(app.application.as_ref().map(|a| &a.executables));
+    if stable.is_none() {
+        d["reason"] = json!(app.unknown_reason());
+    }
+    observations.push(obs("app_process", "systemd_cgroup", process_status, Some(probe_at), d));
+    observations.push(if app.is_engine() {
+        obs(
+            "engine_process",
+            "systemd_cgroup",
+            process_status,
+            Some(probe_at),
+            detail(engine_samples(&samples)),
+        )
+    } else {
+        obs(
+            "engine_process",
+            "systemd_cgroup",
+            "unsupported",
+            None,
+            json!({ "reason": format!("{} does not run Engine; app_process is its application", app.family) }),
+        )
     });
-    observations.push(obs(
-        "engine_process",
-        "systemd_cgroup",
-        match (&probe, stable) {
-            (Err(_), _) => "unavailable",
-            (Ok(_), true) => "ok",
-            (Ok(_), false) => "failed",
-        },
-        Some(probe_at),
-        engine_detail,
-    ));
 
     observations.push(quit_obs);
 
     // Identity, registrations and the probe, from one look at the guest after
-    // the window, against the live Engine the last sample saw.
+    // the window, against the live application the last sample saw.
     let iat = Instant::now();
-    let live = probe.as_ref().ok().and_then(|p| p.engine().cloned());
+    let live = probe.as_ref().ok().and_then(Look::unit).and_then(|p| app_of(p, &app));
     let manifest_read = identity::session_manifest(&r);
     let manifest = identity::manifest_of(&manifest_read);
     let session_build = r.identity["instance_build"]["build_id"].as_str();
@@ -370,9 +466,9 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     let mut last_check = json!(null);
     match &late {
         Ok(g) => {
-            // The Engine the last sample saw may have gone since; a heartbeat
+            // The process the last sample saw may have gone since; a heartbeat
             // the collector still holds from it is not this moment's.
-            let probe_boot = probe.as_ref().map(|p| p.boot_id.clone()).unwrap_or_default();
+            let probe_boot = probe.as_ref().map(|p| p.boot_id().to_string()).unwrap_or_default();
             let live = live.clone().filter(|e| g.engine_still(e, &probe_boot));
             let check = identity::manifest_check(&manifest_read, &g.manifest, session_build);
             let status = match check["status"].as_str() {
@@ -387,46 +483,57 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
                 Some(iat),
                 check.clone(),
             ));
-            let regs = identity::registrations(
-                manifest,
-                g.montero_log.as_deref(),
-                live.as_ref(),
-                g.maps_montero,
-                g.collector_installed,
-            );
+            let regs = if app.is_engine() {
+                identity::registrations(
+                    manifest,
+                    g.montero_log.as_deref(),
+                    live.as_ref(),
+                    g.maps_montero,
+                    g.collector_installed,
+                )
+            } else {
+                identity::not_engine(&app.family)
+            };
             let status = match regs["status"].as_str() {
                 Some("verified" | "uninstrumented") => "ok",
                 Some("mismatch") => "failed",
                 Some("inconclusive") => "unavailable",
                 _ => "unsupported",
             };
-            observations.push(obs("mods", "montero_log", status, Some(iat), regs.clone()));
-            let p = identity::evaluate_probe(manifest, g, live.as_ref(), early.as_ref(), req.stale_after);
+            // Nothing was observed of what the family cannot have.
+            let at = app.is_engine().then_some(iat);
+            observations.push(obs("mods", "montero_log", status, at, regs.clone()));
+            let p = if app.is_engine() {
+                identity::evaluate_probe(manifest, g, live.as_ref(), early.as_ref(), req.stale_after)
+            } else {
+                identity::ProbeReport::not_engine(&app.family)
+            };
             observations.push(obs(
                 "health_collector",
                 "collector",
                 p.collector.0,
-                Some(iat),
+                at,
                 p.collector.1.clone(),
             ));
             observations.push(obs(
                 "ui_responsiveness",
                 "montero_probe",
                 p.ui_responsiveness.0,
-                Some(iat),
+                at,
                 p.ui_responsiveness.1.clone(),
             ));
             observations.push(obs(
                 "initialization",
                 "montero_probe",
                 p.initialization.0,
-                Some(iat),
+                at,
                 p.initialization.1.clone(),
             ));
             last_check = json!({
                 "at": session::now(),
                 "boot_id": g.boot_id,
-                "engine": live.as_ref().map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks })),
+                "engine": live.as_ref().filter(|_| app.is_engine()).map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks })),
+                "application": live.as_ref().map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks })),
                 "manifest": check["status"],
                 "guest_build_id": check["guest"]["build_id"],
                 "mods": regs["status"],
@@ -444,7 +551,11 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
                 ("ui_responsiveness", "montero_probe"),
                 ("initialization", "montero_probe"),
             ] {
-                observations.push(obs(name, source, "unavailable", Some(iat), d.clone()));
+                observations.push(if name == "build_identity" || app.is_engine() {
+                    obs(name, source, "unavailable", Some(iat), d.clone())
+                } else {
+                    obs(name, source, "unsupported", None, identity::not_engine(&app.family))
+                });
             }
         }
     }
@@ -462,7 +573,9 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
         None,
         json!({ "note": "take one with `qengine screenshot` and classify it" }),
     ));
-    let deck_why = if manifest.is_some_and(|m| m["build"]["profile"] == "ci") {
+    let deck_why = if !app.is_engine() {
+        "only Engine has decks to report"
+    } else if manifest.is_some_and(|m| m["build"]["profile"] == "ci") {
         "ci's device state probes are not built yet"
     } else {
         "needs ci's device state probes, which are not built yet"
@@ -487,7 +600,7 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
         .collect();
     // Nothing required is accepted from a guest known to be another build.
     if let Some(b) = observations.iter().find(|o| o.name == "build_identity")
-        && (!req.require.is_empty() || req.require_stable_engine)
+        && (!req.require.is_empty() || req.require_stable_engine || req.require_stable_app)
         && b.status == "failed"
         && !req.require.iter().any(|n| n == "build_identity")
     {
@@ -500,19 +613,29 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
         "session": r.id,
         "build_id": manifest.and_then(|m| m["build_id"].as_str()),
         "observations": observations,
+        "family": app.family,
+        "require_stable_app": req.require_stable_app,
+        // Null where the family's application is not known.
+        "stable_app": stable,
         "require_stable_engine": req.require_stable_engine,
-        "stable_engine": stable,
+        // Null where there is no Engine to be stable.
+        "stable_engine": stable.filter(|_| app.is_engine()),
         "required": req.require,
         "unmet": unmet,
     });
-    if req.require_stable_engine && !stable {
+    if (req.require_stable_engine || req.require_stable_app) && stable != Some(true) {
         return Err(Error::new(
             Status::GuestFailure,
-            "engine_unstable",
+            if req.require_stable_engine {
+                "engine_unstable"
+            } else {
+                "app_unstable"
+            },
             format!(
-                "Engine was not stable for the {} s window: {}",
+                "{} was not stable for the {} s window: {}",
+                name.as_deref().unwrap_or("the application"),
                 req.observe.as_secs(),
-                problems_of(&report).join("; ")
+                problems.unwrap_or_default().join("; ")
             ),
         )
         .with_details(report));
@@ -528,24 +651,19 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     Ok(report)
 }
 
-fn problems_of(report: &Value) -> Vec<String> {
-    report["observations"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|o| o["name"] == "engine_process")
-        .and_then(|o| o["detail"]["problems"].as_array())
-        .into_iter()
-        .flatten()
-        .filter_map(|p| p.as_str().map(str::to_string))
-        .collect()
+/// The application the first sample saw, which every other must see again.
+fn samples_identity(samples: &Value) -> Value {
+    let first = &samples[0];
+    first.get("app").or(first.get("engine")).cloned().unwrap_or(Value::Null)
 }
 
 #[derive(Debug, Clone)]
 pub enum GuestUntil {
     Access,
     ServiceActive(String),
-    /// None for whichever unit runs Engine in this guest.
+    /// The family's application. None for whichever unit runs it in this guest.
+    AppRunning(Option<String>),
+    /// The same on Engine, refused elsewhere.
     EngineRunning(Option<String>),
 }
 
@@ -554,8 +672,18 @@ pub enum GuestUntil {
 pub fn wait(repo: &Repo, id: &str, until: &GuestUntil, timeout: Duration) -> Result<Value> {
     let started = Instant::now();
     let deadline = started + timeout;
-    if let GuestUntil::ServiceActive(u) | GuestUntil::EngineRunning(Some(u)) = until {
+    if let GuestUntil::ServiceActive(u) | GuestUntil::AppRunning(Some(u)) | GuestUntil::EngineRunning(Some(u)) = until {
         guest::check_unit(u)?;
+    }
+    let app = GuestApp::of(repo, &session::find(repo, id)?)?;
+    match until {
+        GuestUntil::AppRunning(_) => {
+            app.require()?;
+        }
+        GuestUntil::EngineRunning(_) => {
+            app.require_engine("engine-running", "app-running")?;
+        }
+        GuestUntil::Access | GuestUntil::ServiceActive(_) => {}
     }
     let mut resolved: Option<String> = None;
     let mut last: Value = Value::Null;
@@ -586,22 +714,31 @@ pub fn wait(repo: &Repo, id: &str, until: &GuestUntil, timeout: Duration) -> Res
                         Err(e) => last = json!({ "error": e.code, "message": e.message }),
                     }
                 }
-                GuestUntil::ServiceActive(_) | GuestUntil::EngineRunning(_) => {
-                    let u = match until {
-                        GuestUntil::ServiceActive(u) | GuestUntil::EngineRunning(Some(u)) => u.clone(),
-                        _ => {
-                            if resolved.is_none() {
-                                resolved = guest::engine_unit(&r, &target, step);
-                            }
-                            resolved.clone().unwrap_or_else(|| guest::ENGINE_UNITS[0].to_string())
+                GuestUntil::ServiceActive(u) => match guest::unit_probe(&r, &target, u, &app, step) {
+                    Ok(p) if p.active() => {
+                        return Ok(json!({ "probe": p, "elapsed_ms": started.elapsed().as_millis() }));
+                    }
+                    Ok(p) => last = serde_json::to_value(&p).unwrap_or_default(),
+                    Err(e) => last = json!({ "error": e.code, "message": e.message }),
+                },
+                GuestUntil::AppRunning(unit) | GuestUntil::EngineRunning(unit) => {
+                    let application = app.require()?;
+                    let u = unit.clone().or_else(|| {
+                        if resolved.is_none() {
+                            resolved = guest::app_unit(&r, &target, application, step);
                         }
-                    };
-                    match guest::unit_probe(&r, &target, &u, step) {
+                        resolved.clone().or(application.units.first().cloned())
+                    });
+                    match guest::unit_probe(&r, &target, &u.unwrap_or_default(), &app, step) {
                         Ok(p) => {
-                            let done =
-                                p.active() && (matches!(until, GuestUntil::ServiceActive(_)) || p.engine().is_some());
-                            if done {
-                                return Ok(json!({ "probe": p, "elapsed_ms": started.elapsed().as_millis() }));
+                            if p.active()
+                                && let Some(live) = p.app(application)
+                            {
+                                let mut v = json!({ "probe": p, "elapsed_ms": started.elapsed().as_millis() });
+                                if matches!(until, GuestUntil::AppRunning(_)) {
+                                    v["app"] = json!(live);
+                                }
+                                return Ok(v);
                             }
                             last = serde_json::to_value(&p).unwrap_or_default();
                         }
@@ -611,9 +748,19 @@ pub fn wait(repo: &Repo, id: &str, until: &GuestUntil, timeout: Duration) -> Res
             }
         }
         if Instant::now() >= deadline {
+            // MPC Sample's application takes the guest's network down as it
+            // starts, and with it access prepared before that.
+            let lost = !app.is_engine() && last["error"].is_string();
             return Err(Error::timeout(
                 "wait_timeout",
-                format!("session {id} did not reach the state in time; it continues"),
+                format!(
+                    "session {id} did not reach the state in time; it continues{}",
+                    if lost {
+                        ", but its guest does not answer over SSH: run `qengine access prepare` again"
+                    } else {
+                        ""
+                    }
+                ),
             )
             .with_details(json!({ "state": eff, "last": last })));
         }
@@ -625,6 +772,10 @@ pub fn wait(repo: &Repo, id: &str, until: &GuestUntil, timeout: Duration) -> Res
 mod tests {
     use super::*;
 
+    fn stability_problems(samples: &[Sample], observe: Duration, interval: Duration) -> Vec<String> {
+        super::stability_problems(samples, observe, interval, "Engine")
+    }
+
     fn s(t: u128, restarts: u32, engine: Option<(i32, u64)>) -> Sample {
         Sample {
             t_ms: t,
@@ -634,10 +785,10 @@ mod tests {
             sub_state: Some("running".into()),
             n_restarts: Some(restarts),
             main_pid: Some(400),
-            engine: engine.map(|(pid, st)| GuestProc {
+            app: engine.map(|(pid, st)| GuestProc {
                 pid,
                 start_ticks: st,
-                exe: guest::ENGINE_EXE.into(),
+                exe: "/usr/Engine/Engine".into(),
             }),
             error: None,
         }
@@ -649,10 +800,10 @@ mod tests {
         let good: Vec<Sample> = (0..4).map(|n| s(n * 1000, 0, Some((420, 9)))).collect();
         assert!(stability_problems(&good, w, i).is_empty());
         let mut replaced: Vec<Sample> = (0..4).map(|n| s(n * 1000, 0, Some((420, 9)))).collect();
-        replaced[2].engine = Some(GuestProc {
+        replaced[2].app = Some(GuestProc {
             pid: 420,
             start_ticks: 99,
-            exe: guest::ENGINE_EXE.into(),
+            exe: "/usr/Engine/Engine".into(),
         });
         assert!(
             !stability_problems(&replaced, w, i).is_empty(),
@@ -671,5 +822,12 @@ mod tests {
         let wide = vec![s(0, 0, Some((420, 9))), s(3000, 0, Some((420, 9)))];
         assert!(stability_problems(&wide, w, Duration::from_secs(15)).is_empty());
         assert!(!stability_problems(&wide[..1], w, Duration::from_secs(15)).is_empty());
+        // The reasons name the application, and say Engine only of Engine.
+        let named = |s: &[Sample]| super::stability_problems(s, w, i, "MPC Sample").join("; ");
+        assert!(named(&replaced).contains("MPC Sample replaced by pid 420 at 2000 ms"));
+        assert!(named(&wrapper_only).contains("no MPC Sample process in the unit's cgroup"));
+        let gone: Vec<Sample> = (0..4).map(|n| s(n * 1000, 0, (n < 2).then_some((420, 9)))).collect();
+        assert!(named(&gone).contains("MPC Sample gone at 2000 ms"));
+        assert!(!named(&gone).contains("Engine"));
     }
 }

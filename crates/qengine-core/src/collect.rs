@@ -25,12 +25,16 @@
 //! cover, a boot with no journal or a launcher that logs nothing, is listed.
 //! None of this needs MONTERO, so ci-minimal gets the same.
 //!
+//! All of the launcher's part is Engine's. Another family's application has no
+//! such launcher, so its history is what systemd logged about its unit, tied to
+//! its own process, and a line of its output is never read as a quit reason.
+//!
 //! identity.json holds the instance's manifest, the guest's copy checked
 //! against it, the mods the live Engine registered and the probe's collector,
 //! beside the runtime's identity.
 
 use crate::error::{Error, Result};
-use crate::guest::{self, GuestProc, SshTarget};
+use crate::guest::{self, GuestApp, GuestProc, SshTarget};
 use crate::identity;
 use crate::instance::Repo;
 use crate::session::{self, Record};
@@ -42,13 +46,17 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-/// One thing the launcher or systemd said about Engine ending or restarting.
+/// One thing the launcher or systemd said about the application ending or
+/// restarting.
 #[derive(Debug, Clone, Serialize)]
 pub struct QuitEvent {
     pub session: String,
     pub boot_id: Option<String>,
-    /// The Engine process this most likely ended: the last one a probe saw start
-    /// before it in the same boot. Null when no probe saw one.
+    /// The application process this most likely ended: the last one a probe saw
+    /// start before it in the same boot. Null when no probe saw one.
+    pub app_pid: Option<i32>,
+    pub app_start_ticks: Option<u64>,
+    /// The same process where it is Engine, null on any other family.
     pub engine_pid: Option<i32>,
     pub engine_start_ticks: Option<u64>,
     /// The guest's wall clock when journald stored it, and the boot-relative
@@ -67,9 +75,9 @@ pub struct QuitEvent {
     pub restart_count: Option<u32>,
     pub message: String,
     pub cursor: Option<String>,
-    /// For an exit: what shows that the Engine process it names has gone.
+    /// For an exit: what shows that the process it names has gone.
     /// child_exit_seen, launcher_logged_after_exit, unconfirmed, contradicted
-    /// (that process is still the live Engine) or unattributed (no process
+    /// (that process is still the live one) or unattributed (no process
     /// known).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<&'static str>,
@@ -90,7 +98,7 @@ fn same_boot(a: &str, b: &str) -> bool {
     a.replace('-', "") == b.replace('-', "")
 }
 
-/// Mark each exit with what confirms it. `live` is the Engine a probe sees
+/// Mark each exit with what confirms it. `live` is the application a probe sees
 /// now and `live_boot` the boot whose processes that probe read completely,
 /// when it did; `current_boot` is the boot the guest is in now, which can be
 /// known when its processes are not, as after a reboot between two probes.
@@ -108,8 +116,8 @@ pub fn confirm(
         }
         let boot = events[i].boot_id.clone().unwrap_or_default();
         let Some((pid, start)) = events[i]
-            .engine_pid
-            .zip(events[i].engine_start_ticks)
+            .app_pid
+            .zip(events[i].app_start_ticks)
             .filter(|_| !boot.is_empty())
         else {
             events[i].confirmation = Some("unattributed");
@@ -117,8 +125,8 @@ pub fn confirm(
         };
         let still_live = live.is_some_and(|l| l.pid == pid && l.start_ticks == start)
             && live_boot.is_some_and(|b| same_boot(b, &boot));
-        let later_engine = r
-            .engines
+        let later_app = r
+            .app_processes()
             .iter()
             .any(|e| same_boot(&e.boot_id, &boot) && e.start_ticks > start);
         // Later on the boot's own clock, never by wall-clock order, which a
@@ -139,7 +147,7 @@ pub fn confirm(
         let gone_now = live_boot.is_some_and(|b| same_boot(b, &boot)) && !still_live;
         events[i].confirmation = Some(if still_live {
             "contradicted"
-        } else if later_engine || later_unit || boot_ended || gone_now {
+        } else if later_app || later_unit || boot_ended || gone_now {
             "child_exit_seen"
         } else if reviewed_launcher && events[i].kind == "quit_reason" {
             "launcher_logged_after_exit"
@@ -152,6 +160,7 @@ pub fn confirm(
 /// What quit history cannot cover for this session, said outright.
 pub fn coverage_gaps(
     r: &Record,
+    engine: bool,
     events: &[QuitEvent],
     journal: &str,
     stream: bool,
@@ -179,6 +188,10 @@ pub fn coverage_gaps(
                 b.boot_id
             ));
         }
+    }
+    if !engine {
+        gaps.push("only Engine's launcher logs quit reasons; exits are known from systemd alone".into());
+        return gaps;
     }
     match launcher {
         Some("logs_quit_reasons") => {}
@@ -293,30 +306,11 @@ fn classify(msg: &str, from_systemd: bool) -> Option<Classified> {
     None
 }
 
-/// An Engine process a probe saw, by boot.
-#[derive(Debug, Clone)]
-pub struct EngineSeen {
-    pub boot_id: String,
-    pub pid: i32,
-    pub start_ticks: u64,
-}
-
-fn engines_of(r: &Record) -> Vec<EngineSeen> {
-    r.engines
-        .iter()
-        .map(|e| EngineSeen {
-            boot_id: e.boot_id.clone(),
-            pid: e.pid,
-            start_ticks: e.start_ticks,
-        })
-        .collect()
-}
-
 /// Quit events from journal entries (JSON, one per line), in journal order,
 /// each kept once by cursor. Only the unit's own output and systemd's lines
-/// about it count.
-pub fn quit_events(r: &Record, unit: &str, lines: &mut dyn Iterator<Item = Value>) -> Vec<QuitEvent> {
-    let engines = engines_of(r);
+/// about it count, and its own output only from Engine's launcher.
+pub fn quit_events(r: &Record, unit: &str, engine: bool, lines: &mut dyn Iterator<Item = Value>) -> Vec<QuitEvent> {
+    let processes = r.app_processes();
     let mut seen = BTreeSet::new();
     let mut restarts: std::collections::BTreeMap<String, u32> = Default::default();
     let mut out = Vec::new();
@@ -327,7 +321,7 @@ pub fn quit_events(r: &Record, unit: &str, lines: &mut dyn Iterator<Item = Value
         {
             continue;
         }
-        let from_unit = v["_SYSTEMD_UNIT"].as_str() == Some(unit) && v["_PID"].as_str() != Some("1");
+        let from_unit = engine && v["_SYSTEMD_UNIT"].as_str() == Some(unit) && v["_PID"].as_str() != Some("1");
         let from_systemd = v["_PID"].as_str() == Some("1") && v["UNIT"].as_str() == Some(unit);
         if !from_unit && !from_systemd {
             continue;
@@ -348,8 +342,8 @@ pub fn quit_events(r: &Record, unit: &str, lines: &mut dyn Iterator<Item = Value
             }
         }
         // USER_HZ is 100 on every Linux Engine OS runs; start ticks are 10 ms.
-        let engine = mono.and_then(|m| {
-            engines
+        let process = mono.and_then(|m| {
+            processes
                 .iter()
                 .filter(|e| e.boot_id.replace('-', "") == b.replace('-', "") && e.start_ticks * 10_000 <= m)
                 .max_by_key(|e| e.start_ticks)
@@ -357,8 +351,10 @@ pub fn quit_events(r: &Record, unit: &str, lines: &mut dyn Iterator<Item = Value
         out.push(QuitEvent {
             session: r.id.clone(),
             boot_id: boot,
-            engine_pid: engine.map(|e| e.pid),
-            engine_start_ticks: engine.map(|e| e.start_ticks),
+            app_pid: process.map(|e| e.pid),
+            app_start_ticks: process.map(|e| e.start_ticks),
+            engine_pid: process.filter(|_| engine).map(|e| e.pid),
+            engine_start_ticks: process.filter(|_| engine).map(|e| e.start_ticks),
             at: field_u64(&v, "__REALTIME_TIMESTAMP").map(realtime),
             clock: "guest_realtime",
             monotonic_us: mono,
@@ -568,7 +564,7 @@ fn guest_to_file(r: &Record, t: &SshTarget, cmd: &str, dst: &Path, deadline: Ins
 pub struct CollectRequest<'a> {
     pub out: &'a Path,
     pub timeout: Duration,
-    /// None for whichever unit runs Engine in this guest.
+    /// None for whichever unit runs the application in this guest.
     pub unit: Option<&'a str>,
 }
 
@@ -579,6 +575,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     let end = started + req.timeout;
     let deadline = end - Duration::from_secs(1).min(req.timeout / 2);
     let r = session::find(repo, id)?;
+    let app = GuestApp::of(repo, &r)?;
     let out = req.out;
     fs::create_dir_all(out).map_err(|e| Error::io("creating", out, e))?;
     let out = &out.canonicalize().map_err(|e| Error::io("resolving", out, e))?;
@@ -626,30 +623,37 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     // The live guest, when there is one to ask.
     let eff = session::effective_state(&r);
     let target = SshTarget::from_record(&r);
-    // Which unit runs Engine: asked of a running guest, otherwise read from
-    // the journal it streamed, where jp07.service shows on early SC5000.
-    let unit = match (req.unit, &eff, &target) {
-        (Some(u), _, _) => u.to_string(),
-        (None, session::SessionState::Running, Ok(t)) => {
-            guest::engine_unit(&r, t, deadline).unwrap_or_else(|| guest::ENGINE_UNITS[0].to_string())
+    // Which unit runs the application: asked of a running guest, otherwise, or
+    // when it does not answer, read from the journal it streamed, where jp07.service shows on early SC5000.
+    // None for a family with nothing recorded and no unit given.
+    let unit: Option<String> = match (req.unit, &app.application) {
+        (Some(u), _) => Some(u.to_string()),
+        (None, None) => None,
+        (None, Some(a)) => match (&eff, &target) {
+            (session::SessionState::Running, Ok(t)) => guest::app_unit(&r, t, a, deadline),
+            _ => None,
         }
-        _ => guest::ENGINE_UNITS
-            .iter()
-            .find(|u| {
-                json_lines(&r.paths.journal_stream, deadline)
-                    .any(|v| v["_SYSTEMD_UNIT"].as_str() == Some(u) || v["UNIT"].as_str() == Some(u))
-            })
-            .unwrap_or(&guest::ENGINE_UNITS[0])
-            .to_string(),
+        .or_else(|| {
+            let streamed = out.join("journal-stream.jsonl");
+            a.units
+                .iter()
+                .filter(|_| stream_copied)
+                .find(|u| {
+                    json_lines(&streamed, end)
+                        .any(|v| v["_SYSTEMD_UNIT"].as_str() == Some(u) || v["UNIT"].as_str() == Some(u))
+                })
+                .cloned()
+        })
+        .or_else(|| a.units.first().cloned()),
     };
-    let unit = unit.as_str();
+    let unit = unit.as_deref();
     // The build this session ran, as it recorded it at start; the instance
     // may have been rebuilt since, which is reported beside it.
     let manifest_read = identity::session_manifest(&r);
     let instance_now = identity::read_instance_manifest(&r.instance_dir);
     let manifest = identity::manifest_of(&manifest_read);
     let mut journal_live = false;
-    let mut live_engine: Option<GuestProc> = None;
+    let mut live_app: Option<GuestProc> = None;
     let mut live_boot: Option<String> = None;
     let mut current_boot: Option<String> = None;
     let mut guest_identity: Value =
@@ -674,8 +678,13 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
                     missing.push(json!({ "name": "journal.jsonl", "reason": e.code, "message": e.message }));
                 }
             }
-            match guest::run(&r, t, &quit_file_script(unit), deadline, 1 << 16) {
-                Ok(o) if o.exit_code == 0 => {
+            match unit
+                .filter(|_| app.is_engine())
+                .map(|u| guest::run(&r, t, &quit_file_script(u), deadline, 1 << 16))
+            {
+                // The file is Engine's and its launcher reads it.
+                None => quit_file = json!({ "state": "unsupported" }),
+                Some(Ok(o)) if o.exit_code == 0 => {
                     let get = |k: &str| {
                         o.stdout
                             .lines()
@@ -690,50 +699,65 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
                     });
                     launcher = json!(get("launcher"));
                 }
-                Ok(o) => quit_file = json!({ "state": "unknown", "error": o.stderr }),
-                Err(e) => quit_file = json!({ "state": "unknown", "error": e.code }),
+                Some(Ok(o)) => quit_file = json!({ "state": "unknown", "error": o.stderr }),
+                Some(Err(e)) => quit_file = json!({ "state": "unknown", "error": e.code }),
             }
-            // The live Engine, which quit history and registrations are
+            // The live application, which quit history and registrations are
             // checked against, and the guest's side of identity.
             // Only a probe that read every one of the unit's processes says
-            // which Engine is there and which is not.
-            if let Ok(p) = guest::unit_probe(&r, t, unit, deadline) {
+            // which is there and which is not.
+            if let Some(u) = unit
+                && let Ok(p) = guest::unit_probe(&r, t, u, &app, deadline)
+            {
                 current_boot = Some(p.boot_id.clone());
                 if p.procs_complete {
-                    live_engine = p.engine().cloned();
+                    live_app = app.application.as_ref().and_then(|a| p.app(a)).cloned();
                     live_boot = Some(p.boot_id.clone());
                 }
             }
-            guest_identity = match identity::probe(&r, t, live_engine.as_ref().map(|e| e.pid), deadline) {
+            guest_identity = match identity::probe(&r, t, live_app.as_ref().map(|e| e.pid), deadline) {
                 Ok(g) => {
                     // The guest rebooted between the two probes: the new boot
                     // is known, its processes are not. The same boot with the
-                    // Engine not confirmed again: what is there now is unknown.
+                    // process not confirmed again: what is there now is unknown.
                     if let Some(b) = g.boot_id.as_deref()
                         && current_boot.as_deref().is_none_or(|c| !same_boot(c, b))
                     {
                         current_boot = Some(b.to_string());
                         live_boot = None;
-                        live_engine = None;
-                    } else if let Some(e) = &live_engine
+                        live_app = None;
+                    } else if let Some(e) = &live_app
                         && !live_boot.as_deref().is_some_and(|b| g.engine_still(e, b))
                     {
                         live_boot = None;
-                        live_engine = None;
+                        live_app = None;
                     }
-                    let probe = identity::evaluate_probe(
-                        manifest,
-                        &g,
-                        live_engine.as_ref(),
-                        None,
-                        identity::DEFAULT_STALE_AFTER,
-                    );
+                    let probe = if app.is_engine() {
+                        identity::evaluate_probe(manifest, &g, live_app.as_ref(), None, identity::DEFAULT_STALE_AFTER)
+                    } else {
+                        identity::ProbeReport::not_engine(&app.family)
+                    };
+                    let mods = if app.is_engine() {
+                        identity::registrations(
+                            manifest,
+                            g.montero_log.as_deref(),
+                            live_app.as_ref(),
+                            g.maps_montero,
+                            g.collector_installed,
+                        )
+                    } else {
+                        identity::not_engine(&app.family)
+                    };
+                    let seen = live_app
+                        .as_ref()
+                        .map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks }));
                     json!({
                         "status": "asked",
                         "boot_id": g.boot_id,
-                        "engine": live_engine.as_ref().map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks })),
+                        "app": seen,
+                        "engine": seen.as_ref().filter(|_| app.is_engine()),
                         "manifest": identity::manifest_check(&manifest_read, &g.manifest, r.identity["instance_build"]["build_id"].as_str()),
-                        "mods": identity::registrations(manifest, g.montero_log.as_deref(), live_engine.as_ref(), g.maps_montero, g.collector_installed),
+                        "mods": mods,
                         "collector": {
                             "installed": g.collector_installed,
                             "unit": g.collector_unit,
@@ -778,7 +802,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         none()
     };
     let mut lines = live.chain(streamed);
-    let mut events = quit_events(&r, unit, &mut lines);
+    let mut events = quit_events(&r, unit.unwrap_or_default(), app.is_engine(), &mut lines);
     events.sort_by_key(|e| (e.at.clone(), e.monotonic_us));
     let stream_has = stream_copied;
     let release = manifest.and_then(|m| m["firmware"]["release"].as_str());
@@ -786,7 +810,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     confirm(
         &mut events,
         &r,
-        live_engine.as_ref(),
+        live_app.as_ref(),
         live_boot.as_deref(),
         current_boot.as_deref(),
         launcher_logs && release.is_some_and(|rel| REVIEWED_LAUNCHERS.contains(&rel)),
@@ -803,12 +827,12 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         "stream": stream_has,
         "launcher": launcher,
         "boots": r.boots,
-        "unsupported": launcher.as_str().is_some_and(|l| l != "logs_quit_reasons"),
+        "unsupported": !app.is_engine() || launcher.as_str().is_some_and(|l| l != "logs_quit_reasons"),
         "firmware": {
             "release": release,
             "launcher_reviewed": release.is_some_and(|rel| REVIEWED_LAUNCHERS.contains(&rel)),
         },
-        "gaps": coverage_gaps(&r, &events, journal, stream_has, launcher.as_str(), release),
+        "gaps": coverage_gaps(&r, app.is_engine(), &events, journal, stream_has, launcher.as_str(), release),
     });
     let qmp: Vec<Value> = json_lines(&r.paths.events_log, end)
         .filter(|e| {
@@ -818,8 +842,13 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
             )
         })
         .collect();
+    let live_seen = live_app
+        .as_ref()
+        .map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks, "boot_id": live_boot }));
     let quit = json!({
         "session": r.id,
+        "family": app.family,
+        "application": app.application.as_ref().map(|a| a.name()),
         "build": match manifest {
             Some(m) => identity::summary(m),
             None => json!({ "status": manifest_read["status"] }),
@@ -829,7 +858,8 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
             "launch_profile": r.identity["launch_profile"],
             "collector": guest_identity["collector"]["status"],
         },
-        "live_engine": live_engine.as_ref().map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks, "boot_id": live_boot })),
+        "live_app": live_seen,
+        "live_engine": live_seen.as_ref().filter(|_| app.is_engine()),
         "unit": unit,
         "coverage": coverage,
         "events": events,
@@ -941,7 +971,7 @@ mod tests {
             "stop_requested_at": null, "exit": null, "failure": null, "events": [],
             "boots": boots.iter().map(|b| json!({ "boot_id": b, "first_seen": "t" })).collect::<Vec<_>>(),
             "engines": engines.iter().map(|(b, p, st)| json!({
-                "boot_id": b, "pid": p, "start_ticks": st, "exe": guest::ENGINE_EXE, "first_seen": "t",
+                "boot_id": b, "pid": p, "start_ticks": st, "exe": "/usr/Engine/Engine", "first_seen": "t",
             })).collect::<Vec<_>>(),
         }))
         .unwrap()
@@ -957,11 +987,11 @@ mod tests {
 
     fn confirmed(r: &Record, live: Option<(i32, u64)>, live_boot: Option<&str>, reviewed: bool) -> Vec<&'static str> {
         let lines = vec![line("b1", 20, "Engine quit with reason: Reboot")];
-        let mut ev = quit_events(r, "engine.service", &mut lines.into_iter());
+        let mut ev = quit_events(r, "engine.service", true, &mut lines.into_iter());
         let live = live.map(|(pid, start_ticks)| GuestProc {
             pid,
             start_ticks,
-            exe: guest::ENGINE_EXE.into(),
+            exe: "/usr/Engine/Engine".into(),
         });
         confirm(&mut ev, r, live.as_ref(), live_boot, None, reviewed);
         ev.iter().filter_map(|e| e.confirmation).collect()
@@ -985,7 +1015,7 @@ mod tests {
         // A reboot seen only as the current boot, with nothing of its
         // processes read, still ends the earlier boot.
         let lines = vec![line("b1", 20, "Engine quit with reason: Reboot")];
-        let mut ev = quit_events(&one, "engine.service", &mut lines.into_iter());
+        let mut ev = quit_events(&one, "engine.service", true, &mut lines.into_iter());
         confirm(&mut ev, &one, None, None, Some("b2"), false);
         assert_eq!(ev[0].confirmation, Some("child_exit_seen"));
         // The boot ended.
@@ -1007,7 +1037,7 @@ mod tests {
                 l
             },
         ];
-        let mut ev = quit_events(&one, "engine.service", &mut lines.into_iter());
+        let mut ev = quit_events(&one, "engine.service", true, &mut lines.into_iter());
         ev.sort_by_key(|e| (e.at.clone(), e.monotonic_us));
         confirm(&mut ev, &one, None, None, None, false);
         assert_eq!(
@@ -1025,8 +1055,8 @@ mod tests {
     fn gaps_are_said() {
         let r = record(&[], &["b1", "b2"]);
         let lines = vec![line("b2", 20, "Engine quit with reason: Reboot")];
-        let ev = quit_events(&r, "engine.service", &mut lines.into_iter());
-        let gaps = coverage_gaps(&r, &ev, "none", false, Some("qengine_legacy_wrapper"), None);
+        let ev = quit_events(&r, "engine.service", true, &mut lines.into_iter());
+        let gaps = coverage_gaps(&r, true, &ev, "none", false, Some("qengine_legacy_wrapper"), None);
         let text = gaps.join("\n");
         for want in [
             "no guest journal",
@@ -1038,12 +1068,13 @@ mod tests {
             assert!(text.contains(want), "{want} in {text}");
         }
         assert!(!text.contains("boot b2"));
-        let gaps = coverage_gaps(&r, &ev, "live", true, Some("logs_quit_reasons"), Some("5.1.0"));
+        let gaps = coverage_gaps(&r, true, &ev, "live", true, Some("logs_quit_reasons"), Some("5.1.0"));
         assert_eq!(gaps.len(), 2, "{gaps:?}");
         assert!(gaps[1].contains("5.1.0's launcher has not been reviewed"));
         assert!(
             coverage_gaps(
                 &record(&[], &[]),
+                true,
                 &[],
                 "live",
                 true,
@@ -1052,6 +1083,41 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    /// Another family's exits come from systemd alone, tied to its own process.
+    #[test]
+    fn other_families_have_systemd_only() {
+        let mut r = record(&[], &["b1"]);
+        r.applications.push(session::AppSeen {
+            boot_id: "b1".into(),
+            pid: 534,
+            start_ticks: 900,
+            exe: "/usr/bin/MPC Sample".into(),
+            first_seen: "t".into(),
+        });
+        let systemd = |s: u64, m: &str| {
+            let mut l = line("b1", s, m);
+            l["_PID"] = json!("1");
+            l["UNIT"] = json!("ac50.service");
+            l
+        };
+        let mut said = line("b1", 19, "Engine quit with reason: Reboot");
+        said["_SYSTEMD_UNIT"] = json!("ac50.service");
+        let lines = vec![
+            said,
+            systemd(20, "ac50.service: Main process exited, code=killed, status=9/KILL"),
+            systemd(21, "ac50.service: Scheduled restart job, restart counter is at 1."),
+        ];
+        let ev = quit_events(&r, "ac50.service", false, &mut lines.into_iter());
+        assert_eq!(
+            ev.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            ["main_killed", "restart_scheduled"]
+        );
+        assert_eq!((ev[0].app_pid, ev[0].engine_pid), (Some(534), None));
+        let gaps = coverage_gaps(&r, false, &ev, "live", true, None, Some("1.4.0"));
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains("systemd alone"));
     }
 
     #[test]

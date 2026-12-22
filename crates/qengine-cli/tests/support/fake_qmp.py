@@ -5,7 +5,7 @@ a session passes, binds what QEMU would bind (the QMP and serial sockets, every
 hostfwd listener and the VNC port) and serves QMP until told to quit, powered
 down or signalled. Behind those it keeps a small guest: a serial console with a
 root login, an sshd on the SSH forward once `access prepare` has started one,
-engine.service with an Engine child, a journal, the diagnostics port, a
+the application's unit with its processes, a journal, the diagnostics port, a
 screendump and an RFB server. The guest understands the probes qengine sends,
 by their shape, not by running them; the real boot checks the scripts.
 
@@ -23,12 +23,20 @@ Environment:
                       for good, as a full UART does; the prompt then shows on
                       time in the log but nothing typed is read
   FAKE_GUEST_STATE    JSON file read on every probe: n_restarts, engine (false
-                      for the wrapper alone), engine_pid, engine_start, active
+                      for the wrapper alone), engine_pid, engine_start, active,
+                      unit (engine.service by default), procs ("PID START EXE"
+                      each, in place of Engine's), starts_lost (a journal
+                      without the unit's starts), nic ("down" for a guest that
+                      brings no interface up itself), noisy (SSH answers only
+                      while nobody is connected to the console, as when a full
+                      console socket stops QEMU)
   FAKE_GUEST_NO_DIAG  the guest has no diagnostics port
   FAKE_GUEST_SSH_OPEN the guest's own sshd accepts any key from the start
 
 Guest commands besides the probes: `fake-engine-quit REASON` makes the launcher
-log Engine quitting with REASON and act on Poweroff and Reboot; `reboot`,
+log Engine quitting with REASON and act on Poweroff and Reboot; `fake-app-kill`
+has systemd log the unit's process killed and take the interface down, as MPC
+Sample does when its application starts; `reboot`,
 `poweroff` and their systemctl forms; anything else runs in a host shell.
 """
 
@@ -117,6 +125,7 @@ class Guest:
         self.journal = []
         self.engine_pid = 420 + self.boot_n
         self.quit_file = None
+        self.nic_up = self.state().get("nic") != "down"
         self.log("systemd", "1", "Started Engine.", unit_msg=True)
         self.log("runengine", "400", "Setting up prerequisites...")
 
@@ -135,9 +144,9 @@ class Guest:
             "MESSAGE": message,
         }
         if unit_msg:
-            e["UNIT"] = "engine.service"
+            e["UNIT"] = self.unit()
         else:
-            e["_SYSTEMD_UNIT"] = "engine.service"
+            e["_SYSTEMD_UNIT"] = self.unit()
         self.journal.append(e)
         if self.journal_unit and self.diag:
             with open(self.diag, "a") as f:
@@ -151,8 +160,14 @@ class Guest:
         except (TypeError, OSError, ValueError):
             return {}
 
-    def unit_probe(self):
+    def unit(self):
+        return self.state().get("unit", "engine.service")
+
+    def unit_probe(self, cmd):
         st = self.state()
+        asked = re.match(r"u='?([^'\n]+)", cmd).group(1)
+        if asked != self.unit():
+            return "boot_id=%s\nuptime=9.00\nLoadState=not-found\nActiveState=inactive\nSubState=dead\nprocs_complete=1\n" % self.boot
         active = st.get("active", True)
         out = [
             "boot_id=" + self.boot,
@@ -163,11 +178,13 @@ class Guest:
             # systemd before 235 has no NRestarts at all.
             *([] if st.get("no_nrestarts") else ["NRestarts=%d" % st.get("n_restarts", 0)]),
             "MainPID=400",
-            "ControlGroup=/system.slice/engine.service",
-            "cgroup_procs=/sys/fs/cgroup/system.slice/engine.service/cgroup.procs",
+            "ControlGroup=/system.slice/" + asked,
+            "cgroup_procs=/sys/fs/cgroup/system.slice/%s/cgroup.procs" % asked,
             "proc=400 280 /usr/bin/busybox.nosuid",
         ]
-        if active and st.get("engine", True):
+        if "procs" in st:
+            out += ["proc=" + p for p in st["procs"]] if active else []
+        elif active and st.get("engine", True):
             out.append("proc=%d %d /usr/Engine/Engine" % (
                 st.get("engine_pid", self.engine_pid), st.get("engine_start", 284)))
         out.append("procs_complete=%d" % (0 if st.get("procs_incomplete") else 1))
@@ -232,10 +249,12 @@ class Guest:
         if asked:
             if "maps_montero" in st:
                 out.append("maps_montero=%d" % st["maps_montero"])
-            # The Engine re-check: still that process, unless the state says
+            # The application re-check: still that process, unless the state says
             # it has gone since the unit probe.
-            if int(asked.group(1)) == pid and not st.get("engine_gone_since_probe"):
-                out.append("engine_check=%d /usr/Engine/Engine" % start)
+            live = {p.split(" ")[0]: p.split(" ", 1)[1] for p in
+                    st.get("procs", ["%d %d /usr/Engine/Engine" % (pid, start)])}
+            if asked.group(1) in live and not st.get("engine_gone_since_probe"):
+                out.append("engine_check=" + live[asked.group(1)])
         return "\n".join(out) + "\n"
 
     def engine_quit(self, reason):
@@ -270,11 +289,26 @@ class Guest:
         """A guest command line: (stdout, stderr, status)."""
         c = cmd.strip()
         if c.startswith("for u in ") and "LoadState=loaded" in c:
-            return self.state().get("unit", "engine.service") + "\n", "", 0
+            listed = c[len("for u in "):].split(";")[0].split()
+            return (self.unit() + "\n" if self.unit() in listed else ""), "", 0
         if "manifest_begin" in c:
             return self.identity(c), "", 0
         if c.startswith("u=") and "/tmp/engine-quit-reason" not in c:
-            return self.unit_probe(), "", 0
+            return self.unit_probe(c), "", 0
+        if c.endswith("/proc/net/route") and c.startswith("grep"):
+            return "", "", 0 if self.nic_up else 1
+        if "nic=configured" in c:
+            if self.nic_up:
+                return "nic=route\n", "", 0
+            self.nic_up = True
+            return "nic=configured enp0s5\n", "", 10
+        if c == "fake-app-kill":
+            u = self.unit()
+            self.log("systemd", "1", u + ": Main process exited, code=killed, status=9/KILL", unit_msg=True)
+            self.log("systemd", "1", u + ": Scheduled restart job, restart counter is at 1.", unit_msg=True)
+            self.log("systemd", "1", "Started the application.", unit_msg=True)
+            self.nic_up = self.state().get("nic") != "down"
+            return "", "", 0
         if c == "cat /proc/sys/kernel/random/boot_id":
             return self.boot + "\n", "", 0
         if "org.qengine.diag" in c:
@@ -287,6 +321,8 @@ class Guest:
                 return "journal=virtio\n", "", 0
             return "journal=ssh\n", "", 0
         if c.startswith("journalctl -b 0 _PID=1 UNIT="):
+            if self.state().get("starts_lost"):
+                return "", "", 0
             return "".join(e["MESSAGE"] + "\n" for e in self.journal if e.get("UNIT")), "", 0
         if c.startswith("journalctl -b 0") or "exec journalctl -b 0" in c:
             entries = self.journal
@@ -333,7 +369,9 @@ def serve_ssh(conn):
         rf = conn.makefile("rb")
         line = rf.readline()
         with lock:
-            up = guest.sshd and guest.ready()
+            up = guest.sshd and guest.ready() and guest.nic_up
+            if console_clients and guest.state().get("noisy"):
+                up = False
             authorized = guest.authorized
         if not up:
             conn.close()
@@ -472,13 +510,16 @@ MARKED = re.compile(r"^echo (\S+)''BEGIN; (.*); echo \1''END \$\?$", re.S)
 
 
 typed_early = 0
+console_clients = 0
 
 
 def serve_console(conn):
     """A serial console that echoes, asks for a login and runs marked commands."""
-    global typed_early
+    global typed_early, console_clients
     deaf_after = int(os.environ.get("FAKE_GUEST_DEAF", "0"))
     buf = b""
+    with lock:
+        console_clients += 1
     try:
         while True:
             d = conn.recv(4096)
@@ -537,6 +578,8 @@ def serve_console(conn):
     except OSError:
         pass
     finally:
+        with lock:
+            console_clients -= 1
         conn.close()
 
 

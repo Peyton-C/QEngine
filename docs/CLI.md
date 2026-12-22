@@ -12,7 +12,7 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 ## Commands
 | Command | Does |
 | --- | --- |
-| `product list`, `product inspect CODE` | Registry rows: family, architecture, SoC, display count, booted releases |
+| `product list`, `product inspect CODE` | Registry rows: family, architecture, SoC, display count, booted releases, and the units and executables of its application |
 | `firmware inspect PATH [--digest]` | Container header, the product codes it names, a release from the file name, what stays unknown until extraction |
 | `instance list` | Every instance, its state and ports, and port collisions between them |
 | `instance remove NAME` | Deletes an instance and its disks, refused with `instance_busy` while a session, a build or `run_instance.sh` holds it, and with `instance_mounted` while anything is mounted in it |
@@ -20,10 +20,10 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 | `reserve NAME` | Reserves a session ID before anything starts and prints only the ID |
 | `start NAME`, `start --session ID` | Starts a detached session, under a reservation's ID when given one |
 | `session list`, `session inspect ID` | Sessions on this host, checked against the live processes and QMP |
-| `wait ID --until STATE` | Waits for `running`, `qmp`, `exited`, `guest-access`, `service-active --unit U` or `engine-running`; a timeout ends only the wait |
+| `wait ID --until STATE` | Waits for `running`, `qmp`, `exited`, `guest-access`, `service-active --unit U`, `app-running` or, for Engine alone, `engine-running`; a timeout ends only the wait |
 | `access prepare ID`, `access probe ID` | Sets up SSH into the guest for this boot, or reports what access it gives now |
 | `exec ID -- ARGV...` | Runs a command in the guest |
-| `health ID` | Observes the VM, guest access, Engine, the build's identity and, where the build has it, the health probe over a window |
+| `health ID` | Observes the VM, guest access, the application, the build's identity and, where the build has it, the health probe over a window |
 | `screenshot ID PATH` | Saves the display as a PNG |
 | `collect ID --out DIR` | Copies the session's diagnostics into a directory |
 | `stop ID` | Powers the guest off, then quits QEMU if it does not; safe to repeat |
@@ -123,17 +123,32 @@ A failed build keeps its workspace for a look. `build prune --remove` deletes it
 
 Where the guest already runs its own sshd, as Legacy firmware does, `access prepare` stops it for the boot first. Long commands go to the console in short pieces, because an armv7 guest under TCG drops the end of a long line. A reboot clears `/run`, so run `access prepare` again after one. The session keeps every boot it has seen by boot_id.
 
+Where SSH does not get in and the guest has no default route, `access prepare` configures its wired interface over the console with QEMU's own guest address. It changes the running kernel alone, nothing on disk, and records the interface under `access.nic`. MPC Sample needs this: connman turns wired networking off each time the application starts. Access prepared before the application starts, or before it restarts, is lost, so run `access prepare` again.
+
 `exec` runs its arguments in the guest, quoted for its shell. Without `--json` the guest's stdout and stderr pass straight through. With it they come back in the result. A guest command that exits non-zero is `guest_failure` with `guest_exit_nonzero` and its status, output and signal in the details; failing to reach the guest is `transport_failure`. The two never mix, even for a command that exits 255. `--timeout` abandons the command, which may keep running in the guest.
 
 ## Health
-`health --observe 10 --require-stable-engine` samples `engine.service` every second for ten seconds. It passes only if every sample saw the unit active and running, no restarts and the same `/usr/Engine/Engine` process in the unit's cgroup, by PID and start time, in the same boot. The unit's main process is the launcher shell, so it never counts as Engine. A lost sample fails the check.
+`health --observe 10 --require-stable-app` samples the application's unit every second for ten seconds. It passes only if every sample saw the unit active and running, no restarts and the same application process in the unit's cgroup, by PID and start time, in the same boot. A launcher shell or helper in that cgroup never counts as the application. A lost sample fails the check.
+
+The registry's `families.txt` says which unit and executable that is. `--unit` names another unit. Without it, `health`, `wait` and `collect` use the first of these the guest has loaded:
+
+| Family | Units | Executables |
+| --- | --- | --- |
+| Engine | `engine.service`, `jp07.service` on early SC5000 | `/usr/Engine/Engine`, or a product-named one on Legacy, such as `/usr/Engine/JC11` or `/usr/JP07/JP07` |
+| MPC and Force | `acvs.service`, `inmusic-mpc.service` on 2.x | `/usr/bin/MPC` |
+| MPC Sample | `ac50.service` | `/usr/bin/MPC Sample` |
+| HeadRush VX5 | `HV03.service` | `/usr/bin/HV03` |
+| HeadRush on armv7, Alesis drum modules | Not recorded | Not recorded |
+
+A family with nothing recorded fails `--require-stable-app` and `app-running` with `app_unsupported`. `--require-stable-engine` and `wait --until engine-running` are the same checks for Engine alone, refused elsewhere with `engine_only`.
 
 | Observation | Source | Status |
 | --- | --- | --- |
 | `vm` | QMP | Whether QEMU reports the guest running |
 | `guest_access` | SSH | Whether every sample reached the guest |
-| `engine_process` | systemd and the unit's cgroup | The stable-Engine check, with every sample |
-| `quit_history` | Journal | Engine exits logged in this boot |
+| `app_process` | systemd and the unit's cgroup | The stable-application check, with every sample |
+| `engine_process` | systemd and the unit's cgroup | The same on Engine; unsupported elsewhere |
+| `quit_history` | Journal | The application's exits logged in this boot |
 | `build_identity` | The guest's manifest | `ok` when it is the instance's; `failed` for another build's (`stale_build_id`), the same build ID with other contents (`mismatch`) or none in the guest |
 | `mods` | MONTERO's log | `ok` when every mod the manifest lists was registered by the live Engine with its digest, or a build without MONTERO shows none in Engine's mappings; `failed` for another digest, a failed or unlisted registration; `unavailable` when it cannot be checked |
 | `health_collector` | The collector | Whether it runs and keeps writing |
@@ -142,9 +157,9 @@ Where the guest already runs its own sshd, as Legacy firmware does, `access prep
 | `visible_ui` | Screenshot | Not observed here; take one and classify it |
 | `deck_activity`, `audio_output` | None yet | Unsupported |
 
-The probe's observations are `unsupported` in a build without it, ci-minimal and every build before manifests among them, and `disabled` where the profile wanted it and MONTERO was turned off. `awaiting_first_sample` means the collector runs and has nothing from the live Engine yet: samples from an Engine that has since restarted are discarded, never reported for the new one. `stale` means the last sample is older than `--stale-after`, three seconds by default and at least one, or the sequence did not advance. A collector that has stopped or stopped writing leaves both `unavailable` with that reason, since a heartbeat gone quiet cannot tell a stalled UI from a stopped collector. Every age comes from the collector's clock in the guest; the host's clock is never compared with it. Reports carry counts and flags, never track names, paths or library contents.
+`mods` and the probe's observations are `unsupported` on any family but Engine. The probe's are too in a build without it, ci-minimal and every build before manifests among them, and `disabled` where the profile wanted it and MONTERO was turned off. `awaiting_first_sample` means the collector runs and has nothing from the live Engine yet: samples from an Engine that has since restarted are discarded, never reported for the new one. `stale` means the last sample is older than `--stale-after`, three seconds by default and at least one, or the sequence did not advance. A collector that has stopped or stopped writing leaves both `unavailable` with that reason, since a heartbeat gone quiet cannot tell a stalled UI from a stopped collector. Every age comes from the collector's clock in the guest; the host's clock is never compared with it. Reports carry counts and flags, never track names, paths or library contents.
 
-`--require NAME`, repeatable, fails the request with `requirement_unmet` unless that observation is `ok`. Nothing required, `--require-stable-engine` included, is accepted from a guest whose manifest is not the session's build. Each observation carries its age. A stable process proves neither a responsive UI nor playback, and a responsive timer proves neither initialization nor playback.
+`--require NAME`, repeatable, fails the request with `requirement_unmet` unless that observation is `ok`. Nothing required, a stable application included, is accepted from a guest whose manifest is not the session's build. Each observation carries its age. A stable process proves neither a responsive UI nor playback, and a responsive timer proves neither initialization nor playback.
 
 ## Screenshots and diagnostics
 `screenshot` reads Legacy Engine's own VNC server where the instance has one, the frame from QEMU's VNC server under `egl-vnc`, and QMP `screendump` otherwise; `--method` picks one. It asks Legacy Engine's server for 32-bit pixels and takes its cursor, since on Qt 5.9 and 5.12 that server crashes Engine for a client that keeps its announced pixel format or leaves without the cursor. QEMU VNC shows only head 0, so take another head of a multi-head GPU with `--method qmp --head N`; a head the GPU lacks is refused, since QEMU 10.0 aborts on one. The result includes simple measures, the non-black fraction and the number of distinct colours sampled, for telling Engine's screen from a console.
@@ -158,16 +173,18 @@ The probe's observations are `unsupported` in a build without it, ci-minimal and
 | `qmp-events.jsonl` | Every QMP event, with shutdowns and resets, followed for the whole session |
 | `journal-stream.jsonl` | The guest journal as it streamed out, across reboots, kept after the VM |
 | `journal.jsonl`, `journal.txt` | `journalctl -b 0` from the running guest |
-| `quit-reasons.json` | Engine exits and restarts from the launcher and systemd, the current `/tmp/engine-quit-reason`, QMP shutdowns and QEMU's exit, with the build and the runtime they happened in |
+| `quit-reasons.json` | The application's exits and restarts from the launcher and systemd, the current `/tmp/engine-quit-reason`, QMP shutdowns and QEMU's exit, with the build and the runtime they happened in |
 | `identity.json` | The instance's manifest, the guest's checked against it, the mods the live Engine registered, the collector's snapshot, and the runtime's identity |
 | `collect.json` | What was collected and what was missing, with why |
 
 The journal streams once access is prepared, through a virtio-serial port QEMU writes straight to the session directory. A poweroff takes the guest's network down before the launcher's last lines reach any reader over SSH, and the port keeps them. On a guest without the port the supervisor follows the journal over SSH instead and can lose those lines.
 
-Quit reasons come from what the 5.3.0 launcher logs once Engine has exited, "Engine quit with reason: X", and from systemd's lines about the unit. Each exit names the Engine process it most likely ended and says what confirms it: `child_exit_seen` for a later Engine, a later start or stop of the unit or the end of the boot, `launcher_logged_after_exit` on a release whose launcher was reviewed to log only after the exit, 5.3.0 alone so far, `contradicted` when that process is still the live Engine, and otherwise `unconfirmed` or `unattributed`. `coverage.gaps` lists what the record cannot cover, a boot with no journal, a launcher that logs no reasons, a release not reviewed. None of this needs MONTERO, so ci-minimal reports the same. `/tmp/engine-quit-reason` is reported as provisional, since a cancelled prompt can remove it while Engine stays up. A firmware whose launcher logs no reasons is marked unsupported; that includes every Legacy instance, whose unit runs Engine through QEngine's own wrapper, though systemd's lines about the unit still count. Health finds Engine as `/usr/Engine/Engine`, a product-named binary such as `/usr/Engine/JC11`, or `/usr/JP07/JP07`. Without `--unit`, `health`, `wait --until engine-running` and `collect` use `engine.service`, or `jp07.service` on early SC5000 firmware. On systemd older than 235, which has no restart counter, health counts the unit's starts in this boot's journal instead.
+Quit reasons come from what the 5.3.0 launcher logs once Engine has exited, "Engine quit with reason: X", and from systemd's lines about the unit. Each exit names the Engine process it most likely ended and says what confirms it: `child_exit_seen` for a later Engine, a later start or stop of the unit or the end of the boot, `launcher_logged_after_exit` on a release whose launcher was reviewed to log only after the exit, 5.3.0 alone so far, `contradicted` when that process is still the live Engine, and otherwise `unconfirmed` or `unattributed`. `coverage.gaps` lists what the record cannot cover, a boot with no journal, a launcher that logs no reasons, a release not reviewed. None of this needs MONTERO, so ci-minimal reports the same. `/tmp/engine-quit-reason` is reported as provisional, since a cancelled prompt can remove it while Engine stays up. A firmware whose launcher logs no reasons is marked unsupported; that includes every Legacy instance, whose unit runs Engine through QEngine's own wrapper, though systemd's lines about the unit still count. On systemd older than 235, which has no restart counter, health counts the unit's starts in this boot's journal instead.
+
+The launcher's reasons are Engine's alone. For any other family the history is what systemd logged about the unit, with the process under `app_pid`, and `coverage` says so.
 
 ## Python
-`python/` holds a client that runs `qengine` with argument arrays and `--json`, maps statuses and error codes to exceptions, and offers a session context manager that collects and stops even when the body raises. `python/examples/first_slice.py` runs the first slice with it:
+`python/` holds a client that runs `qengine` with argument arrays and `--json`, maps statuses and error codes to exceptions, and offers a session context manager that collects and stops even when the body raises. `python/examples/first_slice.py` boots an instance of any family with an application recorded, checks it is stable and takes a screenshot:
 
 ```sh
 uv run --project python python python/examples/first_slice.py api-boot-jp24 --accel hvf --out build/boot.1
@@ -190,4 +207,4 @@ uv run --project python python python/examples/first_slice.py api-boot-jp24 --ac
 Paths must be absolute, without commas or whitespace.
 
 ## Tests
-`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, engine.service, a journal and a display, so nothing boots. Build tests run a stand-in `new_instance.sh` with the real `build_job.sh` and `cancel_build.sh` against a fake `docker` that runs containers as host processes and keeps a loop-device table, so nothing is built. Identity tests run the real `new_instance.sh` with a stand-in extractor and builder, for the manifest's publication, and the collector's ordering and generation rules through its `replay` mode, built with the host's `cc`. The stand-in recognises qengine's probes by their shape, so only a real boot checks the scripts the guest runs. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.
+`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, the application's unit, a journal and a display, so nothing boots. Build tests run a stand-in `new_instance.sh` with the real `build_job.sh` and `cancel_build.sh` against a fake `docker` that runs containers as host processes and keeps a loop-device table, so nothing is built. Identity tests run the real `new_instance.sh` with a stand-in extractor and builder, for the manifest's publication, and the collector's ordering and generation rules through its `replay` mode, built with the host's `cc`. The stand-in recognises qengine's probes by their shape, so only a real boot checks the scripts the guest runs. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.

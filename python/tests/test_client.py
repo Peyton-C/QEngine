@@ -12,7 +12,7 @@ import unittest
 from pathlib import Path
 
 from qengine_client import (
-    Conflict, GuestCommandFailed, GuestFailure, InternalError, QEngine, QEngineError, TransportFailure,
+    AppUnstable, Conflict, GuestCommandFailed, GuestFailure, InternalError, QEngine, QEngineError, TransportFailure,
 )
 
 STUB = r'''#!/usr/bin/env python3
@@ -37,6 +37,7 @@ if op == "exec":
     if "false" in args: err("guest_failure", "guest_exit_nonzero", {"exit_code": 1, "stdout": "o", "stderr": "e"})
     ok({"exit_code": 0, "stdout": " ".join(args[args.index("--") + 1:])})
 if op == "wait" and fail == "wait": err("transport_failure", "guest_unreachable", rc=6)
+if op == "health" and "--require-stable-app" in args and fail == "health": err("guest_failure", "app_unstable", {"stable_app": False})
 if op == "collect" and fail == "collect": err("timeout", "guest_command_timeout", rc=7)
 if op == "version": print("not json"); sys.exit(1)
 ok({"items": [], "stop": {"steps": []}})
@@ -103,6 +104,23 @@ class ClientTest(unittest.TestCase):
                 self.fail("the body ran")
         self.assertEqual(cm.exception.code, "instance_busy")
         self.assertEqual([c[1] for c in self.calls()][-2:], ["collect", "stop"])
+
+    def test_health_names_no_unit_unless_given(self):
+        q = self.q("health")
+        with q.session("inst", out=str(self.out)) as s:
+            s.health()
+            s.health(5, True, "jp07.service")
+            with self.assertRaises(AppUnstable) as cm:
+                s.health(observe=10, require_stable_app=True)
+            self.assertIs(cm.exception.details["stable_app"], False)
+            self.assertIsInstance(cm.exception, GuestFailure)
+            s.wait("app-running")
+        calls = [c[1:] for c in self.calls()]
+        self.assertIn(["health", "abcdefghij", "--observe", "10"], calls)
+        self.assertIn(["health", "abcdefghij", "--observe", "5", "--unit", "jp07.service",
+                       "--require-stable-engine"], calls)
+        self.assertIn(["health", "abcdefghij", "--observe", "10", "--require-stable-app"], calls)
+        self.assertIn(["wait", "abcdefghij", "--until", "app-running", "--timeout", "60"], calls)
 
     def test_not_json(self):
         with self.assertRaises(InternalError):

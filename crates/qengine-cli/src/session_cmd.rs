@@ -84,7 +84,9 @@ pub enum UntilArg {
     GuestAccess,
     /// The unit given with --unit is active and running.
     ServiceActive,
-    /// /usr/Engine/Engine runs in the unit's cgroup (engine.service by default).
+    /// The family's application runs in its unit's cgroup.
+    AppRunning,
+    /// The same on Engine alone; other families are refused.
     EngineRunning,
 }
 
@@ -93,7 +95,8 @@ pub struct WaitArgs {
     pub session: String,
     #[arg(long, value_enum)]
     pub until: UntilArg,
-    /// The systemd unit for service-active and engine-running.
+    /// The systemd unit for service-active, app-running and engine-running.
+    /// The last two take the family's own by default.
     #[arg(long, value_name = "UNIT")]
     pub unit: Option<String>,
     #[arg(long, default_value_t = 60)]
@@ -225,6 +228,7 @@ pub fn wait(ctx: &Ctx, a: WaitArgs) -> Outcome {
         UntilArg::Exited => Err(Until::Exited),
         UntilArg::GuestAccess => Ok(GuestUntil::Access),
         UntilArg::ServiceActive => Ok(GuestUntil::ServiceActive(unit)),
+        UntilArg::AppRunning => Ok(GuestUntil::AppRunning(a.unit.clone())),
         UntilArg::EngineRunning => Ok(GuestUntil::EngineRunning(a.unit.clone())),
     };
     let result = ctx.repo().and_then(|repo| match guest {

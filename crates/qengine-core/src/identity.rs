@@ -177,13 +177,13 @@ pub struct GuestIdentity {
     pub snapshot: Option<Value>,
     /// systemd's view of the collector's unit.
     pub collector_unit: Option<Value>,
-    /// The given Engine PID's start time and executable as this probe found
+    /// The given application PID's start time and executable as this probe found
     /// them, None when no PID was given or it has gone.
     pub engine_check: Option<(u64, String)>,
 }
 
 impl GuestIdentity {
-    /// Whether the Engine a unit probe saw in `boot_id` was still that
+    /// Whether the application a unit probe saw in `boot_id` was still that
     /// process when this probe ran: same boot, PID, start time and executable.
     pub fn engine_still(&self, e: &GuestProc, boot_id: &str) -> bool {
         self.boot_id
@@ -682,6 +682,23 @@ pub struct ProbeReport {
     pub initialization: (&'static str, Value),
 }
 
+/// What stands for MONTERO's observations on a family other than Engine, which
+/// is the only application it loads into.
+pub fn not_engine(family: &str) -> Value {
+    json!({ "status": "unsupported", "reason": format!("MONTERO loads into Engine, and {family} does not run it") })
+}
+
+impl ProbeReport {
+    pub fn not_engine(family: &str) -> ProbeReport {
+        let no = || ("unsupported", not_engine(family));
+        ProbeReport {
+            collector: no(),
+            ui_responsiveness: no(),
+            initialization: no(),
+        }
+    }
+}
+
 fn ns(v: &Value) -> Option<i128> {
     v.as_i64().map(i128::from)
 }
@@ -938,7 +955,7 @@ mod tests {
         GuestProc {
             pid: 420,
             start_ticks: 900,
-            exe: guest::ENGINE_EXE.into(),
+            exe: "/usr/Engine/Engine".into(),
         }
     }
 

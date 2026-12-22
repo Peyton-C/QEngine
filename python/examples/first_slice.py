@@ -1,5 +1,5 @@
 """The API plan's First slice, locally: reserve, start leased, prepare access,
-wait for Engine, check it is stable, screenshot, then collect and stop whatever
+wait for the application, check it is stable, screenshot, then collect and stop whatever
 happened.
 
     uv run --project python python python/examples/first_slice.py api-boot-jp24 \
@@ -12,9 +12,27 @@ collect writes. Assertions are this script's; the client only reports.
 import argparse
 import json
 import sys
+import time
 from pathlib import Path
 
-from qengine_client import QEngine, QEngineError
+from qengine_client import QEngine, QEngineError, Timeout
+
+
+def wait_for_app(s, seconds: int) -> None:
+    """Wait for the application, preparing access again as needed: MPC Sample's
+    takes the guest's network down as it starts, and SSH with it."""
+    deadline = time.monotonic() + seconds
+    while True:
+        left = max(1, int(deadline - time.monotonic()))
+        try:
+            s.access_prepare(timeout=left)
+            s.wait("app-running", timeout=min(30, left))
+            # It can have gone just after that answer.
+            s.access_prepare(timeout=max(1, int(deadline - time.monotonic())))
+            return
+        except Timeout:
+            if time.monotonic() >= deadline:
+                raise
 
 
 def main() -> int:
@@ -36,14 +54,11 @@ def main() -> int:
             print("session", s.id, file=sys.stderr)
             (out / "start.json").write_text(json.dumps(s.started, indent=2))
             assert s.started["accel_actual"] == a.accel, s.started["accel_actual"]
-            s.access_prepare(timeout=180)
-            s.wait("guest-access", timeout=30)
-            s.wait("service-active", unit="engine.service", timeout=120)
-            s.wait("engine-running", timeout=120)
-            health = s.health(observe=10, require_stable_engine=True)
+            wait_for_app(s, 300)
+            health = s.health(observe=10, require_stable_app=True)
             (out / "health.json").write_text(json.dumps(health, indent=2))
             shot = s.screenshot(str(out / "setup.png"))
-            # A console is mostly black in a handful of colours; Engine's UI is not.
+            # A console is mostly black in a handful of colours; an application's UI is not.
             assert shot["stats"]["sampled_colors"] > 32, shot["stats"]
             print("screenshot", shot["path"], shot["stats"], file=sys.stderr)
     except QEngineError as e:

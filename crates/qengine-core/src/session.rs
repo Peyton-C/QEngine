@@ -163,12 +163,25 @@ pub struct Access {
     /// supervisor) or none.
     #[serde(default)]
     pub journal: String,
+    /// The guest's network interface as `prepare` configured it over the serial
+    /// console, None when the guest had a route of its own.
+    #[serde(default)]
+    pub nic: Option<Nic>,
 }
 
-/// An Engine process a probe found in the unit's cgroup, by boot, PID and
+/// An interface configured by hand in the running guest, with QEMU user
+/// networking's own address for a guest.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Nic {
+    pub interface: Option<String>,
+    pub address: String,
+    pub gateway: String,
+}
+
+/// An application process a probe found in the unit's cgroup, by boot, PID and
 /// start time in clock ticks after boot.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EngineSeen {
+pub struct AppSeen {
     pub boot_id: String,
     pub pid: i32,
     pub start_ticks: u64,
@@ -220,8 +233,13 @@ pub struct Record {
     pub access: Option<Access>,
     #[serde(default)]
     pub boots: Vec<Boot>,
+    /// The Engine processes seen, on an Engine guest.
     #[serde(default)]
-    pub engines: Vec<EngineSeen>,
+    pub engines: Vec<AppSeen>,
+    /// The application's processes seen, whatever the family. The same as
+    /// `engines` on an Engine guest, except in a record from before this.
+    #[serde(default)]
+    pub applications: Vec<AppSeen>,
     /// QMP RESET events seen: guest reboots and resets.
     #[serde(default)]
     pub resets: u32,
@@ -247,6 +265,35 @@ impl Record {
                 first_seen: now(),
             });
             self.event(format!("guest boot {boot_id}"));
+        }
+    }
+
+    /// Note an application process a probe saw, once. Returns whether it is new.
+    pub fn saw_app(&mut self, seen: &AppSeen, engine: bool, name: &str) -> bool {
+        let same = |x: &AppSeen| x.boot_id == seen.boot_id && x.pid == seen.pid && x.start_ticks == seen.start_ticks;
+        let known = self.app_processes().iter().any(same);
+        // A record from before `applications` has its history in `engines`.
+        if self.applications.len() < self.engines.len() {
+            self.applications = self.engines.clone();
+        }
+        if engine && !self.engines.iter().any(same) {
+            self.engines.push(seen.clone());
+        }
+        if !self.applications.iter().any(same) {
+            self.applications.push(seen.clone());
+        }
+        if !known {
+            self.event(format!("{name} pid {} seen in boot {}", seen.pid, seen.boot_id));
+        }
+        !known
+    }
+
+    /// Every application process seen, from a record of any age.
+    pub fn app_processes(&self) -> &[AppSeen] {
+        if self.applications.len() >= self.engines.len() {
+            &self.applications
+        } else {
+            &self.engines
         }
     }
 
@@ -823,6 +870,7 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         access: None,
         boots: Vec::new(),
         engines: Vec::new(),
+        applications: Vec::new(),
         resets: 0,
         guest_shutdown: None,
         identity: Value::Null,
@@ -1108,6 +1156,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         access: None,
         boots: Vec::new(),
         engines: Vec::new(),
+        applications: Vec::new(),
         resets: 0,
         guest_shutdown: None,
         identity: json!({

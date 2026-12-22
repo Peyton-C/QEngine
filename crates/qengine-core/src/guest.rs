@@ -14,12 +14,17 @@
 //! failing to connect, and a connection lost mid-command is not mistaken for
 //! the command's own exit.
 //!
+//! Which application a guest runs, and where, comes from its family's row in the
+//! registry. Nothing here falls back to Engine for a family that is not Engine.
+//!
 //! This runs on the execution host, next to QEMU and the session record. A
 //! remote host later runs the same code through its own qengine over SSH, so
 //! nothing here needs to reach further than 127.0.0.1.
 
 use crate::error::{Error, Result, Status};
-use crate::session::{self, Access, Record, SessionState};
+use crate::instance::{self, Repo};
+use crate::registry::{Application, Registry};
+use crate::session::{self, Access, Nic, Record, SessionState};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::fs;
@@ -563,6 +568,10 @@ pub struct Console {
     buf: Vec<u8>,
 }
 
+/// How much of a command goes to the console at once. One longer than two goes
+/// to a file in the guest first.
+const PIECE: usize = 160;
+
 impl Console {
     pub fn connect(path: &Path) -> Result<Console> {
         let stream = UnixStream::connect(path).map_err(|e| {
@@ -664,7 +673,6 @@ impl Console {
     /// the armhf guest's console drops the end of a line of about 1 KB (Prime 4
     /// 1.4.1), and each piece waits for the one before.
     pub fn run(&mut self, cmd: &str, deadline: Instant) -> Result<(i32, String)> {
-        const PIECE: usize = 160;
         if cmd.len() <= 2 * PIECE {
             return self.run_line(cmd, deadline);
         }
@@ -910,6 +918,9 @@ pub struct Prepared {
     pub method: String,
     /// False when SSH already worked and nothing was started.
     pub started_sshd: bool,
+    /// Whether this call configured the guest's network interface, as
+    /// `access.nic` then says.
+    pub configured_nic: bool,
     pub boot_id: Option<String>,
     pub serial_ready_ms: Option<u128>,
     pub elapsed_ms: u128,
@@ -919,44 +930,51 @@ pub struct Prepared {
 /// Make SSH into the guest work for this boot. With `identity`, a key the guest
 /// already accepts is used and nothing is started; it fails if that key does
 /// not get in.
-pub fn prepare(repo: &crate::instance::Repo, id: &str, timeout: Duration, identity: Option<&Path>) -> Result<Prepared> {
+pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>) -> Result<Prepared> {
     let started = Instant::now();
     let deadline = started + timeout;
     let r = session::find(repo, id)?;
     running(&r)?;
-    let record_access =
-        |r: &Record, t: &SshTarget, method: &str, boot: Option<String>, journal: &str| -> Result<Access> {
-            let access = Access {
-                journal: journal.to_string(),
-                method: method.to_string(),
-                user: t.user.clone(),
-                identity: t.identity.clone(),
-                known_hosts: t.known_hosts.clone(),
-                host_key_pinned: t.pinned,
-                boot_id: boot.clone(),
-                prepared_at: session::now(),
-            };
-            let a = access.clone();
-            session::update(&r.paths, |r| {
-                if let Some(b) = &boot {
-                    r.saw_boot(b);
-                }
-                r.event(format!("guest access: {method}"));
-                r.access = Some(a);
-            })?;
-            Ok(access)
+    let record_access = |r: &Record,
+                         t: &SshTarget,
+                         method: &str,
+                         boot: Option<String>,
+                         journal: &str,
+                         nic: Option<Nic>|
+     -> Result<Access> {
+        let access = Access {
+            journal: journal.to_string(),
+            nic,
+            method: method.to_string(),
+            user: t.user.clone(),
+            identity: t.identity.clone(),
+            known_hosts: t.known_hosts.clone(),
+            host_key_pinned: t.pinned,
+            boot_id: boot.clone(),
+            prepared_at: session::now(),
         };
+        let a = access.clone();
+        session::update(&r.paths, |r| {
+            if let Some(b) = &boot {
+                r.saw_boot(b);
+            }
+            r.event(format!("guest access: {method}"));
+            r.access = Some(a);
+        })?;
+        Ok(access)
+    };
 
     // A guest that already lets us in needs nothing started.
     if let Some(i) = identity {
         session::private_dir(&r.paths.ssh)?;
         let t = SshTarget::session(&r, std::path::absolute(i).unwrap_or(i.to_path_buf()), false)?;
         let boot = ssh_works(&r, &t, Duration::from_secs(10).min(timeout))?;
-        let access = record_access(&r, &t, "existing", Some(boot.clone()), "none")?;
+        let access = record_access(&r, &t, "existing", Some(boot.clone()), "none", None)?;
         return Ok(Prepared {
             journal: access.journal.clone(),
             method: "existing".into(),
             started_sshd: false,
+            configured_nic: false,
             boot_id: Some(boot),
             serial_ready_ms: None,
             elapsed_ms: started.elapsed().as_millis(),
@@ -970,13 +988,14 @@ pub fn prepare(repo: &crate::instance::Repo, id: &str, timeout: Duration, identi
         if access.method == "session_sshd" {
             let journal = start_journal(&r, &t, deadline);
             if journal != access.journal {
-                access = record_access(&r, &t, &access.method, Some(boot.clone()), &journal)?;
+                access = record_access(&r, &t, &access.method, Some(boot.clone()), &journal, access.nic.clone())?;
             }
         }
         return Ok(Prepared {
             journal: access.journal.clone(),
             method: access.method.clone(),
             started_sshd: false,
+            configured_nic: false,
             boot_id: Some(boot),
             serial_ready_ms: None,
             elapsed_ms: started.elapsed().as_millis(),
@@ -1040,7 +1059,15 @@ pub fn prepare(repo: &crate::instance::Repo, id: &str, timeout: Duration, identi
         .open(&target.known_hosts)
         .and_then(|mut f| f.write_all(kh_line.as_bytes()))
         .map_err(|e| Error::io("writing", &target.known_hosts, e))?;
+    // Let go of the console: while a client is connected and not reading, a
+    // guest that logs to it fills the socket, and QEMU then stops until it is
+    // read, its port forwards included. Prime 4 1.3.3's Engine does within
+    // seconds, and SSH then never gets in. With no client QEMU keeps only the
+    // log.
+    drop(console);
     let mut last = None;
+    let mut nic = None;
+    let mut check_route: Option<Instant> = None;
     while Instant::now() < deadline {
         match ssh_works(
             &r,
@@ -1049,11 +1076,25 @@ pub fn prepare(repo: &crate::instance::Repo, id: &str, timeout: Duration, identi
         ) {
             Ok(boot) => {
                 let journal = start_journal(&r, &target, deadline);
-                let access = record_access(&r, &target, "session_sshd", Some(boot.clone()), &journal)?;
+                // An interface configured earlier in this boot is still that.
+                let kept = r
+                    .access
+                    .as_ref()
+                    .filter(|a| a.boot_id.as_deref() == Some(boot.as_str()))
+                    .and_then(|a| a.nic.clone());
+                let access = record_access(
+                    &r,
+                    &target,
+                    "session_sshd",
+                    Some(boot.clone()),
+                    &journal,
+                    nic.clone().or(kept),
+                )?;
                 return Ok(Prepared {
                     journal: access.journal.clone(),
                     method: "session_sshd".into(),
                     started_sshd: true,
+                    configured_nic: nic.is_some(),
                     boot_id: Some(boot),
                     serial_ready_ms: Some(serial_ms),
                     elapsed_ms: started.elapsed().as_millis(),
@@ -1062,13 +1103,111 @@ pub fn prepare(repo: &crate::instance::Repo, id: &str, timeout: Duration, identi
             }
             Err(e) => last = Some(e),
         }
+        // Only once SSH has failed, so a guest whose own network works is
+        // never touched, and again while it fails, since the application can
+        // take the interface down at any moment while it starts. Not after
+        // every failure: a command takes seconds on a console Engine logs to.
+        let now = Instant::now();
+        let due = check_route.is_none_or(|t| now >= t);
+        if due {
+            match bring_up_nic(&r, deadline) {
+                Ok(Some(n)) => {
+                    let _ = session::update(&r.paths, |r| {
+                        r.event(format!(
+                            "guest NIC {} configured over the serial console: {} via {}",
+                            n.interface.as_deref().unwrap_or("?"),
+                            n.address,
+                            n.gateway
+                        ))
+                    });
+                    nic = Some(n);
+                }
+                Ok(None) => check_route = Some(Instant::now() + ROUTE_RECHECK),
+                // A console that gave no answer, or one a kernel message
+                // broke, is asked again sooner than one that showed a route.
+                Err(_) => check_route = Some(Instant::now() + ROUTE_RECHECK / 3),
+            }
+        }
         std::thread::sleep(Duration::from_millis(500));
     }
     Err(Error::timeout(
         "guest_access_timeout",
         "sshd started in the guest but SSH did not get in before the timeout",
     )
-    .with_details(json!({ "last_error": last })))
+    .with_details(json!({ "last_error": last, "nic": nic })))
+}
+
+/// QEMU user networking's address for the guest, which its port forwards go
+/// to, and its gateway. run_qemu.sh leaves both at QEMU's defaults.
+const NIC_ADDRESS: &str = "10.0.2.15/24";
+const NIC_GATEWAY: &str = "10.0.2.2";
+/// How long a default route seen while SSH fails counts as still there.
+const ROUTE_RECHECK: Duration = Duration::from_secs(30);
+
+/// Whether the guest has a default route, in one short line for a slow console.
+const ROUTE_CHECK: &str = "grep -Eq '^[^*[:space:]]+[[:space:]]+00000000[[:space:]]' /proc/net/route";
+
+/// Configure the guest's interface over the console if it has no default route:
+/// what was configured, or None when there was nothing to do. The console is
+/// held only for this, and never for the whole of `prepare`'s timeout.
+fn bring_up_nic(r: &Record, deadline: Instant) -> Result<Option<Nic>> {
+    let mut console = Console::connect(&r.paths.serial)?;
+    let soon = |s| deadline.min(Instant::now() + Duration::from_secs(s));
+    console.login(soon(10))?;
+    match console.run(ROUTE_CHECK, soon(20))?.0 {
+        0 => Ok(None),
+        1 => {
+            let (rc, out) = console.run(&nic_script(), soon(60))?;
+            Ok(parse_nic(rc, &out))
+        }
+        rc => Err(Error::new(
+            Status::GuestFailure,
+            "route_unknown",
+            format!("looking for a default route returned {rc}"),
+        )),
+    }
+}
+
+/// The script's status when it configured the interface. The console can put a
+/// kernel message in the middle of what the script prints.
+const NIC_CONFIGURED: i32 = 10;
+
+/// Configure QEMU's interface when the guest has no default route: MPC Sample
+/// has connman power wired networking off each time the application starts
+/// (1.4.0), which takes the interface down and its address with it. Only the
+/// kernel's interface state changes, nothing in the rootfs, on /data or in
+/// connman, whose own setting is kept on /data. Name resolution is left alone.
+/// A route still on its way, from a DHCP client that has just started, is
+/// given five seconds first.
+fn nic_script() -> String {
+    // One line, as everything typed at the console is.
+    format!(
+        "r() {{ while read -r i d g x; do [ \"$i\" != '*' ] && [ \"$d\" = 00000000 ] && return 0; done < /proc/net/route; return 1; }}; \
+         n=0; while ! r && [ $n -lt 5 ]; do n=$((n+1)); sleep 1; done; \
+         if r; then echo nic=route; exit 0; fi; \
+         i=; for p in /sys/class/net/*; do \
+         case \"$(readlink \"$p/device/driver\")\" in */virtio_net) i=${{p##*/}}; break ;; esac; done; \
+         if [ -z \"$i\" ]; then echo nic=none; exit 11; fi; \
+         ip link set \"$i\" up; \
+         ip addr add {NIC_ADDRESS} dev \"$i\" 2>/dev/null; \
+         ip route add default via {NIC_GATEWAY} dev \"$i\" 2>/dev/null; \
+         if r; then echo \"nic=configured $i\"; exit {NIC_CONFIGURED}; fi; \
+         echo nic=failed; exit 12"
+    )
+}
+
+/// What the script did, when that was to configure the interface.
+fn parse_nic(rc: i32, out: &str) -> Option<Nic> {
+    let said = out
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("nic=configured "))
+        .map(str::trim)
+        .filter(|i| !i.is_empty() && i.bytes().all(|b| b.is_ascii_graphic()));
+    (rc == NIC_CONFIGURED || said.is_some()).then(|| Nic {
+        interface: said.map(str::to_string),
+        address: NIC_ADDRESS.into(),
+        gateway: NIC_GATEWAY.into(),
+    })
 }
 
 /// Send the guest journal to the host for the rest of this boot, from its
@@ -1135,38 +1274,94 @@ pub struct GuestProc {
     pub exe: String,
 }
 
-pub const ENGINE_EXE: &str = "/usr/Engine/Engine";
+/// The application a session's guest runs, from its family's registry row.
+#[derive(Debug, Clone, Serialize)]
+pub struct GuestApp {
+    pub family: String,
+    pub arch: String,
+    pub application: Option<Application>,
+}
 
-/// Whether an executable is Engine: /usr/Engine/Engine from 1.6.0 on, a
-/// product-named binary under /usr/Engine on Legacy firmware (Prime 4 1.4.1
-/// runs /usr/Engine/JC11, as start_legacy_engine.sh picks it), or
-/// /usr/JP07/JP07 on early SC5000. Never the launcher shell, crashpad or
-/// OfflineAnalyzer, which share its cgroup.
-pub fn is_engine_exe(exe: &str) -> bool {
-    let code = |name: &str| {
-        let b = name.as_bytes();
-        (b.len() == 4 || (b.len() == 5 && b[4] == b'S'))
-            && b[..2].iter().all(u8::is_ascii_uppercase)
-            && b[2..4].iter().all(u8::is_ascii_digit)
-    };
-    if exe == ENGINE_EXE {
-        return true;
+/// The family whose application is Engine: its launcher's quit reasons, MONTERO
+/// and the Engine-only forms apply to no other.
+pub const ENGINE_FAMILY: &str = "engine";
+
+impl GuestApp {
+    /// For a session, by the family and architecture it was started with, or
+    /// its instance's while it is only reserved, with the launcher's defaults.
+    pub fn of(repo: &Repo, r: &Record) -> Result<GuestApp> {
+        let registry = Registry::load(Some(&repo.root))?;
+        let env = r
+            .summary
+            .is_null()
+            .then(|| instance::read_env(&r.instance_dir.join("instance.env")).ok())
+            .flatten();
+        let of = |summary: &str, key: &str, default: &str| match &env {
+            Some(e) => e.get(key).filter(|v| !v.is_empty()).unwrap_or(default).to_string(),
+            None => r.summary[summary].as_str().unwrap_or("").to_string(),
+        };
+        let (family, arch) = (of("device", "DEVICE", ENGINE_FAMILY), of("arch", "ARCH", "arm64"));
+        let application = registry.family(&family, &arch).and_then(|f| f.application.clone());
+        Ok(GuestApp {
+            family,
+            arch,
+            application,
+        })
     }
-    if let Some(name) = exe.strip_prefix("/usr/Engine/") {
-        return code(name);
+
+    pub fn is_engine(&self) -> bool {
+        self.family == ENGINE_FAMILY
     }
-    // /usr/JP07/JP07, and the same layout for any other product, as an
-    // SC5000M build before 1.2.2 might have had (none has been found).
-    exe.strip_prefix("/usr/")
-        .and_then(|rest| rest.split_once('/'))
-        .is_some_and(|(dir, name)| dir == name && code(name))
+
+    /// Why nothing can be said about this family's application.
+    pub fn unknown_reason(&self) -> String {
+        format!(
+            "the registry records no units and executables for {} on {}",
+            if self.family.is_empty() {
+                "this family"
+            } else {
+                &self.family
+            },
+            if self.arch.is_empty() {
+                "this architecture"
+            } else {
+                &self.arch
+            }
+        )
+    }
+
+    /// The application, or unsupported for a family with none recorded.
+    pub fn require(&self) -> Result<&Application> {
+        self.application
+            .as_ref()
+            .ok_or_else(|| Error::unsupported("app_unsupported", self.unknown_reason()))
+    }
+
+    /// The application where it is Engine, for the forms that mean Engine.
+    pub fn require_engine(&self, form: &str, instead: &str) -> Result<&Application> {
+        if self.is_engine() {
+            return self.require();
+        }
+        Err(Error::unsupported(
+            "engine_only",
+            match &self.application {
+                Some(a) => format!(
+                    "{form} is for Engine, and this session runs {} ({}); use {instead}",
+                    a.name(),
+                    self.family
+                ),
+                None => format!("{form} is for Engine, and this session is {}", self.family),
+            },
+        ))
+    }
 }
 
 impl UnitProbe {
-    /// The live Engine binary in the unit's cgroup. The wrapper the unit starts
-    /// is a shell; only a process whose executable is Engine itself counts.
-    pub fn engine(&self) -> Option<&GuestProc> {
-        self.procs.iter().find(|p| is_engine_exe(&p.exe))
+    /// The live application in the unit's cgroup. What the unit starts may be a
+    /// shell or systemd-inhibit; only a process whose executable is the
+    /// application itself counts.
+    pub fn app(&self, app: &Application) -> Option<&GuestProc> {
+        self.procs.iter().find(|p| app.is(&p.exe))
     }
 
     pub fn active(&self) -> bool {
@@ -1263,34 +1458,28 @@ pub fn parse_unit_probe(unit: &str, text: &str) -> Result<UnitProbe> {
     Ok(p)
 }
 
-/// The units that run Engine: jp07.service on SC5000 1.0.1 to 1.2.0, whose
-/// application is /usr/JP07/JP07, and engine.service on everything else. From
-/// SC5000 1.2.2 every product's image (JP07, JP08, JP11, JP13, JP14, JC11,
-/// JC16 up to 1.5.x) names its binary after the product but starts it from
-/// engine.service, as `runengine CODE`; none has a unit of its own.
-pub const ENGINE_UNITS: &[&str] = &["engine.service", "jp07.service"];
-
-/// The unit that runs Engine in this guest, the first of ENGINE_UNITS that is
-/// loaded: engine.service when none is, None when the guest cannot be asked.
-pub fn engine_unit(r: &Record, t: &SshTarget, deadline: Instant) -> Option<String> {
+/// The unit that runs the application in this guest, the first of its units that
+/// is loaded. None when none is yet or the guest cannot be asked, so a caller
+/// that waits asks again instead of settling on the wrong one.
+///
+/// Engine's are jp07.service on SC5000 1.0.1 to 1.2.0, whose application is
+/// /usr/JP07/JP07, and engine.service on everything else. From SC5000 1.2.2
+/// every product's image (JP07, JP08, JP11, JP13, JP14, JC11, JC16 up to 1.5.x)
+/// names its binary after the product but starts it from engine.service, as
+/// `runengine CODE`; none has a unit of its own.
+pub fn app_unit(r: &Record, t: &SshTarget, app: &Application, deadline: Instant) -> Option<String> {
     let script = format!(
         "for u in {}; do [ \"$(systemctl show \"$u\" -p LoadState)\" = LoadState=loaded ] && echo \"$u\" && exit 0; done; true",
-        ENGINE_UNITS.join(" ")
+        app.units.join(" ")
     );
     let o = run(r, t, &script, deadline, 4096).ok().filter(|o| o.exit_code == 0)?;
-    Some(
-        o.stdout
-            .lines()
-            .next()
-            .map(str::trim)
-            .filter(|u| ENGINE_UNITS.contains(u))
-            .unwrap_or(ENGINE_UNITS[0])
-            .to_string(),
-    )
+    let said = o.stdout.lines().next().map(str::trim).unwrap_or("");
+    app.units.iter().find(|u| *u == said).cloned()
 }
 
-/// Probe a unit once over SSH, noting the boot it saw in the record.
-pub fn unit_probe(r: &Record, t: &SshTarget, unit: &str, deadline: Instant) -> Result<UnitProbe> {
+/// Probe a unit once over SSH, noting the boot and the application process it
+/// saw in the record.
+pub fn unit_probe(r: &Record, t: &SshTarget, unit: &str, app: &GuestApp, deadline: Instant) -> Result<UnitProbe> {
     check_unit(unit)?;
     let out = run(r, t, &unit_probe_script(unit), deadline, 1 << 20)?;
     if out.exit_code != 0 {
@@ -1302,34 +1491,43 @@ pub fn unit_probe(r: &Record, t: &SshTarget, unit: &str, deadline: Instant) -> R
     }
     let p = parse_unit_probe(unit, &out.stdout)?;
     let new_boot = !r.boots.iter().any(|b| b.boot_id == p.boot_id);
-    let engine = p.engine().cloned();
-    let new_engine = engine.as_ref().is_some_and(|e| {
-        !r.engines
-            .iter()
-            .any(|x| x.boot_id == p.boot_id && x.pid == e.pid && x.start_ticks == e.start_ticks)
-    });
-    if new_boot || new_engine {
-        let boot = p.boot_id.clone();
-        let _ = session::update(&r.paths, |r| {
-            r.saw_boot(&boot);
-            if let Some(e) = &engine
-                && !r
-                    .engines
-                    .iter()
-                    .any(|x| x.boot_id == boot && x.pid == e.pid && x.start_ticks == e.start_ticks)
-            {
-                r.engines.push(session::EngineSeen {
-                    boot_id: boot.clone(),
+    let seen = app.application.as_ref().and_then(|a| {
+        p.app(a).map(|e| {
+            (
+                a.name(),
+                session::AppSeen {
+                    boot_id: p.boot_id.clone(),
                     pid: e.pid,
                     start_ticks: e.start_ticks,
                     exe: e.exe.clone(),
                     first_seen: session::now(),
-                });
-                r.event(format!("Engine pid {} seen in boot {boot}", e.pid));
+                },
+            )
+        })
+    });
+    let new_app = seen.as_ref().is_some_and(|(_, s)| {
+        !r.applications
+            .iter()
+            .any(|x| x.boot_id == s.boot_id && x.pid == s.pid && x.start_ticks == s.start_ticks)
+    });
+    if new_boot || new_app {
+        let _ = session::update(&r.paths, |r| {
+            r.saw_boot(&p.boot_id);
+            if let Some((name, s)) = &seen {
+                r.saw_app(s, app.is_engine(), name);
             }
         });
     }
     Ok(p)
+}
+
+/// The guest's boot_id, noted in the record, where there is no unit to probe.
+pub fn boot_probe(r: &Record, t: &SshTarget, deadline: Instant) -> Result<String> {
+    let boot = ssh_works(r, t, deadline.saturating_duration_since(Instant::now()))?;
+    if !r.boots.iter().any(|b| b.boot_id == boot) {
+        let _ = session::update(&r.paths, |r| r.saw_boot(&boot));
+    }
+    Ok(boot)
 }
 
 /// Minimal standard base64, for guest output that is not UTF-8.
@@ -1417,39 +1615,172 @@ mod tests {
         assert!(matches!(classify(true, None, Some(4)), Marked::Status(4)));
     }
 
+    fn application(family: &str, arch: &str) -> Application {
+        let r = Registry::load(None).unwrap();
+        r.family(family, arch).unwrap().application.clone().unwrap()
+    }
+
     #[test]
     fn unit_probe_parses() {
+        let engine = application("engine", "arm64");
         let text = "boot_id=1d2c\nuptime=81.20\nLoadState=loaded\nActiveState=active\nSubState=running\nNRestarts=0\nMainPID=412\nControlGroup=/system.slice/engine.service\ncgroup_procs=/sys/fs/cgroup/system.slice/engine.service/cgroup.procs\nproc=412 900 /usr/bin/bash\nproc=420 950 /usr/Engine/Engine\n";
         let p = parse_unit_probe("engine.service", text).unwrap();
         assert!(p.active());
         assert_eq!(p.n_restarts, Some(0));
         assert_eq!(
-            p.engine(),
+            p.app(&engine),
             Some(&GuestProc {
                 pid: 420,
                 start_ticks: 950,
-                exe: ENGINE_EXE.into()
+                exe: "/usr/Engine/Engine".into()
             })
         );
-        assert!(is_engine_exe("/usr/Engine/JC11") && is_engine_exe("/usr/JP07/JP07"));
-        assert!(is_engine_exe("/usr/Engine/JC11S") && is_engine_exe("/usr/JP08/JP08"));
-        assert!(!is_engine_exe("/usr/JP07/Scripts") && !is_engine_exe("/usr/JP07/JP08"));
-        for not in [
-            "/usr/Engine/OfflineAnalyzer",
-            "/usr/bin/crashpad_handler",
-            "/usr/Engine/JC1",
-            "/usr/Engine/jc11",
-        ] {
-            assert!(!is_engine_exe(not), "{not}");
-        }
         // The wrapper alone is not Engine.
         let wrapper_only = text.replace("proc=420 950 /usr/Engine/Engine\n", "");
         assert!(
             parse_unit_probe("engine.service", &wrapper_only)
                 .unwrap()
-                .engine()
+                .app(&engine)
                 .is_none()
         );
         assert!(parse_unit_probe("x", "nothing").is_err());
+    }
+
+    /// A path with a space comes through whole, and a wrapper or helper beside
+    /// it is not the application, whatever its name begins with.
+    #[test]
+    fn mpc_probes() {
+        let text = |procs: &str| {
+            format!(
+                "boot_id=1d2c\nuptime=81.20\nLoadState=loaded\nActiveState=active\nSubState=running\nNRestarts=0\nMainPID=534\nControlGroup=/system.slice/x\ncgroup_procs=/x\n{procs}procs_complete=1\n"
+            )
+        };
+        let sample = application("mpc-sample", "arm64");
+        let p = parse_unit_probe("ac50.service", &text("proc=534 3100 /usr/bin/MPC Sample\n")).unwrap();
+        assert_eq!(p.app(&sample).map(|p| p.exe.as_str()), Some("/usr/bin/MPC Sample"));
+        assert!(p.app(&application("mpc", "arm64")).is_none());
+        // As acvs.service starts it: MPC under systemd-inhibit.
+        let mpc = application("mpc", "armhf");
+        let wrapper = "proc=551 3000 /usr/bin/systemd-inhibit\nproc=571 3040 /usr/bin/crashpad_handler\n";
+        let p = parse_unit_probe("acvs.service", &text(wrapper)).unwrap();
+        assert!(p.active() && p.procs_complete && p.app(&mpc).is_none());
+        let p = parse_unit_probe(
+            "inmusic-mpc.service",
+            &text(&format!("{wrapper}proc=560 3020 /usr/bin/MPC\n")),
+        )
+        .unwrap();
+        assert_eq!(p.app(&mpc).map(|p| p.pid), Some(560));
+    }
+
+    /// The route check against tables as guests print them.
+    #[test]
+    fn a_default_route_is_seen() {
+        let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
+        let check = |rows: &str| {
+            let mut c = Command::new("sh")
+                .args(["-c", &ROUTE_CHECK.replace(" /proc/net/route", "")])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            let table = format!("{head}{rows}");
+            c.stdin.take().unwrap().write_all(table.as_bytes()).unwrap();
+            c.wait().unwrap().code()
+        };
+        let default = "enp0s5\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        let subnet = "enp0s5\t0002000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
+        assert_eq!(check(&format!("{default}{subnet}")), Some(0));
+        assert_eq!(check(subnet), Some(1));
+        assert_eq!(check(""), Some(1));
+        assert_eq!(
+            check("*\t00000000\t00000000\t0200\t0\t0\t0\t00000000\t0\t0\t0\n"),
+            Some(1)
+        );
+        assert!(ROUTE_CHECK.len() < PIECE);
+    }
+
+    /// The script itself, with `ip`, the route table and /sys/class/net of its
+    /// own: it configures the virtio interface, and only without a route.
+    #[test]
+    fn the_nic_script_configures_only_without_a_route() {
+        let dir = std::env::temp_dir().join(format!("qengine-nic-{}", nonce()));
+        let (bin, net, route, log) = (dir.join("bin"), dir.join("net"), dir.join("route"), dir.join("log"));
+        fs::create_dir_all(&bin).unwrap();
+        for (i, driver) in [("dummy0", "dummy"), ("enp0s5", "virtio_net")] {
+            fs::create_dir_all(net.join(i).join("device")).unwrap();
+            std::os::unix::fs::symlink(format!("/drivers/{driver}"), net.join(i).join("device/driver")).unwrap();
+        }
+        let stub = |name: &str, body: &str| {
+            use std::os::unix::fs::PermissionsExt;
+            fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
+        };
+        let row = "enp0s5 00000000 0202000A 0003 0 0 0 00000000 0 0 0";
+        let (r, l) = (route.display(), log.display());
+        // A default route appears only from the right command.
+        stub(
+            "ip",
+            &format!(
+                "echo \"$*\" >> {l}\n[ \"$*\" = 'route add default via 10.0.2.2 dev enp0s5' ] && echo '{row}' >> {r}\ntrue"
+            ),
+        );
+        let script = nic_script()
+            .replace("/proc/net/route", route.to_str().unwrap())
+            .replace("/sys/class/net", net.to_str().unwrap());
+        let run = |sleep: &str, routes: &str| {
+            stub("sleep", sleep);
+            fs::write(&route, format!("Iface Destination Gateway\n{routes}")).unwrap();
+            fs::write(&log, "").unwrap();
+            let o = Command::new("sh")
+                .args(["-c", &script])
+                .env("PATH", format!("{}:/usr/bin:/bin", bin.display()))
+                .output()
+                .unwrap();
+            (
+                o.status.code().unwrap(),
+                String::from_utf8(o.stdout).unwrap(),
+                fs::read_to_string(&log).unwrap(),
+            )
+        };
+        let (rc, out, did) = run("true", "");
+        assert_eq!((rc, out.as_str()), (NIC_CONFIGURED, "nic=configured enp0s5\n"));
+        assert_eq!(
+            did,
+            "link set enp0s5 up\naddr add 10.0.2.15/24 dev enp0s5\nroute add default via 10.0.2.2 dev enp0s5\n"
+        );
+        // A route already there, or arriving while it waits, is left alone.
+        let route_only = (0, "nic=route\n".to_string(), String::new());
+        assert_eq!(run("true", &format!("{row}\n")), route_only);
+        assert_eq!(run(&format!("echo '{row}' >> {r}"), ""), route_only);
+        stub("ip", "false");
+        assert_eq!(run("true", "").0, 12);
+        fs::remove_dir_all(net.join("enp0s5")).unwrap();
+        assert_eq!(run("true", "").0, 11);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn nic_results() {
+        let script = nic_script();
+        // One line, and long enough that Console::run sends it as a file: run
+        // on the line itself its exit would end the console's shell.
+        assert!(!script.contains('\n') && script.len() > 2 * PIECE, "{script}");
+        let ok = Command::new("sh").args(["-nc", &script]).status().unwrap();
+        assert!(ok.success(), "{script}");
+        let nic = parse_nic(10, "nic=configured enp0s5\n").unwrap();
+        assert_eq!(nic.interface.as_deref(), Some("enp0s5"));
+        assert_eq!(
+            (nic.address.as_str(), nic.gateway.as_str()),
+            ("10.0.2.15/24", "10.0.2.2")
+        );
+        // A kernel message in the middle of the line, or of the status.
+        assert_eq!(
+            parse_nic(10, "nic=conf[  192.1] x\nigured enp0s5\n").unwrap().interface,
+            None
+        );
+        assert!(parse_nic(-1, "nic=configured enp0s5\n").is_some());
+        for (rc, out) in [(0, "nic=route\n"), (11, "nic=none\n"), (12, "nic=failed\n"), (-1, "")] {
+            assert!(parse_nic(rc, out).is_none(), "{out}");
+        }
     }
 }

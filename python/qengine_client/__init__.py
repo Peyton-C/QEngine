@@ -9,8 +9,8 @@ and error code map to. Assertions stay in the caller.
     q = QEngine()
     with q.session("api-boot-jp24", out="build/boot.1", lease="15m") as s:
         s.access_prepare(timeout=180)
-        s.wait("engine-running", timeout=120)
-        s.health(observe=10, require_stable_engine=True)
+        s.wait("app-running", timeout=120)
+        s.health(observe=10, require_stable_app=True)
 
 The session context manager collects diagnostics and stops the session on the
 way out, whether the body finished or raised.
@@ -94,6 +94,10 @@ class EngineUnstable(GuestFailure):
     """health --require-stable-engine failed; details hold the full report."""
 
 
+class AppUnstable(GuestFailure):
+    """health --require-stable-app failed; details hold the full report."""
+
+
 class SessionNotFound(InvalidRequest):
     pass
 
@@ -118,6 +122,7 @@ BY_STATUS = {
 BY_CODE = {
     "guest_exit_nonzero": GuestCommandFailed,
     "engine_unstable": EngineUnstable,
+    "app_unstable": AppUnstable,
     "session_not_found": SessionNotFound,
     "instance_busy": InstanceBusy,
 }
@@ -261,11 +266,18 @@ class Session:
                 raise
             return e.details
 
-    def health(self, observe: int = 10, require_stable_engine: bool = False, unit: str = "engine.service",
-               require: tuple = (), stale_after: float | None = None) -> dict:
+    def health(self, observe: int = 10, require_stable_engine: bool = False, unit: Optional[str] = None,
+               require: tuple = (), stale_after: float | None = None, require_stable_app: bool = False) -> dict:
         """require names observations that must be ok, such as
-        "ui_responsiveness" or "build_identity"; one that is not raises."""
-        args = ["health", self.id, "--observe", observe, "--unit", unit]
+        "ui_responsiveness" or "build_identity"; one that is not raises. unit
+        is the one that runs the family's application unless given.
+        require_stable_app works for any family qengine knows the application
+        of, require_stable_engine for Engine alone."""
+        args = ["health", self.id, "--observe", observe]
+        if unit:
+            args += ["--unit", unit]
+        if require_stable_app:
+            args.append("--require-stable-app")
         if require_stable_engine:
             args.append("--require-stable-engine")
         for name in require:

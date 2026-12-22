@@ -61,12 +61,15 @@ pub struct HealthArgs {
     /// Milliseconds between samples.
     #[arg(long, default_value_t = 1000)]
     pub interval_ms: u64,
-    /// Fail unless the same Engine process ran, active with no restarts, for
-    /// the whole window.
+    /// Fail unless the same process of the family's application ran, active
+    /// with no restarts, for the whole window.
+    #[arg(long)]
+    pub require_stable_app: bool,
+    /// The same on Engine alone; other families are refused.
     #[arg(long)]
     pub require_stable_engine: bool,
-    /// The unit to watch; by default whichever runs Engine, engine.service or
-    /// jp07.service on early SC5000.
+    /// The unit to watch; by default whichever runs the family's application,
+    /// such as engine.service, or jp07.service on early SC5000.
     #[arg(long)]
     pub unit: Option<String>,
     /// Seconds the health probe's last sample may be old before the UI counts
@@ -114,7 +117,8 @@ pub struct CollectArgs {
     /// Seconds to allow in all.
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
-    /// The unit whose quit history to collect; by default whichever runs Engine.
+    /// The unit whose quit history to collect; by default whichever runs
+    /// the family's application.
     #[arg(long)]
     pub unit: Option<String>,
 }
@@ -210,6 +214,7 @@ pub fn health(ctx: &Ctx, a: HealthArgs) -> Outcome {
                     unit: a.unit.as_deref(),
                     observe: Duration::from_secs(a.observe),
                     interval: Duration::from_millis(a.interval_ms.max(100)),
+                    require_stable_app: a.require_stable_app,
                     require_stable_engine: a.require_stable_engine,
                     stale_after: Duration::from_secs_f64(a.stale_after),
                     require: a.require.clone(),

@@ -155,6 +155,9 @@ fn access_exec_and_waits() {
     assert_eq!(p["started_sshd"], true);
     assert_eq!(p["journal"], "virtio");
     assert_eq!(p["access"]["host_key_pinned"], true);
+    // A guest whose own network works is left alone.
+    assert_eq!(p["configured_nic"], false);
+    assert!(p["access"]["nic"].is_null(), "{p}");
     let kh = std::fs::read_to_string(p["access"]["known_hosts"].as_str().unwrap()).unwrap();
     assert!(kh.starts_with(&format!("qengine-{id} ssh-ed25519 ")), "{kh}");
     // Run again, it finds SSH working and starts nothing.
@@ -168,6 +171,7 @@ fn access_exec_and_waits() {
         &["--until", "guest-access"][..],
         &["--until", "service-active", "--unit", "engine.service"],
         &["--until", "engine-running"],
+        &["--until", "app-running"],
     ] {
         let mut args = vec!["wait", id.as_str(), "--timeout", "10"];
         args.extend(until);
@@ -361,6 +365,14 @@ fn health_requires_one_stable_engine() {
         .unwrap()
         .clone();
     assert_eq!(e["detail"]["restarts_source"], "journal", "{e}");
+    // A journal that no longer has them says nothing about restarts.
+    std::fs::write(&state, r#"{"no_nrestarts": true, "starts_lost": true}"#).unwrap();
+    let (code, v) = s.q(&["health", &id, "--observe", "1", "--require-stable-engine"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (5, Some("engine_unstable")), "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("unknown restarts"),
+        "{v}"
+    );
     // Early SC5000 runs Engine from jp07.service, which is found unasked.
     std::fs::write(&state, r#"{"unit": "jp07.service"}"#).unwrap();
     let (code, v) = s.q(&["health", &id, "--observe", "1"]);
@@ -626,4 +638,447 @@ fn legacy_engine_vnc() {
     assert_eq!(png_size(out.to_str().unwrap()), (4, 2));
     let (code, v) = s.q(&["screenshot", &id, out.to_str().unwrap(), "--head", "1"]);
     assert_eq!((code, v["error"]["code"].as_str()), (3, Some("head_unsupported")));
+}
+
+/// A session of another family, on the same small guest.
+fn family(s: &S, name: &str, device: &str, arch: &str, state: &str) -> (String, PathBuf) {
+    let path = s.root.path().join(format!("{name}-state.json"));
+    std::fs::write(&path, state).unwrap();
+    s.instance(name);
+    let conf = s.root.instance_dir(name).join("instance.env");
+    let text = std::fs::read_to_string(&conf)
+        .unwrap()
+        .replace("DEVICE=engine", &format!("DEVICE={device}"))
+        .replace("ARCH=arm64", &format!("ARCH={arch}"))
+        .replace("-generic-arm64", &format!("-generic-{arch}"))
+        .replace("PRODUCT_CODE=JP24", "PRODUCT_CODE=")
+        .replace("MONTERO=1", "MONTERO=0");
+    std::fs::write(conf, text).unwrap();
+    let env = s.with(&[("FAKE_GUEST_STATE", path.to_str().unwrap())]);
+    let (code, v) = s.q_env(&["start", name, "--audio-backend", "none"], &env);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    (id, path)
+}
+
+fn prepare(s: &S, id: &str) -> Value {
+    let (code, v) = s.q(&["access", "prepare", id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    v["result"].clone()
+}
+
+fn observation(report: &Value, name: &str) -> Value {
+    report["observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|o| o["name"] == name)
+        .unwrap_or_else(|| panic!("no {name} in {report}"))
+        .clone()
+}
+
+const SAMPLE: &str = r#"{"unit": "ac50.service", "procs": ["534 3100 /usr/bin/MPC Sample"]}"#;
+
+/// Every family with an application recorded gets the same check, from its own
+/// unit and by the whole path of its executable, a space in it included.
+#[test]
+fn any_family_has_a_stable_application() {
+    let s = S::new();
+    for (name, device, arch, state, unit, exe) in [
+        (
+            "mpc",
+            "mpc",
+            "arm64",
+            r#"{"unit": "acvs.service", "procs": ["571 90 /usr/bin/crashpad_handler", "560 80 /usr/bin/MPC"]}"#,
+            "acvs.service",
+            "/usr/bin/MPC",
+        ),
+        (
+            "mpc2",
+            "mpc",
+            "armhf",
+            r#"{"unit": "inmusic-mpc.service", "procs": ["551 80 /usr/bin/systemd-inhibit", "560 80 /usr/bin/MPC"]}"#,
+            "inmusic-mpc.service",
+            "/usr/bin/MPC",
+        ),
+        (
+            "sample",
+            "mpc-sample",
+            "arm64",
+            SAMPLE,
+            "ac50.service",
+            "/usr/bin/MPC Sample",
+        ),
+        (
+            "vx5",
+            "headrush",
+            "arm64",
+            r#"{"unit": "HV03.service", "procs": ["560 80 /usr/bin/HV03"]}"#,
+            "HV03.service",
+            "/usr/bin/HV03",
+        ),
+        (
+            "engine",
+            "engine",
+            "arm64",
+            "{}",
+            "engine.service",
+            "/usr/Engine/Engine",
+        ),
+    ] {
+        let (id, _) = family(&s, name, device, arch, state);
+        prepare(&s, &id);
+        let (code, v) = s.q(&["wait", &id, "--until", "app-running", "--timeout", "10"]);
+        assert_eq!(code, 0, "{name}: {v}");
+        assert_eq!(v["result"]["app"]["exe"], exe);
+        assert_eq!(v["result"]["probe"]["unit"], unit);
+        let (code, v) = s.q(&[
+            "health",
+            &id,
+            "--observe",
+            "1",
+            "--interval-ms",
+            "300",
+            "--require-stable-app",
+        ]);
+        assert_eq!(code, 0, "{name}: {v}");
+        let r = &v["result"];
+        assert_eq!(
+            (&r["stable_app"], &r["family"]),
+            (&Value::Bool(true), &Value::from(device))
+        );
+        let a = observation(r, "app_process");
+        assert_eq!(
+            (&a["status"], &a["detail"]["unit"]),
+            (&Value::from("ok"), &Value::from(unit))
+        );
+        assert_eq!(a["detail"]["identity"]["exe"], exe);
+        assert_eq!(a["detail"]["samples"][0]["app"]["exe"], exe);
+        let engine = observation(r, "engine_process");
+        let seen = record(&s, &id);
+        assert_eq!(seen["applications"][0]["exe"], exe);
+        if device == "engine" {
+            assert_eq!(
+                (&engine["status"], &r["stable_engine"]),
+                (&Value::from("ok"), &Value::Bool(true))
+            );
+            assert_eq!(engine["detail"]["samples"][0]["engine"]["exe"], exe);
+            assert!(engine["detail"]["samples"][0].get("app").is_none());
+            assert_eq!(seen["engines"][0]["exe"], exe);
+        } else {
+            assert_eq!(
+                (&engine["status"], &r["stable_engine"]),
+                (&Value::from("unsupported"), &Value::Null)
+            );
+            for o in ["mods", "health_collector", "ui_responsiveness", "initialization"] {
+                assert_eq!(observation(r, o)["status"], "unsupported", "{name} {o}");
+            }
+            assert_eq!(seen["engines"], serde_json::json!([]));
+        }
+        s.q(&["stop", &id, "--force"]);
+    }
+}
+
+/// A wait that starts before any of the family's units is loaded looks for them
+/// again, rather than settling on the first.
+#[test]
+fn a_unit_loaded_during_the_wait_is_found() {
+    let s = S::new();
+    let (id, state) = family(&s, "late", "mpc", "armhf", r#"{"unit": "other.service", "procs": []}"#);
+    prepare(&s, &id);
+    let flip = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_secs(3));
+        let up = r#"{"unit": "inmusic-mpc.service", "procs": ["560 80 /usr/bin/MPC"]}"#;
+        std::fs::write(state, up).unwrap();
+    });
+    let (code, v) = s.q(&["wait", &id, "--until", "app-running", "--timeout", "15"]);
+    flip.join().unwrap();
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["probe"]["unit"], "inmusic-mpc.service");
+}
+
+#[test]
+fn an_unstable_application_fails() {
+    let s = S::new();
+    let (id, state) = family(&s, "sample", "mpc-sample", "arm64", SAMPLE);
+    prepare(&s, &id);
+    let wrapper = r#"{"unit": "ac50.service", "procs": ["534 3100 /bin/sh", "540 3101 /usr/bin/MPC"]}"#;
+    let replaced = r#"{"unit": "ac50.service", "procs": ["534 9900 /usr/bin/MPC Sample"]}"#;
+    let restarted = r#"{"unit": "ac50.service", "n_restarts": 1, "procs": ["534 3100 /usr/bin/MPC Sample"]}"#;
+    for (bad, why, midway) in [
+        (wrapper, "no MPC Sample process in the unit's cgroup", false),
+        (restarted, "1 restarts", false),
+        (replaced, "MPC Sample replaced by pid 534", true),
+        (wrapper, "MPC Sample gone", true),
+    ] {
+        std::fs::write(&state, if midway { SAMPLE } else { bad }).unwrap();
+        let st = state.clone();
+        let flip = std::thread::spawn(move || {
+            if midway {
+                std::thread::sleep(Duration::from_millis(700));
+                std::fs::write(st, bad).unwrap();
+            }
+        });
+        let (code, v) = s.q(&[
+            "health",
+            &id,
+            "--observe",
+            "2",
+            "--interval-ms",
+            "300",
+            "--require-stable-app",
+        ]);
+        flip.join().unwrap();
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (5, Some("app_unstable")),
+            "{why}: {v}"
+        );
+        assert!(v["error"]["message"].as_str().unwrap().contains(why), "{why}: {v}");
+        assert_eq!(v["error"]["details"]["stable_app"], false);
+    }
+    // The wrapper alone, its unit active, is not the application running.
+    let (code, v) = s.q(&["wait", &id, "--until", "app-running", "--timeout", "2"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (7, Some("wait_timeout")), "{v}");
+}
+
+/// Forms that mean Engine are refused on another family, and say what to use.
+#[test]
+fn engine_forms_are_engine_only() {
+    let s = S::new();
+    let state = r#"{"unit": "acvs.service", "procs": ["560 80 /usr/bin/MPC"]}"#;
+    let (id, _) = family(&s, "mpc", "mpc", "arm64", state);
+    prepare(&s, &id);
+    for (args, instead) in [
+        (
+            &["wait", &id, "--until", "engine-running", "--timeout", "30"][..],
+            "app-running",
+        ),
+        (
+            &["health", &id, "--observe", "1", "--require-stable-engine"],
+            "--require-stable-app",
+        ),
+    ] {
+        let t = Instant::now();
+        let (code, v) = s.q(args);
+        assert_eq!(
+            (code, v["status"].as_str(), v["error"]["code"].as_str()),
+            (3, Some("unsupported"), Some("engine_only")),
+            "{v}"
+        );
+        assert!(v["error"]["message"].as_str().unwrap().contains(instead), "{v}");
+        assert!(t.elapsed() < Duration::from_secs(5), "refused at once");
+    }
+}
+
+/// A reservation has no launch to name its family, so its instance does, and
+/// it is refused, waited for and collected from as before.
+#[test]
+fn a_reserved_session_has_its_instances_family() {
+    let s = S::new();
+    s.instance("r");
+    let (_, v) = s.q(&["reserve", "r"]);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    for flag in ["--require-stable-engine", "--require-stable-app"] {
+        let (code, v) = s.q(&["health", &id, "--observe", "1", flag]);
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (4, Some("session_not_running")),
+            "{v}"
+        );
+    }
+    for until in ["engine-running", "app-running"] {
+        let (code, v) = s.q(&["wait", &id, "--until", until, "--timeout", "1"]);
+        assert_eq!((code, v["error"]["code"].as_str()), (7, Some("wait_timeout")), "{v}");
+    }
+    let out = s.root.path().join("reserved-out");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    let quit: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    assert_eq!(
+        (&quit["family"], &quit["unit"]),
+        (&Value::from("engine"), &Value::from("engine.service"))
+    );
+    assert_eq!(quit["coverage"]["unsupported"], false);
+}
+
+/// A family with no application recorded is unsupported, and is never looked
+/// for in engine.service, though this guest has one running Engine.
+#[test]
+fn a_family_without_an_application() {
+    let s = S::new();
+    let (id, _) = family(&s, "drum", "drummodule", "armhf", "{}");
+    prepare(&s, &id);
+    for args in [
+        &["wait", &id, "--until", "app-running", "--timeout", "30"][..],
+        &["health", &id, "--observe", "1", "--require-stable-app"],
+    ] {
+        let (code, v) = s.q(args);
+        assert_eq!((code, v["error"]["code"].as_str()), (3, Some("app_unsupported")), "{v}");
+    }
+    let (code, v) = s.q(&["health", &id, "--observe", "1"]);
+    assert_eq!(code, 0, "{v}");
+    let r = &v["result"];
+    assert_eq!((&r["stable_app"], &r["stable_engine"]), (&Value::Null, &Value::Null));
+    assert_eq!(observation(r, "guest_access")["status"], "ok");
+    for o in ["app_process", "engine_process", "quit_history"] {
+        assert_eq!(observation(r, o)["status"], "unsupported", "{o}: {v}");
+    }
+    assert!(!v.to_string().contains("engine.service"), "{v}");
+    let out = s.root.path().join("drum-out");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    let quit: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    assert!(quit["unit"].is_null() && quit["application"].is_null(), "{quit}");
+    assert_eq!(
+        (&quit["events"], &quit["coverage"]["unsupported"]),
+        (&serde_json::json!([]), &Value::Bool(true))
+    );
+    // A unit given by name is still watched.
+    let (code, v) = s.q(&["wait", &id, "--until", "service-active", "--unit", "engine.service"]);
+    assert_eq!(code, 0, "{v}");
+}
+
+/// MPC Sample takes its interface down when the application starts, so SSH
+/// fails with sshd running: `access prepare` configures the interface over the
+/// serial console, records it, and does so again after a restart. What systemd
+/// logged of the restart is the quit history.
+#[test]
+fn prepare_configures_a_guest_without_a_route() {
+    let s = S::new();
+    let up = SAMPLE.replace('{', r#"{"nic": "down", "#);
+    let (id, _) = family(&s, "sample", "mpc-sample", "arm64", &up);
+    let p = prepare(&s, &id);
+    assert_eq!(
+        (&p["started_sshd"], &p["configured_nic"]),
+        (&Value::Bool(true), &Value::Bool(true)),
+        "{p}"
+    );
+    assert_eq!(p["access"]["nic"]["interface"], "enp0s5");
+    assert_eq!(p["access"]["nic"]["address"], "10.0.2.15/24");
+    let configured = |r: &Value| {
+        r["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e.to_string().contains("configured over the serial console"))
+            .count()
+    };
+    assert_eq!(configured(&record(&s, &id)), 1);
+    // Still up, nothing is configured again, and the record keeps it.
+    let p = prepare(&s, &id);
+    assert_eq!(
+        (&p["started_sshd"], &p["configured_nic"]),
+        (&Value::Bool(false), &Value::Bool(false))
+    );
+    assert_eq!(p["access"]["nic"]["interface"], "enp0s5");
+    let (code, v) = s.q(&["wait", &id, "--until", "app-running", "--timeout", "10"]);
+    assert_eq!(code, 0, "{v}");
+
+    s.q(&["exec", &id, "--", "fake-app-kill"]);
+    let (code, v) = s.q(&["wait", &id, "--until", "app-running", "--timeout", "2"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (7, Some("wait_timeout")), "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("access prepare"),
+        "{v}"
+    );
+    let (code, v) = s.q(&["health", &id, "--observe", "1", "--require-stable-app"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (5, Some("app_unstable")), "{v}");
+    assert_eq!(
+        observation(&v["error"]["details"], "app_process")["status"],
+        "unavailable"
+    );
+    let p = prepare(&s, &id);
+    assert_eq!(p["configured_nic"], true, "{p}");
+    assert_eq!(configured(&record(&s, &id)), 2);
+
+    let out = s.root.path().join("sample-out");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap()]);
+    assert_eq!(code, 0, "{v}");
+    let quit: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    assert_eq!(
+        (&quit["unit"], &quit["application"]),
+        (&Value::from("ac50.service"), &Value::from("MPC Sample"))
+    );
+    assert_eq!(quit["live_app"]["pid"], 534);
+    assert!(quit["live_engine"].is_null());
+    assert_eq!(quit["quit_file"]["state"], "unsupported");
+    let events = quit["events"].as_array().unwrap();
+    assert!(
+        events
+            .iter()
+            .all(|e| e["source"] == "systemd" && e["engine_pid"].is_null()),
+        "{quit}"
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "main_killed" && e["signal"] == "SIGKILL"),
+        "{quit}"
+    );
+    let ident: Value = serde_json::from_slice(&std::fs::read(out.join("identity.json")).unwrap()).unwrap();
+    assert_eq!(ident["guest"]["app"]["pid"], 534);
+    assert_eq!(ident["guest"]["mods"]["status"], "unsupported");
+    assert!(ident["guest"]["engine"].is_null());
+}
+
+/// A guest that logs to its console stops, port forwards included, once a
+/// client that is connected there and not reading has let the socket fill, as
+/// Prime 4 1.3.3's Engine does: `access prepare` is off the console before it
+/// tries SSH.
+#[test]
+fn prepare_leaves_the_console_before_ssh() {
+    let s = S::new();
+    let (id, _) = family(
+        &s,
+        "noisy",
+        "mpc",
+        "arm64",
+        r#"{"noisy": true, "unit": "acvs.service"}"#,
+    );
+    let p = prepare(&s, &id);
+    assert_eq!(p["started_sshd"], true, "{p}");
+    assert_eq!(p["configured_nic"], false, "{p}");
+}
+
+/// Bash reads the same rows: the columns new_instance.sh needs come out as
+/// before, and the last ones survive a space in a path.
+#[test]
+fn bash_reads_the_registry() {
+    let file = common::repo().join("scripts/build_scripts/registry/families.txt");
+    let script = r#"
+while IFS='|' read -r fam arch markers builder layout data extra product units exes; do
+  case "$fam" in ''|'#'*) continue ;; esac
+  echo "$fam|$arch|$markers|$builder|$layout|$data|$extra|$product|$units|$exes"
+done < "$1""#;
+    let out = std::process::Command::new("bash")
+        .args(["-c", script, "bash"])
+        .arg(&file)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let read = String::from_utf8(out.stdout).unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let rows: Vec<&str> = text.lines().filter(|l| !l.starts_with('#') && !l.is_empty()).collect();
+    assert_eq!(read.lines().collect::<Vec<_>>(), rows);
+    assert!(read.contains("|AC50|ac50.service|/usr/bin/MPC Sample\n"), "{read}");
+}
+
+/// With the guest running and its SSH gone, collect finds a family's second
+/// unit in the journal it streamed.
+#[test]
+fn collect_finds_the_unit_in_the_stream() {
+    let s = S::new();
+    let state = r#"{"nic": "down", "unit": "inmusic-mpc.service", "procs": ["560 80 /usr/bin/MPC"]}"#;
+    let (id, _) = family(&s, "stream", "mpc", "armhf", state);
+    prepare(&s, &id);
+    s.q(&["exec", &id, "--", "fake-app-kill"]);
+    let out = s.root.path().join("stream-out");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap(), "--timeout", "15"]);
+    assert_eq!(code, 0, "{v}");
+    let quit: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+    assert_eq!(quit["coverage"]["journal"], "stream_only", "{quit}");
+    assert_eq!(quit["unit"], "inmusic-mpc.service");
+    let events = quit["events"].as_array().unwrap();
+    assert!(events.iter().any(|e| e["kind"] == "main_killed"), "{quit}");
 }

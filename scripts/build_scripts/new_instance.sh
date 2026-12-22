@@ -315,6 +315,9 @@ esac
 # internal SD card. It is kept across --force like /data, and recorded in instance.env
 # as SD_IMG for run_qemu.sh to attach.
 #
+# The last two columns, the application's units and executables, are the CLI's alone;
+# the last name in every read below takes whatever columns follow the ones it needs.
+#
 # The QEMU command line is not per-row: run_qemu.sh takes the family and the arch
 # from instance.env.
 REGISTRY_DIR="$SCRIPT_DIR/registry"

@@ -58,6 +58,13 @@ pub fn print(env: &Envelope) {
             println!("{} {}", s(&p["code"]), s(&p["name"]));
             println!("family    {} on {} ({})", s(&p["family"]), s(&p["arch"]), s(&p["soc"]));
             println!("builder   {}", s(&p["support"]["builder"]));
+            let list = |v: &Value| v.as_array().into_iter().flatten().map(s).collect::<Vec<_>>().join(", ");
+            let app = &p["support"]["application"];
+            if app.is_null() {
+                println!("runs      not recorded");
+            } else {
+                println!("runs      {} from {}", list(&app["executables"]), list(&app["units"]));
+            }
             println!("displays  {}", s(&p["displays"]));
             println!("signed    {}", s(&p["signed"]));
             let booted: Vec<String> = p["support"]["booted"].as_array().into_iter().flatten().map(s).collect();
@@ -146,12 +153,17 @@ pub fn print(env: &Envelope) {
         "session.reserve" => println!("{}", s(&r["id"])),
         "session.start" | "session.stop" | "session.wait" | "session.inspect" => session(r),
         "access.prepare" => println!(
-            "access    {}{}, journal over {}, boot {}, {} ms",
+            "access    {}{}{}, journal over {}, boot {}, {} ms",
             s(&r["method"]),
             if r["started_sshd"] == Value::Bool(true) {
                 " (started the guest's sshd)"
             } else {
                 " (already working)"
+            },
+            if r["configured_nic"] == Value::Bool(true) {
+                ", configured the guest's network"
+            } else {
+                ""
             },
             s(&r["journal"]),
             s(&r["boot_id"]),
@@ -186,6 +198,8 @@ pub fn print(env: &Envelope) {
                     o["age_ms"].as_u64().map(|a| format!("{a} ms ago")).unwrap_or_default()
                 );
             }
+            // On Engine, app_process and engine_process give the same reasons.
+            let mut said: Vec<&Value> = Vec::new();
             for p in r["observations"]
                 .as_array()
                 .into_iter()
@@ -193,7 +207,10 @@ pub fn print(env: &Envelope) {
                 .filter_map(|o| o["detail"]["problems"].as_array())
                 .flatten()
             {
-                println!("problem   {}", s(p));
+                if !said.contains(&p) {
+                    println!("problem   {}", s(p));
+                    said.push(p);
+                }
             }
             for o in r["observations"].as_array().into_iter().flatten() {
                 if let Some(why) = o["detail"]["message"].as_str().or(o["detail"]["reason"].as_str())

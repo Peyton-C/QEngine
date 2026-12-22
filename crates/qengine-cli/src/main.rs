@@ -342,6 +342,8 @@ fn product_value(r: &Registry, p: &qengine_core::registry::Product) -> Value {
             "builder_default": family.is_some_and(|f| f.default_product == p.code),
             "verified": !p.booted.is_empty(),
             "booted": p.booted,
+            // Null where the CLI cannot say whether the application runs.
+            "application": family.and_then(|f| f.application.as_ref()),
         },
     })
 }

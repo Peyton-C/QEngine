@@ -1,7 +1,7 @@
 # Device family registry, read by new_instance.sh and by the qengine CLI.
 # One row per family and architecture, fields separated by '|':
 #
-#   family|arch|rootfs markers|rootfs builder|disk layout|data image|extra disk|default product
+#   family|arch|rootfs markers|rootfs builder|disk layout|data image|extra disk|default product|units|executables
 #
 # Markers are paths that must all exist in the built rootfs, space separated. A
 # comma separates alternatives for one marker: Engine 1.2.0 installs under
@@ -13,13 +13,26 @@
 # given and it finds nothing more specific in the rootfs: the armv7 builder reads
 # Legacy Engine's and HeadRush's own codes from the image first.
 #
+# The units and executables are where the CLI finds the running application, both
+# comma separated, since a path may hold a space, as MPC Sample's does, or both -
+# for a family whose application the CLI does not know. The first unit loaded in
+# the guest is the one, and an executable is the whole path of /proc/PID/exe, never
+# a prefix or the process name: MPC Sample's thread name changed in 1.4.0. {CODE}
+# is a product code, two capitals and two digits with an optional S, the same one
+# wherever a path repeats it: Legacy firmware names Engine's binary after the
+# product (/usr/Engine/JC11 on Prime 4 1.4.1, /usr/JP07/JP07 on SC5000 1.0.1).
+# SC5000 1.0.1 to 1.2.0 run it from jp07.service, and MPC 2.x runs MPC from
+# inmusic-mpc.service. HeadRush on armhf has none recorded: evil.service and
+# looper.service fork their application from a script that also runs the same
+# binary for its version, and no such guest has been checked with the CLI.
+#
 # Lines starting with # and blank lines are ignored. No other syntax, so the file
 # stays readable from Bash and Rust alike.
-engine|arm64|/usr/Engine|build_arm64_rootfs.sh|engine|data_disk.img|-|RMZ2
-engine|armhf|/usr/Engine,/usr/JP07/JP07|build_armv7_engine_rootfs.sh|mpc|emmc.img|-|JP07
-mpc-sample|arm64|/usr/bin/launch-ac50|build_mpc_rootfs.sh|engine|data_disk.img|-|AC50
-mpc|arm64|/usr/bin/MPC|build_mpc_rootfs.sh|engine|data_disk.img|-|ACVA3
-mpc|armhf|/usr/bin/MPC|build_mpc_rootfs.sh|mpc|emmc.img|-|ACV5
-drummodule|armhf|/usr/bin/DrumModule|build_mpc_rootfs.sh|mpc|emmc.img|internal-sd:sdcard.img|LDMD
-headrush|arm64|/usr/bin/HV03|build_mpc_rootfs.sh|engine|data_disk.img|-|HV03
-headrush|armhf|/usr/Evil,/usr/Looper/Looper|build_armv7_engine_rootfs.sh|mpc|emmc.img|-|HG06
+engine|arm64|/usr/Engine|build_arm64_rootfs.sh|engine|data_disk.img|-|RMZ2|engine.service,jp07.service|/usr/Engine/Engine,/usr/Engine/{CODE},/usr/{CODE}/{CODE}
+engine|armhf|/usr/Engine,/usr/JP07/JP07|build_armv7_engine_rootfs.sh|mpc|emmc.img|-|JP07|engine.service,jp07.service|/usr/Engine/Engine,/usr/Engine/{CODE},/usr/{CODE}/{CODE}
+mpc-sample|arm64|/usr/bin/launch-ac50|build_mpc_rootfs.sh|engine|data_disk.img|-|AC50|ac50.service|/usr/bin/MPC Sample
+mpc|arm64|/usr/bin/MPC|build_mpc_rootfs.sh|engine|data_disk.img|-|ACVA3|acvs.service,inmusic-mpc.service|/usr/bin/MPC
+mpc|armhf|/usr/bin/MPC|build_mpc_rootfs.sh|mpc|emmc.img|-|ACV5|acvs.service,inmusic-mpc.service|/usr/bin/MPC
+drummodule|armhf|/usr/bin/DrumModule|build_mpc_rootfs.sh|mpc|emmc.img|internal-sd:sdcard.img|LDMD|-|-
+headrush|arm64|/usr/bin/HV03|build_mpc_rootfs.sh|engine|data_disk.img|-|HV03|HV03.service|/usr/bin/HV03
+headrush|armhf|/usr/Evil,/usr/Looper/Looper|build_armv7_engine_rootfs.sh|mpc|emmc.img|-|HG06|-|-

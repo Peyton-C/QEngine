@@ -703,6 +703,41 @@ fn ns(v: &Value) -> Option<i128> {
     v.as_i64().map(i128::from)
 }
 
+/// Where a restored guest's own samples start.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Resumed {
+    /// Guest uptime when it resumed, the clock the collector keeps.
+    pub uptime_ns: u64,
+    /// The last sample before the snapshot, and the generation it was of.
+    pub seq: Option<i64>,
+    pub generation: Value,
+    /// MONTERO_SESSION in the guest, the origin's and not this session's ID.
+    pub channel: String,
+}
+
+impl Resumed {
+    pub fn of(r: &Record) -> Option<Resumed> {
+        let v = r.restored()?;
+        let c = v
+            .baseline
+            .as_ref()
+            .and_then(|b| b.collector.clone())
+            .unwrap_or_default();
+        Some(Resumed {
+            uptime_ns: guest::resumed_at_uptime(r).unwrap_or(0),
+            seq: c["seq"].as_i64(),
+            generation: c["generation"].clone(),
+            channel: r.channel().to_string(),
+        })
+    }
+
+    /// Whether the generation's last sample is still one of the origin's.
+    fn origins(&self, g: &Value) -> bool {
+        ns(&g["last_rx_mono_ns"]).is_none_or(|l| l <= i128::from(self.uptime_ns))
+            || (g["gen"] == self.generation && g["last_seq"].as_i64() <= self.seq)
+    }
+}
+
 /// Evaluate the collector's snapshot against the live Engine.
 ///
 /// Unsupported: this build has no probe, or the instance has no manifest to
@@ -711,7 +746,8 @@ fn ns(v: &Value) -> Option<i128> {
 /// with that reason, never stale: a heartbeat gone quiet cannot tell a stalled
 /// UI from a stopped collector. Awaiting first sample: the collector runs and
 /// has nothing from the live Engine yet, including after an Engine restart,
-/// whose earlier samples are discarded. Stale: the live Engine's last sample is
+/// whose earlier samples are discarded, and after a restore, whose samples from
+/// before it are the origin's. Stale: the live Engine's last sample is
 /// older than `stale_after`. Every age is on the collector's clock.
 pub fn evaluate_probe(
     manifest: Option<&Value>,
@@ -719,6 +755,7 @@ pub fn evaluate_probe(
     engine: Option<&GuestProc>,
     earlier: Option<&GuestIdentity>,
     stale_after: Duration,
+    resumed: Option<&Resumed>,
 ) -> ProbeReport {
     let both = |status: &'static str, detail: Value| ProbeReport {
         collector: (status, detail.clone()),
@@ -785,7 +822,7 @@ pub fn evaluate_probe(
     let c = &state["collector"];
     let written_age = now.zip(ns(&c["written_mono_ns"])).map(|(n, w)| n - w);
     let unit_pid = unit["MainPID"].as_str().and_then(|p| p.parse::<i64>().ok());
-    let collector_detail = json!({
+    let mut collector_detail = json!({
         "pid": c["pid"],
         "channel": c["channel"],
         "up_ms": now.zip(ns(&c["started_mono_ns"])).map(|(n, s)| (n - s) / 1_000_000),
@@ -795,6 +832,19 @@ pub fn evaluate_probe(
         "rejected": state["rejected"],
         "unit": unit,
     });
+    if let Some(v) = resumed {
+        collector_detail["expected_session"] = json!(v.channel);
+        // @montero/SESSION/qengine/health, or without the session where the
+        // guest has none.
+        let session = c["channel"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("@montero/")?.strip_suffix("/qengine/health"));
+        if session.is_some_and(|s| s != v.channel) {
+            collector_detail["reason"] = json!("collector_channel");
+            collector_detail["message"] = json!("the collector listens for another session than the snapshot's");
+            return both("failed", collector_detail);
+        }
+    }
     // The earlier look, when it is of this same collector process in this
     // boot and long enough ago for it to have written at least twice since.
     let earlier_state = earlier
@@ -844,6 +894,19 @@ pub fn evaluate_probe(
             d["discarded"] = json!({ "pid": g["pid"], "start_ticks": g["start_ticks"], "last_seq": g["last_seq"] });
             d["message"] = json!("the collector's samples are from an Engine that is no longer the live one");
         }
+        return ProbeReport {
+            collector,
+            ui_responsiveness: ("awaiting_first_sample", d.clone()),
+            initialization: ("awaiting_first_sample", d),
+        };
+    }
+    if resumed.is_some_and(|v| v.origins(g)) {
+        let d = json!({
+            "reason": "awaiting_first_sample",
+            "engine": { "pid": e.pid, "start_ticks": e.start_ticks },
+            "discarded": { "pid": g["pid"], "start_ticks": g["start_ticks"], "last_seq": g["last_seq"] },
+            "message": "the collector's samples are from before the guest was resumed",
+        });
         return ProbeReport {
             collector,
             ui_responsiveness: ("awaiting_first_sample", d.clone()),
@@ -1183,17 +1246,17 @@ mod tests {
         let e = engine();
         let stale = DEFAULT_STALE_AFTER;
         let fresh = snap(10_000, 9_900, generation(420, 900, 20, 9_800));
-        let r = evaluate_probe(Some(&m), &fresh, Some(&e), None, stale);
+        let r = evaluate_probe(Some(&m), &fresh, Some(&e), None, stale, None);
         assert_eq!(r.ui_responsiveness.0, "ok");
         assert_eq!(r.initialization.0, "ok");
         assert_eq!(r.collector.0, "ok");
         // Advancing across a window, and not.
         let earlier = snap(8_000, 7_900, generation(420, 900, 16, 7_800));
-        let r = evaluate_probe(Some(&m), &fresh, Some(&e), Some(&earlier), stale);
+        let r = evaluate_probe(Some(&m), &fresh, Some(&e), Some(&earlier), stale, None);
         assert_eq!(r.ui_responsiveness.1["advanced_by"], 4);
         let same = snap(8_000, 7_900, generation(420, 900, 20, 7_800));
         assert_eq!(
-            evaluate_probe(Some(&m), &fresh, Some(&e), Some(&same), stale)
+            evaluate_probe(Some(&m), &fresh, Some(&e), Some(&same), stale, None)
                 .ui_responsiveness
                 .0,
             "stale"
@@ -1204,31 +1267,31 @@ mod tests {
         // only just after the earlier look.
         let early = snap(8_000, 7_900, generation(420, 900, 20, 7_800));
         let late = snap(10_000, 8_100, generation(420, 900, 20, 7_800));
-        let r = evaluate_probe(Some(&m), &late, Some(&e), Some(&early), stale);
+        let r = evaluate_probe(Some(&m), &late, Some(&e), Some(&early), stale, None);
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_unconfirmed");
         let froze = snap(10_000, 9_300, generation(420, 900, 20, 8_800));
-        let r = evaluate_probe(Some(&m), &froze, Some(&e), None, Duration::from_secs(1));
+        let r = evaluate_probe(Some(&m), &froze, Some(&e), None, Duration::from_secs(1), None);
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_unconfirmed");
         // Old sample, collector still writing: the UI is stale.
         let old = snap(10_000, 9_900, generation(420, 900, 20, 5_000));
-        let r = evaluate_probe(Some(&m), &old, Some(&e), None, stale);
+        let r = evaluate_probe(Some(&m), &old, Some(&e), None, stale, None);
         assert_eq!((r.ui_responsiveness.0, r.initialization.0), ("stale", "stale"));
         // The collector stopped writing: never reported as a stale UI.
         let stalled = snap(10_000, 5_000, generation(420, 900, 20, 5_000));
-        let r = evaluate_probe(Some(&m), &stalled, Some(&e), None, stale);
+        let r = evaluate_probe(Some(&m), &stalled, Some(&e), None, stale, None);
         assert_eq!(r.ui_responsiveness.0, "unavailable");
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_stalled");
         // The collector stopped and removed its state.
         let mut stopped = snap(10_000, 9_900, Value::Null);
         stopped.snapshot = Some(json!({ "v": 1, "now_mono_ns": 1, "error": "missing", "state": null }));
-        let r = evaluate_probe(Some(&m), &stopped, Some(&e), None, stale);
+        let r = evaluate_probe(Some(&m), &stopped, Some(&e), None, stale, None);
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_stopped");
         assert_eq!(r.collector.0, "unavailable");
         // Another collector process than the unit's.
         let mut other = fresh.clone();
         other.collector_unit = Some(json!({ "ActiveState": "active", "MainPID": "301" }));
         assert_eq!(
-            evaluate_probe(Some(&m), &other, Some(&e), None, stale)
+            evaluate_probe(Some(&m), &other, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .1["reason"],
             "collector_stalled"
@@ -1236,7 +1299,7 @@ mod tests {
         // Nothing yet, and samples from an Engine that has since restarted.
         let none = snap(10_000, 9_900, Value::Null);
         assert_eq!(
-            evaluate_probe(Some(&m), &none, Some(&e), None, stale)
+            evaluate_probe(Some(&m), &none, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .0,
             "awaiting_first_sample"
@@ -1245,44 +1308,46 @@ mod tests {
             start_ticks: 1500,
             ..e.clone()
         };
-        let r = evaluate_probe(Some(&m), &fresh, Some(&restarted), None, stale);
+        let r = evaluate_probe(Some(&m), &fresh, Some(&restarted), None, stale, None);
         assert_eq!(r.ui_responsiveness.0, "awaiting_first_sample");
         assert_eq!(r.ui_responsiveness.1["discarded"]["start_ticks"], 900);
         // Initialization missing an object.
         let mut g = generation(420, 900, 20, 9_800);
         g["init"]["planck"] = json!(0);
-        let r = evaluate_probe(Some(&m), &snap(10_000, 9_900, g), Some(&e), None, stale);
+        let r = evaluate_probe(Some(&m), &snap(10_000, 9_900, g), Some(&e), None, stale, None);
         assert_eq!((r.ui_responsiveness.0, r.initialization.0), ("ok", "failed"));
         assert_eq!(r.initialization.1["missing"][0], "planck");
         // The collector stopped writing between the two looks, within the
         // stall threshold of the second: the collector's state, not the UI's.
         let before = snap(8_000, 7_900, generation(420, 900, 20, 7_800));
         let after = snap(9_600, 7_900, generation(420, 900, 20, 7_800));
-        let r = evaluate_probe(Some(&m), &after, Some(&e), Some(&before), stale);
+        let r = evaluate_probe(Some(&m), &after, Some(&e), Some(&before), stale, None);
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_stalled");
         // Builds without the probe, and one with a collector it should not have.
         let cimin = manifest(false, "not_requested");
         let mut bare = fresh.clone();
         bare.collector_installed = false;
-        let r = evaluate_probe(Some(&cimin), &bare, Some(&e), None, stale);
+        let r = evaluate_probe(Some(&cimin), &bare, Some(&e), None, stale, None);
         assert_eq!((r.ui_responsiveness.0, r.collector.0), ("unsupported", "unsupported"));
-        let r = evaluate_probe(Some(&cimin), &fresh, Some(&e), None, stale);
+        let r = evaluate_probe(Some(&cimin), &fresh, Some(&e), None, stale, None);
         assert_eq!((r.ui_responsiveness.0, r.collector.0), ("unsupported", "failed"));
         let off = manifest(false, "disabled");
         assert_eq!(
-            evaluate_probe(Some(&off), &fresh, Some(&e), None, stale)
+            evaluate_probe(Some(&off), &fresh, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .0,
             "disabled"
         );
         assert_eq!(
-            evaluate_probe(None, &fresh, Some(&e), None, stale).ui_responsiveness.0,
+            evaluate_probe(None, &fresh, Some(&e), None, stale, None)
+                .ui_responsiveness
+                .0,
             "unsupported"
         );
         let mut gone = fresh.clone();
         gone.collector_installed = false;
         assert_eq!(
-            evaluate_probe(Some(&m), &gone, Some(&e), None, stale)
+            evaluate_probe(Some(&m), &gone, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .1["reason"],
             "collector_missing"
@@ -1309,5 +1374,55 @@ mod tests {
         assert_eq!(g.manifest, GuestFile::Missing);
         assert!(g.montero_log.is_none());
         assert!(!g.collector_installed);
+    }
+
+    #[test]
+    fn samples_after_a_restore() {
+        let (m, e) = (manifest(true, "effective"), engine());
+        // Resumed at 9 s on the collector's clock, after sample 20 of g1.
+        let from = Resumed {
+            uptime_ns: 9_000_000_000,
+            seq: Some(20),
+            generation: json!("g1"),
+            channel: "originsess".into(),
+        };
+        let of = |last_seq, last_rx_ms| {
+            let s = snap(10_000, 9_900, generation(420, 900, last_seq, last_rx_ms));
+            evaluate_probe(Some(&m), &s, Some(&e), None, DEFAULT_STALE_AFTER, Some(&from))
+        };
+        let r = of(20, 8_990);
+        assert_eq!(r.ui_responsiveness.0, "awaiting_first_sample");
+        assert_eq!(r.initialization.0, "awaiting_first_sample");
+        assert_eq!(r.ui_responsiveness.1["discarded"]["last_seq"], 20);
+        assert_eq!(r.collector.1["expected_session"], "originsess");
+        // The channel it listens on is the snapshot's, or it hears nobody.
+        for (channel, status) in [
+            ("@montero/originsess/qengine/health", "ok"),
+            ("@montero/qengine/health", "ok"),
+            ("@montero/another/qengine/health", "failed"),
+        ] {
+            let mut s = snap(10_000, 9_900, generation(420, 900, 21, 9_500));
+            s.snapshot.as_mut().unwrap()["state"]["collector"]["channel"] = json!(channel);
+            let r = evaluate_probe(Some(&m), &s, Some(&e), None, DEFAULT_STALE_AFTER, Some(&from));
+            assert_eq!(r.collector.0, status, "{channel}: {}", r.collector.1);
+        }
+        // A time after it with the baseline's sequence is not a new sample, nor
+        // is a new sequence from before it.
+        assert_eq!(of(20, 9_500).ui_responsiveness.0, "awaiting_first_sample");
+        assert_eq!(of(21, 9_000).ui_responsiveness.0, "awaiting_first_sample");
+        let r = of(21, 9_500);
+        assert_eq!((r.ui_responsiveness.0, r.initialization.0), ("ok", "ok"));
+        // A new generation counts from one again.
+        let mut g = generation(420, 900, 1, 9_500);
+        g["gen"] = json!("g2");
+        let r = evaluate_probe(
+            Some(&m),
+            &snap(10_000, 9_900, g),
+            Some(&e),
+            None,
+            DEFAULT_STALE_AFTER,
+            Some(&from),
+        );
+        assert_eq!(r.ui_responsiveness.0, "ok");
     }
 }

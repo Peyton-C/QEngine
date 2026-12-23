@@ -58,7 +58,9 @@ impl Root {
         let support = repo.join("crates/qengine-cli/tests/support");
         fs::copy(support.join("fake-qemu"), bin.join("qemu-system-aarch64")).unwrap();
         fs::copy(support.join("dumpe2fs"), bin.join("dumpe2fs")).unwrap();
-        fs::copy(support.join("fake_qmp.py"), bin.join("fake_qmp.py")).unwrap();
+        for f in ["fake_qmp.py", "fake_qcow.py", "fake_guest.py", "qemu-img"] {
+            fs::copy(support.join(f), bin.join(f)).unwrap();
+        }
         fs::copy(support.join("ssh"), bin.join("ssh")).unwrap();
         let build = root.join("build");
         fs::create_dir_all(build.join("instances")).unwrap();
@@ -300,7 +302,10 @@ pub fn free_port() -> u16 {
     let base = (std::process::id() % 200) as u16 * 50;
     loop {
         let port = 20000 + (base + NEXT.fetch_add(1, Ordering::SeqCst)) % 10000;
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+        // Asked by connecting: a listener made to find out can outlive this
+        // call in a child another test is forking, and the port is then taken
+        // when the caller binds it.
+        if std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
             return port;
         }
     }

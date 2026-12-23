@@ -5,7 +5,8 @@
 # those values, and execs run_qemu.sh. The QEMU command line stays in exactly one
 # place, which is why run_qemu.sh takes everything that varies from the environment.
 #
-# Usage: run_instance.sh --name <name> [--display <mode>] [--list]
+# Usage: run_instance.sh --name <name> [--display <mode>] [--ssh-port <port>]
+#                        [--vnc-display <n>] [--engine-vnc-port <port>] [--list]
 #   --name      instance under build/instances/ to boot
 #   --display   override the display backend recorded in instance.env for this run
 #   --gl        render on the host GPU through virgl, promoting the display mode to
@@ -13,6 +14,10 @@
 #   --no-gl     render on the guest CPU, whatever the instance records. The escape
 #               hatch when GL itself is suspect.
 #               (sdl, sdl-gl, cocoa, vnc, egl-vnc, none — see display_modes.sh)
+#   --ssh-port, --vnc-display, --engine-vnc-port
+#               use this host port, or QEMU VNC display number, for this run instead of
+#               the one in instance.env, when something else has it. The last is only
+#               for an instance that records ENGINE_VNC_PORT.
 #   --list      list the instances that exist and exit
 set -euo pipefail
 
@@ -23,6 +28,19 @@ QEMU_DIR="$REPO_ROOT/scripts/qemu"
 NAME=""
 DISPLAY_OVERRIDE=""
 VIRGL_OVERRIDE=""
+SSH_PORT_OVERRIDE=""
+VNC_DISPLAY_OVERRIDE=""
+ENGINE_VNC_PORT_OVERRIDE=""
+
+# A number given to a flag, within its range. No leading zero, which Bash's
+# arithmetic would take for octal.
+#   $1 = flag   $2 = value   $3 = lowest   $4 = highest
+_number_flag() {
+    if ! [[ "$2" =~ ^(0|[1-9][0-9]{0,4})$ ]] || [ "$2" -lt "$3" ] || [ "$2" -gt "$4" ]; then
+        echo "ERROR: $1 must be a number from $3 to $4, got '$2'." >&2
+        exit 1
+    fi
+}
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -34,6 +52,12 @@ while [ $# -gt 0 ]; do
         # ruled out; --gl asks for it on an instance created without it.
         --gl) VIRGL_OVERRIDE=on; shift ;;
         --no-gl) VIRGL_OVERRIDE=off; shift ;;
+        # Flags rather than environment keys, because instance.env records these
+        # ports and is sourced over the environment.
+        --ssh-port) _number_flag "$1" "$2" 1 65535; SSH_PORT_OVERRIDE="$2"; shift 2 ;;
+        # Display N is TCP port 5900 + N.
+        --vnc-display) _number_flag "$1" "$2" 0 59635; VNC_DISPLAY_OVERRIDE="$2"; shift 2 ;;
+        --engine-vnc-port) _number_flag "$1" "$2" 1 65535; ENGINE_VNC_PORT_OVERRIDE="$2"; shift 2 ;;
         --list)
             if [ -d "$INSTANCES_DIR" ]; then
                 for d in "$INSTANCES_DIR"/*/; do
@@ -77,17 +101,34 @@ fi
 # would be a second lock on it and fail against the session's own. The session's
 # supervisor checks it really holds the lock before getting here; exporting
 # QENGINE_SESSION by hand skips this lock and is on whoever does it.
+#
+# A held lock is waited for, 0.3 s at most: `qengine inspect` and the like probe it
+# for a moment, and that is no user. BusyBox's flock has no -w and exits at once
+# with an error, so what -w returns is never the answer: the -n after it is, which
+# succeeds on a lock -w has just taken. Without -w only the wait is missing, not
+# the lock.
 if [ -n "${QENGINE_SESSION:-}" ]; then
     :
 elif command -v flock >/dev/null 2>&1; then
     exec 9>"$INSTANCE_DIR/.run.lock"
-    if ! flock -n 9; then
+    if ! { flock -n 9 || { flock -w 0.3 9 2>/dev/null || :; flock -n 9; }; }; then
         echo "ERROR: instance $NAME is already running or being built." >&2
         exit 1
     fi
 elif command -v python3 >/dev/null 2>&1; then
     exec 9>"$INSTANCE_DIR/.run.lock"
-    if ! python3 -I -c 'import fcntl; fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)' 2>/dev/null; then
+    if ! python3 -I -c '
+import fcntl, time
+until = time.monotonic() + 0.3
+while True:
+    try:
+        fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except BlockingIOError:
+        if time.monotonic() >= until:
+            raise
+        time.sleep(0.02)
+' 2>/dev/null; then
         echo "ERROR: instance $NAME is already running or being built." >&2
         exit 1
     fi
@@ -100,10 +141,24 @@ if [ -e "$INSTANCE_DIR/.build" ]; then
     exit 1
 fi
 
+# With the flag, only the instance's own ENGINE_VNC_PORT counts below.
+[ -n "$ENGINE_VNC_PORT_OVERRIDE" ] && unset ENGINE_VNC_PORT
+
 # shellcheck source=/dev/null
 . "$ENV_FILE"
 
 [ -n "$DISPLAY_OVERRIDE" ] && DISPLAY_MODE="$DISPLAY_OVERRIDE"
+[ -n "$SSH_PORT_OVERRIDE" ] && SSH_PORT="$SSH_PORT_OVERRIDE"
+[ -n "$VNC_DISPLAY_OVERRIDE" ] && VNC_DISPLAY="$VNC_DISPLAY_OVERRIDE"
+if [ -n "$ENGINE_VNC_PORT_OVERRIDE" ]; then
+    # The key marks a legacy instance and takes the guest off the hda card
+    # (arch_audio_devices), so setting it on another would change its hardware.
+    if [ -z "${ENGINE_VNC_PORT:-}" ]; then
+        echo "ERROR: --engine-vnc-port needs ENGINE_VNC_PORT in instance.env; $NAME has no Engine VNC server." >&2
+        exit 1
+    fi
+    ENGINE_VNC_PORT="$ENGINE_VNC_PORT_OVERRIDE"
+fi
 
 # instance.env used to record a launcher filename instead of a display mode. Map the
 # old key rather than failing, so an instance created before that change still boots.
@@ -152,6 +207,20 @@ if [ -n "${ENGINE_VNC_PORT:-}" ]; then
     echo "=== Engine VNC: localhost:$ENGINE_VNC_PORT (touch bridge; QEMU VNC is the console)"
 fi
 echo ""
+
+# Layers and snapshots are overlays on these images, and any write to an image
+# leaves everything over it unusable. Said rather than refused, as running an
+# instance by hand always could. A name starting with a dot is still being made or
+# removed. The child sees SNAPSHOT and LAYER_DIR as run_qemu.sh will, which a
+# plain assignment in instance.env does not reach.
+for _entry in "$REPO_ROOT/build/layers/$NAME"/*/ "$REPO_ROOT/build/snapshots/$NAME"/*/; do
+    [ -d "$_entry" ] || continue
+    # shellcheck disable=SC2016
+    if /bin/bash -c '[ "${SNAPSHOT:-}" != 1 ] && [ -z "${LAYER_DIR:-}" ]'; then
+        echo "WARNING: $NAME has layers or snapshots, and this run writes the images under them, which makes them unusable." >&2
+    fi
+    break
+done
 
 [ -n "$VIRGL_OVERRIDE" ] && export VIRGL="$VIRGL_OVERRIDE"
 export ROOTFS_IMG DATA_IMG SD_IMG SSH_PORT VNC_DISPLAY KERNEL_IMG INITRD_IMG ARCH

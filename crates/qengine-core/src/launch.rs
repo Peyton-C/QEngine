@@ -7,9 +7,10 @@
 //!
 //! 1. run_instance.sh sources instance.env into a shell that already holds the
 //!    caller's environment, applies --display and --gl/--no-gl, and exports a
-//!    fixed list of keys. Any other key reaches run_qemu.sh only if it was
-//!    already in the caller's environment or is exported in the file, which is
-//!    why INSTANCES.md tells people to write `export MEM=2048`.
+//!    fixed list of keys. Its port flags win over the file the same way. Any
+//!    other key reaches run_qemu.sh only if it was already in the caller's
+//!    environment or is exported in the file, which is why INSTANCES.md tells
+//!    people to write `export MEM=2048`.
 //! 2. run_qemu.sh, arch_devices.sh and display_modes.sh fill every gap with a
 //!    default chosen from the device, the architecture and the host.
 //!
@@ -82,7 +83,9 @@ pub const LAUNCH_KEYS: &[&str] = &[
     "INITRD_IMG",
     "KERNEL_EXTRA_ARGS",
     "KERNEL_IMG",
+    "LAYER_DIR",
     "LISTEN_ADDR",
+    "LOADVM",
     "MEM",
     "MONTERO_SESSION",
     "QEMU_AUDIO",
@@ -100,6 +103,7 @@ pub const LAUNCH_KEYS: &[&str] = &[
     "SMP",
     "SNAPSHOT",
     "SSH_PORT",
+    "START_PAUSED",
     "VIRGL",
     "VNC_DISPLAY",
 ];
@@ -109,7 +113,9 @@ pub const LAUNCH_KEYS: &[&str] = &[
 pub const SESSION_KEYS: &[&str] = &[
     "DIAG_LOG",
     "HOSTFWD",
+    "LAYER_DIR",
     "LISTEN_ADDR",
+    "LOADVM",
     "MONTERO_SESSION",
     "QENGINE_SESSION",
     "QMP_EVENT_SOCKET",
@@ -117,6 +123,7 @@ pub const SESSION_KEYS: &[&str] = &[
     "SERIAL_LOG",
     "SERIAL_SOCKET",
     "SNAPSHOT",
+    "START_PAUSED",
 ];
 
 /// Keys new_instance.sh records about the build. The launcher reads none of
@@ -147,6 +154,7 @@ pub const RESERVED_KEYS: &[&str] = &[
     "BASHOPTS",
     "CDPATH",
     "DISPLAY_OVERRIDE",
+    "ENGINE_VNC_PORT_OVERRIDE",
     "ENV",
     "ENV_FILE",
     "GLOBIGNORE",
@@ -160,7 +168,9 @@ pub const RESERVED_KEYS: &[&str] = &[
     "QEMU_DIR",
     "REPO_ROOT",
     "SHELLOPTS",
+    "SSH_PORT_OVERRIDE",
     "VIRGL_OVERRIDE",
+    "VNC_DISPLAY_OVERRIDE",
 ];
 
 /// Bash variables that are integers, read-only or computed. Assigning one is not
@@ -235,6 +245,17 @@ pub enum Virgl {
     Off,
 }
 
+/// Host ports for this launch, run_instance.sh's --ssh-port, --vnc-display and
+/// --engine-vnc-port. Each wins over instance.env; None leaves the instance's.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Ports {
+    pub ssh: Option<u16>,
+    /// A display number, TCP port 5900 above it.
+    pub vnc_display: Option<u16>,
+    /// Only for an instance that records ENGINE_VNC_PORT.
+    pub engine_vnc: Option<u16>,
+}
+
 /// Everything a launch depends on besides the host.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchRequest {
@@ -246,8 +267,12 @@ pub struct LaunchRequest {
     pub display: Option<String>,
     /// --gl / --no-gl.
     pub virgl: Option<Virgl>,
+    /// Ask a QEMU that instance.env chooses what it can do, as the launcher
+    /// will: for a start, which is about to run it.
+    pub ask_instance_qemu: bool,
     /// Added to the caller's environment for a session.
     pub session_env: BTreeMap<String, String>,
+    pub ports: Ports,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -270,6 +295,27 @@ pub struct FileCheck {
     pub path: Sourced<String>,
     pub exists: bool,
     pub size: Option<u64>,
+}
+
+/// The qcow2 a disk is attached from when LAYER_DIR is set.
+#[derive(Debug, Clone, Serialize)]
+pub struct Overlay {
+    /// As in FileCheck: rootfs, data or sd.
+    pub role: &'static str,
+    /// QEMU's -drive id.
+    pub drive_id: &'static str,
+    pub path: String,
+}
+
+/// QEMU's -drive id for a disk's role, or "" for a role run_qemu.sh attaches no
+/// drive for.
+pub fn drive_id(role: &str) -> &'static str {
+    match role {
+        "rootfs" => "hd",
+        "data" => "data",
+        "sd" => "sd",
+        _ => "",
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -338,7 +384,16 @@ pub struct LaunchPlan {
     pub arch: Sourced<String>,
     pub qemu: QemuPlan,
     pub display: DisplayPlan,
+    /// The instance's own images, which are what the overlays lie on when
+    /// layer_dir is set.
     pub disks: Vec<FileCheck>,
+    pub layer_dir: Option<String>,
+    /// One for each of `disks`, in its order. Empty without layer_dir.
+    pub overlays: Vec<Overlay>,
+    /// The VM state in the overlays that -loadvm resumes.
+    pub loadvm: Option<String>,
+    /// Whether the CPUs wait for a monitor's cont, -S.
+    pub paused: bool,
     pub kernel: FileCheck,
     pub initrd: FileCheck,
     /// Read off the rootfs, which is what root=UUID= gets.
@@ -350,7 +405,9 @@ pub struct LaunchPlan {
     pub snapshot: bool,
     pub kernel_cmdline: String,
     /// What run_qemu.sh will exec, given everything above. Empty when a problem
-    /// stops the launch first.
+    /// stops the launch first, except for overlay_missing alone: a restore is
+    /// planned and compared before its overlays are copied into place, and then
+    /// this is what runs once they are.
     pub qemu_argv: Vec<String>,
     /// Values the request or the environment set over the instance's own.
     pub overrides: Vec<OverrideNote>,
@@ -447,6 +504,9 @@ pub fn qemu_option_path_ok(p: &str) -> bool {
 /// macOS allows 104 bytes in sun_path, including the NUL; Linux 108.
 pub const MAX_SOCKET_PATH: usize = 103;
 
+/// The highest VNC display, 5900 below the highest TCP port.
+const MAX_VNC_DISPLAY: u16 = u16::MAX - 5900;
+
 pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPlan {
     let mut problems = Vec::new();
     let mut warnings = Vec::new();
@@ -521,6 +581,43 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     let shell_rootfs = shell.value("ROOTFS_IMG").filter(|(v, _)| !v.is_empty());
     let shell_data = shell.value("DATA_IMG").filter(|(v, _)| !v.is_empty());
 
+    // run_instance.sh: the port flags, over what instance.env says. Without the
+    // instance's own ENGINE_VNC_PORT its flag is refused: that key marks a legacy
+    // instance and also decides the sound card.
+    let mut port_flags: BTreeMap<&str, String> = BTreeMap::new();
+    if let Some(p) = req.ports.ssh {
+        port_flags.insert("SSH_PORT", p.to_string());
+    }
+    if let Some(n) = req.ports.vnc_display {
+        port_flags.insert("VNC_DISPLAY", n.to_string());
+        // The launcher checks its flag whatever the display mode, and the mode
+        // only decides below whether anything listens there.
+        if n > MAX_VNC_DISPLAY {
+            problems.push(note(
+                "invalid_vnc_display",
+                format!("--vnc-display must be a number from 0 to {MAX_VNC_DISPLAY}, got '{n}'"),
+            ));
+        }
+    }
+    if let Some(p) = req.ports.engine_vnc {
+        if file.get("ENGINE_VNC_PORT").is_some_and(|v| !v.is_empty()) {
+            port_flags.insert("ENGINE_VNC_PORT", p.to_string());
+        } else {
+            problems.push(note(
+                "engine_vnc_port_unset",
+                "--engine-vnc-port needs ENGINE_VNC_PORT in instance.env; the instance has no Engine VNC server",
+            ));
+        }
+    }
+    for (key, value) in &port_flags {
+        overrides.push(OverrideNote {
+            key: key.to_string(),
+            value: value.clone(),
+            instance_value: file.get(key).filter(|v| !v.is_empty()).map(str::to_string),
+            source: Source::Override,
+        });
+    }
+
     // What reaches run_qemu.sh.
     let mut inputs: BTreeMap<String, Sourced<String>> = BTreeMap::new();
     let mut ignored = Vec::new();
@@ -535,6 +632,10 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         {
             let value = if v == Virgl::On { "on" } else { "off" };
             inputs.insert(key.into(), sourced(value.into(), Source::Override));
+            continue;
+        }
+        if let Some(value) = port_flags.get(key) {
+            inputs.insert(key.into(), sourced(value.clone(), Source::Override));
             continue;
         }
         let Some((value, source)) = shell.value(key) else {
@@ -695,10 +796,12 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     // found under a BUILD_DIR it names, is the file's to choose and inspection
     // will not execute it: its answers are reported as unprobed.
     let virgl_candidate = format!("{build_dir}/qemu-virgl/prefix/bin/qemu-system-aarch64");
-    let chosen_by_file = qemu_bin.as_ref().is_some_and(|b| {
-        b.source == Source::Instance
-            || (b.value == virgl_candidate && build_dir_input.as_ref().is_some_and(|d| d.source == Source::Instance))
-    });
+    let chosen_by_file = !req.ask_instance_qemu
+        && qemu_bin.as_ref().is_some_and(|b| {
+            b.source == Source::Instance
+                || (b.value == virgl_candidate
+                    && build_dir_input.as_ref().is_some_and(|d| d.source == Source::Instance))
+        });
     if chosen_by_file && host.probes_qemu() {
         warnings.push(note(
             "qemu_unprobed",
@@ -1205,6 +1308,8 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
                 port: Some(p),
                 loopback: is_loopback(&listen),
             }),
+            // Said above for the flag.
+            _ if req.ports.vnc_display.is_some() => {}
             _ => problems.push(note(
                 "invalid_vnc_display",
                 format!("VNC_DISPLAY must be a display number, got '{vnc_display}'"),
@@ -1295,6 +1400,66 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     let snapshot = input("SNAPSHOT").is_some_and(|v| v.value == "1");
     if snapshot {
         session_args.push("-snapshot".into());
+    }
+    let layer_dir = input("LAYER_DIR").map(|v| v.value);
+    let mut overlays = Vec::new();
+    if let Some(dir) = &layer_dir {
+        for d in &disks {
+            overlays.push(Overlay {
+                role: d.role,
+                drive_id: drive_id(d.role),
+                path: format!("{dir}/{}.qcow2", d.role),
+            });
+        }
+        if !qemu_option_path_ok(dir) {
+            problems.push(note(
+                "invalid_layer_dir",
+                format!("LAYER_DIR must be an absolute path without commas or spaces: {dir}"),
+            ));
+        } else if snapshot {
+            problems.push(note(
+                "layer_with_snapshot",
+                "LAYER_DIR and SNAPSHOT=1 exclude each other: one keeps what the guest writes, the other drops it",
+            ));
+        } else {
+            for o in &overlays {
+                if !std::fs::metadata(&o.path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                    problems.push(note(
+                        "overlay_missing",
+                        format!(
+                            "LAYER_DIR has no overlay for the {} disk, or an empty one: {}",
+                            o.role, o.path
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+    let loadvm = input("LOADVM").map(|v| v.value);
+    if let Some(tag) = &loadvm {
+        if tag.len() > 64 || !tag.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) {
+            problems.push(note(
+                "invalid_loadvm",
+                format!("LOADVM must be 1 to 64 letters, digits, '.', '_' or '-', got '{tag}'"),
+            ));
+        } else if layer_dir.is_none() {
+            problems.push(note(
+                "loadvm_without_layer",
+                "LOADVM needs LAYER_DIR; only an overlay holds a VM's state",
+            ));
+        }
+        session_args.push("-loadvm".into());
+        session_args.push(tag.clone());
+    }
+    let start_paused = raw("START_PAUSED");
+    let paused = start_paused == "1";
+    if paused {
+        session_args.push("-S".into());
+    } else if !start_paused.is_empty() {
+        problems.push(note(
+            "invalid_start_paused",
+            format!("START_PAUSED must be 1 or unset, got '{start_paused}'"),
+        ));
     }
     if let Some(d) = input("DIAG_LOG") {
         if !qemu_option_path_ok(&d.value) {
@@ -1430,8 +1595,15 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         kernel_extra
     );
 
+    let drive = |role: &'static str, raw_image: &str| -> String {
+        let id = drive_id(role);
+        match overlays.iter().find(|o| o.role == role) {
+            Some(o) => format!("if=none,file={},format=qcow2,discard=unmap,id={id}", o.path),
+            None => format!("if=none,file={raw_image},format=raw,id={id}"),
+        }
+    };
     let mut argv = Vec::new();
-    if problems.is_empty()
+    if problems.iter().all(|p| p.code == "overlay_missing")
         && let Some(bin) = &qemu_bin
     {
         argv.push(bin.value.clone());
@@ -1464,14 +1636,14 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
             .map(str::to_string),
         );
         argv.push("-drive".into());
-        argv.push(format!("if=none,file={},format=raw,id=hd", rootfs.value));
+        argv.push(drive("rootfs", &rootfs.value));
         argv.extend(["-device", "virtio-blk-device,drive=hd", "-drive"].map(str::to_string));
-        argv.push(format!("if=none,file={},format=raw,id=data", data.value));
+        argv.push(drive("data", &data.value));
         argv.extend(["-device", "virtio-blk-device,drive=data"].map(str::to_string));
         if let Some(sd) = &sd {
             argv.extend(split_words(&format!(
-                "-drive if=none,file={},format=raw,id=sd -device virtio-blk-device,drive=sd",
-                sd.value
+                "-drive {} -device virtio-blk-device,drive=sd",
+                drive("sd", &sd.value)
             )));
         }
         argv.extend([
@@ -1515,6 +1687,10 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
             args: display_args,
         },
         disks,
+        layer_dir,
+        overlays,
+        loadvm,
+        paused,
         kernel,
         initrd,
         root_uuid,
@@ -1528,5 +1704,124 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         overrides,
         warnings,
         problems,
+    }
+}
+
+/// How far something is known to work, best first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Support {
+    Supported,
+    /// Allowed, and nobody has reported it working.
+    Untested,
+    /// Refused where it is asked for.
+    Unsupported,
+}
+
+/// What a launch allows of layers and snapshots.
+#[derive(Debug, Clone, Serialize)]
+pub struct SnapshotSupport {
+    pub layers: Support,
+    pub snapshots: Support,
+    /// Everything that keeps snapshots from being supported.
+    pub reasons: Vec<Note>,
+    /// What is known about snapshots of this guest however far they are supported.
+    pub notes: Vec<Note>,
+}
+
+/// Whether the guest `plan` starts can be snapshotted and resumed. Layers ask
+/// nothing of the machine, only of its disks. `product` is the recorded code.
+pub fn snapshot_support(plan: &LaunchPlan, product: Option<&str>) -> SnapshotSupport {
+    let (device, arch) = (plan.device.value.as_str(), plan.arch.value.as_str());
+    let mut found: Vec<(Support, Note)> = Vec::new();
+    if plan.display.needs_gl {
+        found.push((
+            Support::Unsupported,
+            note(
+                "virgl",
+                format!(
+                    "{} renders on the host's GPU, whose state QEMU cannot save; start with --display vnc or --no-gl",
+                    plan.display.mode
+                ),
+            ),
+        ));
+    }
+    if plan.audio.card.as_deref() == Some("virtio-sound") {
+        found.push((
+            Support::Unsupported,
+            note(
+                "virtio_sound",
+                format!(
+                    "the guest's sound card is virtio-sound, whose state QEMU cannot save{}",
+                    // The one case where another kernel gives the guest hda.
+                    if arch == "armhf" && !plan.forwards.iter().any(|f| f.id == "engine-vnc") {
+                        "; with the kernel get_kernel.sh builds by default it has hda instead"
+                    } else {
+                        ""
+                    }
+                ),
+            ),
+        ));
+    }
+    // ACCEL may carry options, as tcg,thread=multi does.
+    match plan.qemu.accel.value.split(',').next().unwrap_or("") {
+        "kvm" => found.push((
+            Support::Unsupported,
+            note("kvm", "snapshots of a guest under KVM have not been tried"),
+        )),
+        "tcg" if matches!(product, Some("ADA2" | "ADA2S")) => found.push((
+            Support::Untested,
+            note("product_untested", "snapshots of Force have not been tried"),
+        )),
+        "tcg" if matches!(device, "engine" | "mpc" | "mpc-sample") => {}
+        "tcg" => found.push((
+            Support::Untested,
+            note(
+                "family_untested",
+                format!("snapshots of a {device} guest have not been tried"),
+            ),
+        )),
+        "hvf" if arch == "arm64" && matches!(product, Some("JP24" | "ACVG")) => {}
+        "hvf" => found.push((
+            Support::Untested,
+            note(
+                "product_untested_hvf",
+                format!(
+                    "under HVF, snapshots have been tried on arm64 JP24 and ACVG, not on {} on {arch}",
+                    product.unwrap_or("an unrecorded product")
+                ),
+            ),
+        )),
+        other => found.push((
+            Support::Untested,
+            note(
+                "accel_untested",
+                format!("snapshots under the {other} accelerator have not been tried"),
+            ),
+        )),
+    }
+
+    let mut notes = Vec::new();
+    if device == "mpc" {
+        notes.push(note(
+            "mpc_under_load",
+            "snapshots of MPC have only been tried while it was idle",
+        ));
+        if arch == "armhf" {
+            notes.push(note(
+                "mpc_gen1_restores",
+                "MPC's audio watchdog can kill one of its threads after a restore on Gen 1",
+            ));
+        }
+    }
+    notes.push(note(
+        "same_host",
+        "a snapshot resumes only on the host and QEMU that made it",
+    ));
+    SnapshotSupport {
+        layers: Support::Supported,
+        snapshots: found.iter().map(|(s, _)| *s).max().unwrap_or(Support::Supported),
+        reasons: found.into_iter().map(|(_, n)| n).collect(),
+        notes,
     }
 }

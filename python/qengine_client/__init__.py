@@ -14,6 +14,15 @@ and error code map to. Assertions stay in the caller.
 
 The session context manager collects diagnostics and stops the session on the
 way out, whether the body finished or raised.
+
+A snapshot skips the boot and the setup for every session after the first:
+
+    with q.session("api-boot-jp24", out="build/setup", layer="setup", display="vnc") as s:
+        s.access_prepare()
+        s.wait("app-running", timeout=120)
+        s.snapshot("ready")
+    with q.session("api-boot-jp24", out="build/run.1", from_snapshot="ready", observe=10, attempts=3) as s:
+        s.exec(["true"])
 """
 
 from __future__ import annotations
@@ -25,6 +34,11 @@ from pathlib import Path
 from typing import Any, Optional, Sequence
 
 API_VERSION = 1
+
+# Seconds the client allows a start or a snapshot beyond qengine's own timeout.
+# Hashing kernels and QEMU comes before that timeout runs and undoing a create
+# after it, and both are slow on a host whose cores are busy with TCG guests.
+SLOW_MARGIN = 60
 
 
 class QEngineError(Exception):
@@ -106,6 +120,28 @@ class InstanceBusy(Conflict):
     pass
 
 
+class LayerNotFound(InvalidRequest):
+    pass
+
+
+class SnapshotNotFound(InvalidRequest):
+    pass
+
+
+class RestoreFailed(GuestFailure):
+    """No attempt at resuming the snapshot worked. The session's record holds
+    every attempt with its reason."""
+
+    @property
+    def reason(self) -> Optional[str]:
+        """The last attempt's reason code, such as "load_failed"."""
+        return (self.details or {}).get("reason")
+
+
+class RestoreUnstable(RestoreFailed):
+    """The snapshot resumed, but the application did not last the window."""
+
+
 BY_STATUS = {
     "invalid_request": InvalidRequest,
     "unsupported": Unsupported,
@@ -125,6 +161,10 @@ BY_CODE = {
     "app_unstable": AppUnstable,
     "session_not_found": SessionNotFound,
     "instance_busy": InstanceBusy,
+    "layer_not_found": LayerNotFound,
+    "snapshot_not_found": SnapshotNotFound,
+    "restore_failed": RestoreFailed,
+    "restore_unstable": RestoreUnstable,
 }
 
 
@@ -176,17 +216,54 @@ class QEngine:
         return self.run(*args)["id"]
 
     def session(self, instance: str, out: str, collect_timeout: int = 60, stop_timeout: int = 30,
-                **start: Any) -> "Session":
+                stop_force: bool = False, **start: Any) -> "Session":
         """A session reserved now and started on entering the context. Keyword
         arguments become start's flags: lease="15m", require_accel="hvf",
-        ephemeral=True, audio_backend="none"."""
-        return Session(self, self.reserve(instance), out, start, collect_timeout, stop_timeout)
+        ephemeral=True, audio_backend="none", layer="setup", write_base=True,
+        and for a restore from_snapshot="ready", observe=10, attempts=3,
+        set_clock=True.
+
+        stop_force quits QEMU at once on the way out. inMusic's firmware
+        ignores the power button, so a stop without it waits out most of
+        stop_timeout first. What the guest has not synced is lost with it,
+        which matters for the base images and for a layer that is kept."""
+        return Session(self, self.reserve(instance), out, start, collect_timeout, stop_timeout, stop_force)
+
+    def layer_list(self, instance: Optional[str] = None) -> list:
+        return self.run("layer", "list", *([instance] if instance else []))["layers"]
+
+    def layer_inspect(self, instance: str, name: str) -> dict:
+        return self.run("layer", "inspect", instance, name)
+
+    def layer_remove(self, instance: str, name: str) -> dict:
+        return self.run("layer", "remove", instance, name)
+
+    def snapshot_create(self, session: str, name: str, timeout: int = 300) -> dict:
+        """Snapshot a session on a layer or a restored copy. The guest is
+        paused while its memory is written and its disks are copied, and runs
+        on afterwards, also when this raises."""
+        return self.run("snapshot", "create", session, name, "--timeout", timeout, timeout=timeout + SLOW_MARGIN)
+
+    def snapshot_list(self, instance: Optional[str] = None) -> list:
+        return self.run("snapshot", "list", *([instance] if instance else []))["snapshots"]
+
+    def snapshot_inspect(self, instance: str, name: str, *flags: str) -> dict:
+        """Compare the snapshot with the launch flags name, such as "--display",
+        "vnc". With "--require-usable" one that would be refused raises."""
+        return self.run("snapshot", "inspect", instance, name, *flags)
+
+    def snapshot_remove(self, instance: str, name: str) -> dict:
+        return self.run("snapshot", "remove", instance, name)
+
+
+# start's flags whose names Python will not take as keyword arguments.
+FLAG_NAMES = {"from_snapshot": "from"}
 
 
 def flags(options: dict) -> list:
     out = []
     for k, v in options.items():
-        flag = "--" + k.replace("_", "-")
+        flag = "--" + FLAG_NAMES.get(k, k).replace("_", "-")
         if v is True:
             out.append(flag)
         elif v is False or v is None:
@@ -200,13 +277,15 @@ def flags(options: dict) -> list:
 
 
 class Session:
-    def __init__(self, q: QEngine, id: str, out: str, start: dict, collect_timeout: int, stop_timeout: int):
+    def __init__(self, q: QEngine, id: str, out: str, start: dict, collect_timeout: int, stop_timeout: int,
+                 stop_force: bool = False):
         self.q = q
         self.id = id
         self.out = Path(out)
         self.start_options = start
         self.collect_timeout = collect_timeout
         self.stop_timeout = stop_timeout
+        self.stop_force = stop_force
         self.started: Optional[dict] = None
         self.collected: Optional[dict] = None
         self.stopped: Optional[dict] = None
@@ -215,7 +294,12 @@ class Session:
     def __enter__(self) -> "Session":
         self.out.mkdir(parents=True, exist_ok=True)
         try:
-            self.started = self.q.run("start", "--session", self.id, *flags(self.start_options))
+            # Without a timeout of the caller's, qengine works out how long a
+            # restore may take from its copy, window and attempts. Only it
+            # knows the copy, so no deadline is guessed here.
+            timeout = self.start_options.get("timeout")
+            self.started = self.q.run("start", "--session", self.id, *flags(self.start_options),
+                                      timeout=None if timeout is None else timeout + SLOW_MARGIN)
         except BaseException:
             self._finish()
             raise
@@ -237,14 +321,17 @@ class Session:
             self.cleanup_errors.append(e)
         finally:
             try:
-                self.stopped = self.stop(timeout=self.stop_timeout)
+                self.stopped = self.stop(timeout=self.stop_timeout, force=self.stop_force)
             except Exception as e:
                 self.cleanup_errors.append(e)
 
-    def access_prepare(self, timeout: int = 180, identity: Optional[str] = None) -> dict:
+    def access_prepare(self, timeout: int = 180, identity: Optional[str] = None, set_clock: bool = False) -> dict:
+        """set_clock sets a restored guest's clock from the host's."""
         args = ["access", "prepare", self.id, "--timeout", timeout]
         if identity:
             args += ["--identity", identity]
+        if set_clock:
+            args.append("--set-clock")
         return self.q.run(*args)
 
     def access_probe(self, identity: Optional[str] = None) -> dict:
@@ -285,6 +372,10 @@ class Session:
         if stale_after is not None:
             args += ["--stale-after", stale_after]
         return self.q.run(*args)
+
+    def snapshot(self, name: str, timeout: int = 300) -> dict:
+        """Snapshot this session; see QEngine.snapshot_create."""
+        return self.q.snapshot_create(self.id, name, timeout)
 
     def screenshot(self, path: str, method: str = "auto") -> dict:
         return self.q.run("screenshot", self.id, path, "--method", method)

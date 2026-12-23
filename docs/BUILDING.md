@@ -43,10 +43,11 @@ The launcher prints the serial, SSH and VNC connection details. Log in as `root`
 | `--preload-owner OWNER` | `qengine`, the default, or `launcher` for a firmware whose own launcher sets Engine's `LD_PRELOAD`; see [Rootfs](#rootfs) |
 | `--size BYTES` | Sets the rootfs image size, normally 4294967296 bytes, or 4 GiB |
 | `--force` | Rebuilds the rootfs and keeps the writable disks |
+| `--remove-dependents` | Deletes the instance's layers and snapshots when the build replaces a disk under them; without it such a build is refused |
 | `--binwalk` | Uses unverified binwalk extraction for this invocation |
 | `--dry-run` | Prints the resolved build plan and builds nothing |
 
-Use a new instance name for another device or firmware version. Use `--force` to apply changed shims, firmware or build options to an existing instance. Without it, QEngine keeps a completed rootfs. `new_instance.sh` refuses an instance that a session, `run_instance.sh` or another build is using. A `--force` rebuild needs room for a second rootfs until it replaces the first.
+Use a new instance name for another device or firmware version. Use `--force` to apply changed shims, firmware or build options to an existing instance. Without it, QEngine keeps a completed rootfs. `new_instance.sh` refuses an instance that a session, `run_instance.sh` or another build is using, and one whose disks it would replace under [layers or snapshots](CLI.md#dependents). A `--force` rebuild needs room for a second rootfs until it replaces the first.
 
 `new_instance.sh` rewrites `instance.env` when it runs. It carries forward the recorded product code, profile, MONTERO override, mods, overlay and preload owner, but custom launch settings should be saved and reapplied after a rebuild. Pass `--size` again when rebuilding a non-default image size. A run without `--force` that would change what a kept rootfs holds, its profile, MONTERO, mods, overlay or preload owner, is refused with `rebuild_required`, as is one that would give a profile, MONTERO, an overlay or `--preload-owner launcher` to a kept rootfs no `instance.env` describes.
 
@@ -160,7 +161,7 @@ Kernel modules need the running kernel's exact build and symbol versions, indepe
 
 Disk-layout names describe platform conventions. Armv7 Engine uses the `mpc` layout. On RK3288, the writable disk also backs `/etc` and `/var` overlays; on RK3588, `/etc` lives on the rootfs. See [Storage](engine/STORAGE.md).
 
-Writable disks survive `--force`, including settings and any overlay files that hide rebuilt rootfs content. Back them up before resetting guest state. Keep each instance's disks together, and never run two guests against the same writable images.
+Writable disks survive `--force`, including settings and any overlay files that hide rebuilt rootfs content. Back them up before resetting guest state. Keep each instance's disks together, and never let two guests write the same images. To run an instance several times at once, use `qengine` sessions with `--ephemeral`, [`--layer`](CLI.md#layers) or `--from`, which leave its images alone. Anything else that writes the images, a guest or a filesystem tool, makes the instance's layers and snapshots unusable.
 
 Raw images are sparse. Use `du -h build/instances/*/rootfs.img` to see allocated storage; `ls -lh` reports virtual capacity. Preserve holes when copying with `rsync --sparse`.
 
@@ -179,7 +180,7 @@ QEngine builds missing kernel files on demand. To refresh one architecture's pai
 | `ubuntu` | Ubuntu 26.04, 7.0 | The default. Has the HDA sound driver on both architectures |
 | `debian` | Debian 13, 6.12 | The earlier kernel. Its armv7 build has no HDA driver |
 
-Both write the same files, so the last one built is the kernel every instance of that architecture boots. `vmlinuz-generic-<arch>.info` beside the kernel records which it is. Ubuntu's kernel was booted with Modern and Classic Engine and with MPC; Legacy Engine, HeadRush and the Alesis drum module were not tried on it, so build Debian's if one of those fails to start.
+Both write the same files, so the last one built is the kernel every instance of that architecture boots. [Snapshots](CLI.md#compatibility) made with the kernel it replaces no longer resume. `vmlinuz-generic-<arch>.info` beside the kernel records which it is. Ubuntu's kernel was booted with Modern and Classic Engine and with MPC; Legacy Engine, HeadRush and the Alesis drum module were not tried on it, so build Debian's if one of those fails to start.
 
 Armv7 needs `highmem=off` for its PCI devices, accepts at most 3072 MiB of RAM and defaults to four cores, as the RK3288 has. Its default accelerator is TCG unless an arm64 Linux host and QEMU support AArch32 guests under KVM. Apple Silicon cannot accelerate armv7 guests. Arm64 uses HVF or KVM where available, otherwise TCG.
 

@@ -17,16 +17,23 @@
 //! Which application a guest runs, and where, comes from its family's row in the
 //! registry. Nothing here falls back to Engine for a family that is not Engine.
 //!
+//! A guest resumed from a snapshot comes with its origin's sshd, keys and
+//! journal follower running, so its first `prepare` ends those before anything
+//! else and gives it a host key made on the host (prepare_restored).
+//!
 //! This runs on the execution host, next to QEMU and the session record. A
 //! remote host later runs the same code through its own qengine over SSH, so
 //! nothing here needs to reach further than 127.0.0.1.
 
 use crate::error::{Error, Result, Status};
+use crate::identity;
 use crate::instance::{self, Repo};
 use crate::registry::{Application, Registry};
-use crate::session::{self, Access, Nic, Record, SessionState};
+use crate::restore::{Baseline, BaselineApp, Clock, ClockSet, ClockStep, Pcm, SnapshotMade, Thread};
+use crate::session::{self, Access, Boot, Nic, Record, SessionState};
 use serde::Serialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -601,7 +608,7 @@ impl Console {
         let mut chunk = [0u8; 8192];
         while Instant::now() < deadline {
             if let Some(u) = until
-                && self.buf.windows(u.len()).any(|w| w == u)
+                && contains(&self.buf, u)
             {
                 return Ok(());
             }
@@ -676,6 +683,12 @@ impl Console {
         if cmd.len() <= 2 * PIECE {
             return self.run_line(cmd, deadline);
         }
+        let file = self.store(cmd, deadline)?;
+        self.run_line(&format!("sh {file}; rc=$?; rm -f {file}; (exit $rc)"), deadline)
+    }
+
+    /// Put a script in a file under /run, a piece at a time, and return it.
+    fn store(&mut self, cmd: &str, deadline: Instant) -> Result<String> {
         let file = format!("/run/qengine-cmd-{}", nonce());
         let mut start = 0;
         while start < cmd.len() {
@@ -696,7 +709,59 @@ impl Console {
             }
             start = end;
         }
-        self.run_line(&format!("sh {file}; rc=$?; rm -f {file}; (exit $rc)"), deadline)
+        Ok(file)
+    }
+
+    /// End what the console was left with, once: a half-typed line, a program
+    /// in the foreground or an answer still arriving. Checked on a running MPC
+    /// 3.11.0 guest, where one Ctrl-C clears the line.
+    fn wake(&mut self, deadline: Instant) -> Result<()> {
+        self.send("\x03\x15")?;
+        self.read(
+            None,
+            Duration::from_millis(500),
+            deadline.min(Instant::now() + Duration::from_secs(2)),
+        )?;
+        self.take();
+        Ok(())
+    }
+
+    /// Run a script that reads `lines` from the console with its echo off, and
+    /// return its status and output. A line goes only once the script has said
+    /// `TAG-N-`, which it does after `stty -echo` and again before each read, so
+    /// none can reach a shell or an echoing terminal, or outrun the UART. The
+    /// tag is the script's first argument, and `: TAG` tells it to stop: to a
+    /// shell that is a comment, should it arrive after the script has gone.
+    fn run_secret(&mut self, script: &str, lines: &[String], deadline: Instant) -> Result<(i32, String)> {
+        let file = self.store(script, deadline)?;
+        let tag = format!("QE{}", nonce());
+        self.take();
+        self.send(&format!(
+            "echo {tag}''BEGIN; sh {file} {tag}; rc=$?; rm -f {file}; echo {tag}''END $rc\n"
+        ))?;
+        let end = format!(": {tag}\n");
+        for (n, line) in lines.iter().map(|l| format!("{l}\n")).chain([end.clone()]).enumerate() {
+            let asked = format!("{tag}-{n}-");
+            let until = deadline.min(Instant::now() + Duration::from_secs(10));
+            self.read(Some(asked.as_bytes()), Duration::ZERO, until)?;
+            if !contains(&self.buf, asked.as_bytes()) {
+                // The echo comes back on when the script stops.
+                let _ = self.send(&end);
+                if contains(&self.buf, format!("{tag}END {NO_ECHO_OFF}").as_bytes()) {
+                    return Err(Error::new(
+                        Status::GuestFailure,
+                        "console_echo_on",
+                        "the guest could not turn its console's echo off",
+                    ));
+                }
+                return Err(Error::timeout(
+                    "serial_not_ready",
+                    "the serial console did not ask for the next line in time",
+                ));
+            }
+            self.send(&line)?;
+        }
+        self.finish(&tag, deadline)
     }
 
     /// Run one command line and return its status and output. The tag is split
@@ -705,6 +770,11 @@ impl Console {
         let tag = format!("QE{}", nonce());
         self.take();
         self.send(&format!("echo {tag}''BEGIN; {cmd}; echo {tag}''END $?\n"))?;
+        self.finish(&tag, deadline)
+    }
+
+    /// Wait for the end tag and return the status after it and what came before.
+    fn finish(&mut self, tag: &str, deadline: Instant) -> Result<(i32, String)> {
         let end = format!("{tag}END ");
         self.read(Some(end.as_bytes()), Duration::ZERO, deadline)?;
         // The status follows the tag; wait for the end of its line.
@@ -740,6 +810,10 @@ impl Console {
     }
 }
 
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
 /// Whether the console is at a login prompt: a "login:" after the last shell
 /// prompt. Not the last line's end, because Legacy units also write Engine's
 /// output to the console, and on Prime 4 1.3.3 it runs on from the prompt on
@@ -757,30 +831,45 @@ fn prompt_seen(log: &str) -> bool {
     boot.contains("login:") || boot.lines().last().is_some_and(|l| l.trim_end().ends_with('#'))
 }
 
+/// Whether the guest's console has shown a prompt in this boot. A restored
+/// session's log starts empty, so until it resets its snapshot says.
+pub fn prompt_shown(r: &Record) -> bool {
+    r.restored().is_some_and(|v| v.prompt_seen)
+        || fs::read(&r.paths.serial_log).is_ok_and(|l| prompt_seen(&String::from_utf8_lossy(&l)))
+}
+
+/// How long a console says nothing before it is tried without a prompt.
+const CONSOLE_QUIET: Duration = Duration::from_secs(30);
+
+/// Whether to type at a console whose log is this and has not grown for
+/// `quiet`. An empty log is a guest not yet booted, except after a restore,
+/// where the guest said it all to its origin.
+fn may_type(log: &[u8], quiet: Duration, restored: bool) -> bool {
+    prompt_seen(&String::from_utf8_lossy(log)) || ((restored || !log.is_empty()) && quiet >= CONSOLE_QUIET)
+}
+
 /// Wait, typing nothing, until the guest has shown a prompt. What is typed before
 /// the getty opens the UART waits in QEMU, and with more than the FIFO holds the
 /// console can stay deaf for that boot: ACVG 3.11.0 and JC11S 5.4.0 under TCG
 /// never echoed a byte when prepared from QEMU's start, and logged in at once
-/// when left alone until the prompt. A console gone quiet for QUIET without a
-/// prompt this knows is tried anyway, and so is one with no log.
-fn await_prompt(r: &Record, deadline: Instant) -> Result<()> {
-    const QUIET: Duration = Duration::from_secs(30);
+/// when left alone until the prompt. A console gone quiet for CONSOLE_QUIET
+/// without a prompt this knows is tried anyway, and so is one with no log.
+fn await_prompt(r: &Record, attempt: Option<u32>, deadline: Instant) -> Result<()> {
+    if r.restored().is_some_and(|v| v.prompt_seen) {
+        return Ok(());
+    }
     let mut size = 0;
     let mut changed = Instant::now();
     while Instant::now() < deadline {
-        if session::effective_state(&session::read_record(&r.paths.dir)?).terminal() {
-            return Err(session_over(r));
-        }
+        still(r, attempt)?;
         let Ok(log) = std::fs::read(&r.paths.serial_log) else {
             return Ok(());
         };
-        if prompt_seen(&String::from_utf8_lossy(&log)) {
-            return Ok(());
-        }
         if log.len() != size {
             size = log.len();
             changed = Instant::now();
-        } else if size > 0 && changed.elapsed() >= QUIET {
+        }
+        if may_type(&log, changed.elapsed(), r.restored().is_some()) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
@@ -792,37 +881,95 @@ fn await_prompt(r: &Record, deadline: Instant) -> Result<()> {
 }
 
 /// Wait for a shell on the serial console, logging in when asked.
-fn serial_ready(r: &Record, deadline: Instant) -> Result<(Console, u128)> {
-    let started = Instant::now();
-    await_prompt(r, deadline)?;
-    let mut last_err = None;
-    while Instant::now() < deadline {
-        if session::effective_state(&session::read_record(&r.paths.dir)?).terminal() {
-            return Err(session_over(r));
+fn serial_ready(r: &Record, attempt: Option<u32>, deadline: Instant) -> Result<(Console, u128)> {
+    let (c, _, ms) = on_console(r, attempt, deadline, false, |c| {
+        let (rc, out) = c.run("true", deadline.min(Instant::now() + Duration::from_secs(8)))?;
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(Error::new(
+                Status::GuestFailure,
+                "serial_not_ready",
+                format!("`true` returned {rc}: {out}"),
+            ))
         }
+    })?;
+    Ok((c, ms))
+}
+
+/// What would fail the same way again, however often the console is tried.
+const FINAL: &[&str] = &["sshd_failed", "console_echo_on"];
+
+/// What is tried again, since a garbled line can be the reason, and is the
+/// answer when it was still so at the end.
+const TOLD: &[&str] = &["origin_access_kept", "host_key_garbled"];
+
+/// Log in on the serial console and do `work` there, from the login again
+/// whenever the console gave no usable answer: it may not be up yet, and a
+/// kernel message can land in the middle of any output. With `wake`, what the
+/// console was left with is ended first, on the first try only: Legacy's
+/// busybox getty exits on Ctrl-C, and would again each time it came back.
+fn on_console<T>(
+    r: &Record,
+    attempt: Option<u32>,
+    deadline: Instant,
+    mut wake: bool,
+    mut work: impl FnMut(&mut Console) -> Result<T>,
+) -> Result<(Console, T, u128)> {
+    let started = Instant::now();
+    await_prompt(r, attempt, deadline)?;
+    let told = |e: &Error| TOLD.contains(&e.code.as_str());
+    let mut last_err: Option<Error> = None;
+    while Instant::now() < deadline {
+        still(r, attempt)?;
         match Console::connect(&r.paths.serial).and_then(|mut c| {
-            c.login(deadline)?;
-            let (rc, out) = c.run("true", deadline.min(Instant::now() + Duration::from_secs(8)))?;
-            if rc == 0 {
-                Ok(c)
-            } else {
-                Err(Error::new(
-                    Status::GuestFailure,
-                    "serial_not_ready",
-                    format!("`true` returned {rc}: {out}"),
-                ))
+            if std::mem::take(&mut wake) {
+                c.wake(deadline)?;
             }
+            c.login(deadline)?;
+            let done = work(&mut c)?;
+            Ok((c, done))
         }) {
-            Ok(c) => return Ok((c, started.elapsed().as_millis())),
+            Ok((c, done)) => return Ok((c, done, started.elapsed().as_millis())),
+            Err(e) if FINAL.contains(&e.code.as_str()) => return Err(e),
+            // A try the deadline cut short says only that, and not over why the
+            // ones before it failed.
+            Err(_) if Instant::now() >= deadline && last_err.as_ref().is_some_and(told) => {}
             Err(e) => last_err = Some(e),
         }
         std::thread::sleep(Duration::from_secs(2).min(deadline.saturating_duration_since(Instant::now())));
+    }
+    if let Some(e) = last_err.take_if(|e| told(e)) {
+        return Err(e);
     }
     Err(Error::timeout(
         "serial_not_ready",
         format!("session {}'s serial console did not give a shell in time", r.id),
     )
     .with_details(json!({ "last_error": last_err })))
+}
+
+/// Whether the session, and the restore attempt this works for, still goes on.
+fn still(r: &Record, attempt: Option<u32>) -> Result<()> {
+    let now = session::read_record(&r.paths.dir)?;
+    if session::effective_state(&now).terminal() {
+        return Err(session_over(r));
+    }
+    if attempt.is_some() {
+        in_attempt(&now, attempt)?;
+    }
+    Ok(())
+}
+
+/// An attempt is over once another has begun, it has ended or its QEMU has, or
+/// the session was asked to stop. The supervisor waits for whatever still works
+/// on one, and says failed first so that it does not wait long.
+fn in_attempt(r: &Record, attempt: Option<u32>) -> Result<()> {
+    let last = r.restore.as_ref().and_then(|v| v.attempts.last());
+    if r.stop_requested_at.is_none() && last.is_some_and(|a| Some(a.number) == attempt && a.result == "running") {
+        return Ok(());
+    }
+    Err(Error::conflict("attempt_over", "this restore attempt has ended"))
 }
 
 fn session_over(r: &Record) -> Error {
@@ -833,10 +980,35 @@ fn session_over(r: &Record) -> Error {
     )
 }
 
+/// Refused while a snapshot is being made: the guest is paused, and what it is
+/// asked to do could land in the snapshot.
+pub fn not_busy(r: &Record) -> Result<()> {
+    match &r.operation {
+        None => Ok(()),
+        Some(o) => Err(Error::conflict(
+            "session_busy",
+            format!("a snapshot of session {} is being made ({})", r.id, o.name),
+        )
+        .with_details(json!({ "operation": o }))),
+    }
+}
+
+/// `running` for whoever works on the session: the supervisor on one of its
+/// restore attempts, whose session is still starting, or anyone else.
+pub fn running_for(r: &Record, attempt: Option<u32>) -> Result<()> {
+    if attempt.is_none() {
+        return running(r);
+    }
+    match session::effective_state(r) {
+        SessionState::Starting | SessionState::Running => in_attempt(r, attempt),
+        _ => running(r),
+    }
+}
+
 /// A running session or why it is not one.
 pub fn running(r: &Record) -> Result<()> {
     match session::effective_state(r) {
-        SessionState::Running => Ok(()),
+        SessionState::Running => not_busy(r),
         s if s.terminal() => Err(session_over(r)),
         s => Err(Error::conflict(
             "session_not_running",
@@ -850,22 +1022,25 @@ fn session_key(r: &Record) -> Result<PathBuf> {
     session::private_dir(&r.paths.ssh)?;
     let key = r.paths.ssh.join("id_ed25519");
     if !key.exists() {
-        let out = Command::new("ssh-keygen")
-            .args(["-q", "-t", "ed25519", "-N", "", "-C"])
-            .arg(format!("qengine-{}", r.id))
-            .arg("-f")
-            .arg(&key)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| Error::unsupported("ssh_keygen_missing", format!("running ssh-keygen: {e}")))?;
-        if !out.status.success() {
-            return Err(Error::internal(
-                "ssh_keygen_failed",
-                String::from_utf8_lossy(&out.stderr).trim().to_string(),
-            ));
-        }
+        ssh_keygen(&key, &format!("qengine-{}", r.id))?;
     }
     Ok(key)
+}
+
+fn ssh_keygen(key: &Path, comment: &str) -> Result<()> {
+    let out = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-C", comment, "-f"])
+        .arg(key)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| Error::unsupported("ssh_keygen_missing", format!("running ssh-keygen: {e}")))?;
+    if !out.status.success() {
+        return Err(Error::internal(
+            "ssh_keygen_failed",
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// One cheap command, to see whether SSH works with these settings now.
@@ -925,51 +1100,103 @@ pub struct Prepared {
     pub serial_ready_ms: Option<u128>,
     pub elapsed_ms: u128,
     pub access: Access,
+    /// On a guest restored from a snapshot: whether this call took it over
+    /// from the origin, and its clock.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub restored: Option<Value>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct PrepareRequest<'a> {
+    pub timeout: Duration,
+    /// A key the guest already accepts.
+    pub identity: Option<&'a Path>,
+    /// Set a restored guest's clock from the host's.
+    pub set_clock: bool,
+    /// The restore attempt the supervisor prepares, None for anyone else.
+    pub attempt: Option<u32>,
+}
+
+/// Record how to reach the guest.
+fn record_access(
+    r: &Record,
+    attempt: Option<u32>,
+    t: &SshTarget,
+    method: &str,
+    boot: Option<String>,
+    journal: &str,
+    nic: Option<Nic>,
+) -> Result<Access> {
+    let access = access_of(t, method, boot.clone(), journal, nic);
+    let a = access.clone();
+    session::update_attempt(&r.paths, attempt, |r| {
+        if let Some(b) = &boot {
+            r.saw_boot(b);
+        }
+        r.event(format!("guest access: {method}"));
+        r.access = Some(a);
+    })?;
+    Ok(access)
+}
+
+fn access_of(t: &SshTarget, method: &str, boot: Option<String>, journal: &str, nic: Option<Nic>) -> Access {
+    Access {
+        journal: journal.to_string(),
+        nic,
+        method: method.to_string(),
+        user: t.user.clone(),
+        identity: t.identity.clone(),
+        known_hosts: t.known_hosts.clone(),
+        host_key_pinned: t.pinned,
+        boot_id: boot,
+        prepared_at: session::now(),
+    }
 }
 
 /// Make SSH into the guest work for this boot. With `identity`, a key the guest
 /// already accepts is used and nothing is started; it fails if that key does
-/// not get in.
-pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>) -> Result<Prepared> {
+/// not get in. A guest still running from a snapshot is taken over from its
+/// origin first, once, whichever way in is asked for.
+pub fn prepare(repo: &Repo, id: &str, req: PrepareRequest) -> Result<Prepared> {
     let started = Instant::now();
-    let deadline = started + timeout;
+    let deadline = started + req.timeout;
     let r = session::find(repo, id)?;
-    running(&r)?;
-    let record_access = |r: &Record,
-                         t: &SshTarget,
-                         method: &str,
-                         boot: Option<String>,
-                         journal: &str,
-                         nic: Option<Nic>|
-     -> Result<Access> {
-        let access = Access {
-            journal: journal.to_string(),
-            nic,
-            method: method.to_string(),
-            user: t.user.clone(),
-            identity: t.identity.clone(),
-            known_hosts: t.known_hosts.clone(),
-            host_key_pinned: t.pinned,
-            boot_id: boot.clone(),
-            prepared_at: session::now(),
-        };
-        let a = access.clone();
-        session::update(&r.paths, |r| {
-            if let Some(b) = &boot {
-                r.saw_boot(b);
-            }
-            r.event(format!("guest access: {method}"));
-            r.access = Some(a);
-        })?;
-        Ok(access)
+    running_for(&r, req.attempt)?;
+    let Some(restore) = r.restored() else {
+        if req.set_clock {
+            return Err(Error::invalid(
+                "not_restored",
+                format!("--set-clock is for a guest resumed from a snapshot, and session {id}'s booted"),
+            ));
+        }
+        return prepare_boot(&r, &req, started, deadline);
     };
+    if restore.rekeyed_at.is_none() {
+        return prepare_restored(&r, &req, started, deadline);
+    }
+    let mut p = prepare_boot(&r, &req, started, deadline)?;
+    let t = SshTarget::from_record(&session::find(repo, id)?)?;
+    let look = clock_look(&r, &t, deadline)?;
+    let mut clock = record_clock(&r, req.attempt, &look)?;
+    // One asked for at start and not done by the first prepare still is.
+    if req.set_clock || (r.options.set_clock && clock.set.is_none()) {
+        clock = set_clock(&r, &t, &look, req.attempt, deadline)?;
+    }
+    p.restored = Some(json!({ "rekeyed": false, "clock": clock }));
+    p.elapsed_ms = started.elapsed().as_millis();
+    Ok(p)
+}
 
+/// The ordinary path: a guest that booted in this session, or one already taken
+/// over from its origin.
+fn prepare_boot(r: &Record, req: &PrepareRequest, started: Instant, deadline: Instant) -> Result<Prepared> {
+    let (timeout, attempt) = (req.timeout, req.attempt);
     // A guest that already lets us in needs nothing started.
-    if let Some(i) = identity {
+    if let Some(i) = req.identity {
         session::private_dir(&r.paths.ssh)?;
-        let t = SshTarget::session(&r, std::path::absolute(i).unwrap_or(i.to_path_buf()), false)?;
-        let boot = ssh_works(&r, &t, Duration::from_secs(10).min(timeout))?;
-        let access = record_access(&r, &t, "existing", Some(boot.clone()), "none", None)?;
+        let t = SshTarget::session(r, std::path::absolute(i).unwrap_or(i.to_path_buf()), false)?;
+        let boot = ssh_works(r, &t, Duration::from_secs(10).min(timeout))?;
+        let access = record_access(r, attempt, &t, "existing", Some(boot.clone()), "none", None)?;
         return Ok(Prepared {
             journal: access.journal.clone(),
             method: "existing".into(),
@@ -979,16 +1206,25 @@ pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>
             serial_ready_ms: None,
             elapsed_ms: started.elapsed().as_millis(),
             access,
+            restored: None,
         });
     }
-    if let Ok(t) = SshTarget::from_record(&r)
-        && let Ok(boot) = ssh_works(&r, &t, Duration::from_secs(5).min(timeout))
+    if let Ok(t) = SshTarget::from_record(r)
+        && let Ok(boot) = ssh_works(r, &t, Duration::from_secs(5).min(timeout))
     {
         let mut access = r.access.clone().expect("from_record checked it");
         if access.method == "session_sshd" {
-            let journal = start_journal(&r, &t, deadline);
+            let journal = start_journal(r, &t, journal_from(r).as_deref(), deadline);
             if journal != access.journal {
-                access = record_access(&r, &t, &access.method, Some(boot.clone()), &journal, access.nic.clone())?;
+                access = record_access(
+                    r,
+                    attempt,
+                    &t,
+                    &access.method,
+                    Some(boot.clone()),
+                    &journal,
+                    access.nic.clone(),
+                )?;
             }
         }
         return Ok(Prepared {
@@ -1000,27 +1236,81 @@ pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>
             serial_ready_ms: None,
             elapsed_ms: started.elapsed().as_millis(),
             access,
+            restored: None,
         });
     }
 
-    let key = session_key(&r)?;
-    let pubkey = fs::read_to_string(key.with_extension("pub"))
-        .map_err(|e| Error::io("reading", &key.with_extension("pub"), e))?;
-    let (mut console, serial_ms) = serial_ready(&r, deadline)?;
-    // The guest makes its own host key under /run; its public half comes back
-    // over the console and is the only key the host will accept. sshd runs as
-    // a transient unit without default dependencies where systemd-run exists:
-    // started from the console it would sit in the login session, which a
-    // poweroff stops first, and the journal follower would lose the launcher's
-    // last lines (seen on JP24 5.3.0). Engine OS's sshd does not use PAM, so
-    // its connections stay in that unit. Legacy firmware (Prime 4 1.4.1) runs
-    // its own sshd on port 22 with root limited to keys it does not know, so
-    // that is stopped for this boot first, as scripts/test/sshd.sh does; the
-    // next boot starts it again.
-    let script = format!(
+    let key = session_key(r)?;
+    let pubkey = read_pubkey(&key)?;
+    let (mut console, serial_ms) = serial_ready(r, attempt, deadline)?;
+    let (rc, out) = console.run(&sshd_script(&pubkey, None), deadline)?;
+    let host_key = started_sshd(rc, &out)?;
+    let target = SshTarget::session(r, key, true)?;
+    pin_host_key(&target, &host_key)?;
+    // Let go of the console: while a client is connected and not reading, a
+    // guest that logs to it fills the socket, and QEMU then stops until it is
+    // read, its port forwards included. Prime 4 1.3.3's Engine does within
+    // seconds, and SSH then never gets in. With no client QEMU keeps only the
+    // log.
+    drop(console);
+    let (boot, nic) = ssh_in(r, &target, attempt, deadline)?;
+    let journal = start_journal(r, &target, journal_from(r).as_deref(), deadline);
+    // An interface configured earlier in this boot is still that.
+    let kept = r
+        .access
+        .as_ref()
+        .filter(|a| a.boot_id.as_deref() == Some(boot.as_str()))
+        .and_then(|a| a.nic.clone());
+    let access = record_access(
+        r,
+        attempt,
+        &target,
+        "session_sshd",
+        Some(boot.clone()),
+        &journal,
+        nic.clone().or(kept),
+    )?;
+    Ok(Prepared {
+        journal: access.journal.clone(),
+        method: "session_sshd".into(),
+        started_sshd: true,
+        configured_nic: nic.is_some(),
+        boot_id: Some(boot),
+        serial_ready_ms: Some(serial_ms),
+        elapsed_ms: started.elapsed().as_millis(),
+        access,
+        restored: None,
+    })
+}
+
+fn read_pubkey(key: &Path) -> Result<String> {
+    let p = key.with_extension("pub");
+    fs::read_to_string(&p).map_err(|e| Error::io("reading", &p, e))
+}
+
+/// The script that starts the session's sshd and prints its host key.
+///
+/// The guest makes its own host key under /run; its public half comes back
+/// over the console and is the only key the host will accept. After a restore
+/// the key is there already, and `sent` is its public half. sshd runs as
+/// a transient unit without default dependencies where systemd-run exists:
+/// started from the console it would sit in the login session, which a
+/// poweroff stops first, and the journal follower would lose the launcher's
+/// last lines (seen on JP24 5.3.0). Engine OS's sshd does not use PAM, so
+/// its connections stay in that unit. Legacy firmware (Prime 4 1.4.1) runs
+/// its own sshd on port 22 with root limited to keys it does not know, so
+/// that is stopped for this boot first, as scripts/test/sshd.sh does; the
+/// next boot starts it again.
+fn sshd_script(pubkey: &str, sent: Option<&str>) -> String {
+    let host_key = match sent {
+        None => "{ [ -f host_key ] || ssh-keygen -q -t ed25519 -N '' -f host_key >/dev/null 2>&1 || \
+                 { cp /etc/ssh/ssh_host_ed25519_key host_key && cp /etc/ssh/ssh_host_ed25519_key.pub host_key.pub; }; }"
+            .to_string(),
+        Some(p) => format!("[ -s host_key ] && printf '%s\\n' {} > host_key.pub", shell_quote(p)),
+    };
+    format!(
         "( umask 077; mkdir -p /run/sshd {d} && cd {d} && printf '%s\\n' {pk} > authorized_keys && \
-         {{ [ -f host_key ] || ssh-keygen -q -t ed25519 -N '' -f host_key >/dev/null 2>&1 || \
-         {{ cp /etc/ssh/ssh_host_ed25519_key host_key && cp /etc/ssh/ssh_host_ed25519_key.pub host_key.pub; }}; }} && \
+         {host_key} && \
          {{ [ -f sshd.pid ] && kill \"$(cat sshd.pid)\" 2>/dev/null; systemctl stop qengine-sshd 2>/dev/null; \
          systemctl stop sshd.socket sshd.service 2>/dev/null; \
          systemctl reset-failed qengine-sshd 2>/dev/null; true; }} && \
@@ -1031,22 +1321,28 @@ pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>
          printf 'qengine-hostkey %s\\n' \"$(cat host_key.pub)\" )",
         d = GUEST_DIR,
         pk = shell_quote(pubkey.trim()),
-    );
-    let (rc, out) = console.run(&script, deadline)?;
-    let host_key = out
-        .lines()
+    )
+}
+
+/// The host key sshd_script printed, once sshd runs with it.
+fn started_sshd(rc: i32, out: &str) -> Result<String> {
+    out.lines()
         .find_map(|l| l.trim().strip_prefix("qengine-hostkey "))
         .map(str::trim)
-        .filter(|k| k.starts_with("ssh-"));
-    let Some(host_key) = (rc == 0).then_some(host_key).flatten() else {
-        return Err(Error::new(
-            Status::GuestFailure,
-            "sshd_failed",
-            format!("starting sshd in the guest failed ({rc}): {}", out.trim()),
-        ));
-    };
-    let target = SshTarget::session(&r, key, true)?;
-    let kh_line = format!(
+        .filter(|k| rc == 0 && k.starts_with("ssh-"))
+        .map(str::to_string)
+        .ok_or_else(|| {
+            Error::new(
+                Status::GuestFailure,
+                "sshd_failed",
+                format!("starting sshd in the guest failed ({rc}): {}", out.trim()),
+            )
+        })
+}
+
+/// Accept only this host key from the session's guest.
+fn pin_host_key(target: &SshTarget, host_key: &str) -> Result<()> {
+    let line = format!(
         "{} {}\n",
         target.alias,
         host_key.split_whitespace().take(2).collect::<Vec<_>>().join(" ")
@@ -1057,50 +1353,27 @@ pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>
         .truncate(true)
         .mode(0o600)
         .open(&target.known_hosts)
-        .and_then(|mut f| f.write_all(kh_line.as_bytes()))
-        .map_err(|e| Error::io("writing", &target.known_hosts, e))?;
-    // Let go of the console: while a client is connected and not reading, a
-    // guest that logs to it fills the socket, and QEMU then stops until it is
-    // read, its port forwards included. Prime 4 1.3.3's Engine does within
-    // seconds, and SSH then never gets in. With no client QEMU keeps only the
-    // log.
-    drop(console);
+        .and_then(|mut f| f.write_all(line.as_bytes()))
+        .map_err(|e| Error::io("writing", &target.known_hosts, e))
+}
+
+/// Wait for SSH with these settings, giving the guest's interface an address
+/// over the console if it has none. The boot, and the interface if this
+/// configured it.
+fn ssh_in(r: &Record, target: &SshTarget, attempt: Option<u32>, deadline: Instant) -> Result<(String, Option<Nic>)> {
     let mut last = None;
     let mut nic = None;
     let mut check_route: Option<Instant> = None;
     while Instant::now() < deadline {
+        if attempt.is_some() {
+            still(r, attempt)?;
+        }
         match ssh_works(
-            &r,
-            &target,
+            r,
+            target,
             Duration::from_secs(10).min(deadline.saturating_duration_since(Instant::now())),
         ) {
-            Ok(boot) => {
-                let journal = start_journal(&r, &target, deadline);
-                // An interface configured earlier in this boot is still that.
-                let kept = r
-                    .access
-                    .as_ref()
-                    .filter(|a| a.boot_id.as_deref() == Some(boot.as_str()))
-                    .and_then(|a| a.nic.clone());
-                let access = record_access(
-                    &r,
-                    &target,
-                    "session_sshd",
-                    Some(boot.clone()),
-                    &journal,
-                    nic.clone().or(kept),
-                )?;
-                return Ok(Prepared {
-                    journal: access.journal.clone(),
-                    method: "session_sshd".into(),
-                    started_sshd: true,
-                    configured_nic: nic.is_some(),
-                    boot_id: Some(boot),
-                    serial_ready_ms: Some(serial_ms),
-                    elapsed_ms: started.elapsed().as_millis(),
-                    access,
-                });
-            }
+            Ok(boot) => return Ok((boot, nic)),
             Err(e) => last = Some(e),
         }
         // Only once SSH has failed, so a guest whose own network works is
@@ -1110,9 +1383,9 @@ pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>
         let now = Instant::now();
         let due = check_route.is_none_or(|t| now >= t);
         if due {
-            match bring_up_nic(&r, deadline) {
+            match bring_up_nic(r, deadline) {
                 Ok(Some(n)) => {
-                    let _ = session::update(&r.paths, |r| {
+                    let _ = session::update_attempt(&r.paths, attempt, |r| {
                         r.event(format!(
                             "guest NIC {} configured over the serial console: {} via {}",
                             n.interface.as_deref().unwrap_or("?"),
@@ -1137,6 +1410,501 @@ pub fn prepare(repo: &Repo, id: &str, timeout: Duration, identity: Option<&Path>
     .with_details(json!({ "last_error": last, "nic": nic })))
 }
 
+// ---- after a restore -------------------------------------------------------
+
+/// run_secret's script's status when it could not turn the echo off.
+const NO_ECHO_OFF: i32 = 90;
+
+/// The first command a restored guest is given: the origin's keys go, then its
+/// sshd with every connection it holds, so from here its key gets nothing,
+/// whatever fails later. SIGKILL to the whole unit, since a plain stop waits for
+/// a follower or shell to end by itself. Without systemd-run (Legacy) sshd is no
+/// unit, and only /proc finds it and its connections. `own` leaves the guest's
+/// own sshd listening, which --identity goes in through, by the path in its
+/// command line; a connection's says "sshd: root@notty". Short enough that the
+/// console takes it as one line, with nothing sent before it.
+fn end_origin_script(own: bool) -> String {
+    let (stop, kill) = if own {
+        (
+            "",
+            "case $(tr '\\0' ' ' <$p/cmdline) in *run/qengine*) ;; */sshd*) continue;; esac; kill -9 ${p##*/}",
+        )
+    } else {
+        (" sshd.socket sshd.service", "kill -9 ${p##*/}")
+    };
+    format!(
+        "{{ rm -rf {GUEST_DIR}; systemctl kill -s KILL qengine-sshd; systemctl stop qengine-sshd{stop}; \
+         for p in /proc/[0-9]*; do case $(readlink $p/exe) in */sshd*) {kill};; esac; done; \
+         }} 2>/dev/null; [ ! -e {GUEST_DIR} ]"
+    )
+}
+
+/// The script behind run_secret that takes the host key: a line of the host's
+/// randomness, then the key's lines, then the digest of what arrived. The
+/// randomness goes to /dev/urandom, since every copy of a snapshot resumes with
+/// the same kernel generator; that mixes it in at the next reseed, up to a
+/// minute later.
+fn receive_key_script() -> String {
+    format!(
+        "umask 077; mkdir -p {GUEST_DIR} && cd {GUEST_DIR} && : > host_key && stty -echo || exit {NO_ECHO_OFF}; \
+         trap 'stty echo; exit 91' HUP INT TERM; n=0; \
+         while echo \"$1-$n-\"; read -r l; do case $l in \": $1\") break;; esac; \
+         if [ $n = 0 ]; then echo \"$l\" > /dev/urandom; else printf '%s\\n' \"$l\" >> host_key; fi; \
+         n=$((n+1)); done; stty echo; echo \"host_key=$(sha256sum < host_key)\""
+    )
+}
+
+/// A key pair for the guest's sshd, made on the host and left nowhere on it:
+/// the private half as text, and the public half. Two copies of a snapshot
+/// could make the same one in the guest.
+fn host_key_pair(r: &Record) -> Result<(String, String)> {
+    session::private_dir(&r.paths.ssh)?;
+    let path = r.paths.ssh.join(format!("host-{}", nonce()));
+    let made = ssh_keygen(&path, "qengine").and_then(|_| {
+        let private = fs::read_to_string(&path).map_err(|e| Error::io("reading", &path, e))?;
+        Ok((private, read_pubkey(&path)?.trim().to_string()))
+    });
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_file(path.with_extension("pub"));
+    made
+}
+
+/// 32 bytes of the host's randomness, in hex.
+fn host_randomness() -> Result<String> {
+    let mut b = [0u8; 32];
+    fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut b))
+        .map_err(|e| Error::io("reading", Path::new("/dev/urandom"), e))?;
+    Ok(hex(&b))
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// Send the host key to the guest without the console echoing it, so it is in
+/// no serial log, and check that all of it arrived.
+fn send_host_key(console: &mut Console, private: &str, deadline: Instant) -> Result<()> {
+    let mut lines = vec![host_randomness()?];
+    lines.extend(private.lines().map(str::to_string));
+    let (rc, out) = console.run_secret(&receive_key_script(), &lines, deadline)?;
+    let want = hex(&Sha256::digest(
+        private.lines().map(|l| format!("{l}\n")).collect::<String>(),
+    ));
+    if rc == 0 && out.contains(&format!("host_key={want}")) {
+        return Ok(());
+    }
+    Err(Error::new(
+        Status::GuestFailure,
+        "host_key_garbled",
+        format!("the host key did not reach the guest whole ({rc})"),
+    ))
+}
+
+/// Try a guest command again when the connection failed, a few times.
+fn retried<T>(deadline: Instant, mut f: impl FnMut() -> Result<T>) -> Result<T> {
+    let mut left = 3;
+    loop {
+        left -= 1;
+        match f() {
+            Err(e)
+                if left > 0
+                    && Instant::now() < deadline
+                    && matches!(e.status, Status::TransportFailure | Status::Timeout) =>
+            {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            done => return done,
+        }
+    }
+}
+
+fn soon(deadline: Instant, secs: u64) -> Instant {
+    deadline.min(Instant::now() + Duration::from_secs(secs))
+}
+
+/// Take a restored guest over from its origin and give it access of its own.
+///
+/// SSH may work at once, and says nothing: it is the origin's sshd, with the
+/// origin's key, in every copy of the snapshot. So the console comes first, and
+/// what the origin left there is cleared before anything is typed.
+fn prepare_restored(r: &Record, req: &PrepareRequest, started: Instant, deadline: Instant) -> Result<Prepared> {
+    let attempt = req.attempt;
+    let restore = r.restored().expect("prepare checked it");
+    // Refused before the origin's access is ended, like the rest below that
+    // needs nothing of the guest.
+    let given = req
+        .identity
+        .map(|i| {
+            session::private_dir(&r.paths.ssh)?;
+            SshTarget::session(r, std::path::absolute(i).unwrap_or(i.to_path_buf()), false)
+        })
+        .transpose()?;
+    let keys = match &given {
+        Some(_) => None,
+        None => {
+            let key = session_key(r)?;
+            let pubkey = read_pubkey(&key)?;
+            Some((SshTarget::session(r, key, true)?, pubkey, host_key_pair(r)?))
+        }
+    };
+    let (console, _, serial_ms) = on_console(r, attempt, deadline, true, |c| {
+        let (rc, out) = c.run(&end_origin_script(given.is_some()), soon(deadline, 45))?;
+        if rc != 0 {
+            return Err(Error::new(
+                Status::GuestFailure,
+                "origin_access_kept",
+                format!("ending the origin's access returned {rc}: {}", out.trim()),
+            ));
+        }
+        let Some((_, pubkey, (private, public))) = &keys else {
+            return Ok(());
+        };
+        send_host_key(c, private, soon(deadline, 60))?;
+        let (rc, out) = c.run(&sshd_script(pubkey, Some(public)), soon(deadline, 60))?;
+        // No status to read: a kernel message broke the line it was on.
+        if rc < 0 {
+            return Err(Error::timeout(
+                "serial_not_ready",
+                "the console gave no status for sshd",
+            ));
+        }
+        // The host knows the key it sent, however the guest's copy printed.
+        if rc != 0 {
+            started_sshd(rc, &out).map(drop)
+        } else {
+            Ok(())
+        }
+    })?;
+    // As in prepare_boot: a console held and not read stops the guest.
+    drop(console);
+    let (target, method) = match (&given, &keys) {
+        (Some(t), _) => (t.clone(), "existing"),
+        (None, Some((t, _, (_, public)))) => {
+            pin_host_key(t, public)?;
+            (t.clone(), "session_sshd")
+        }
+        (None, None) => unreachable!("one of them was made"),
+    };
+    let (boot, nic) = ssh_in(r, &target, attempt, deadline)?;
+
+    let guest = retried(deadline, || identity::probe(r, &target, None, soon(deadline, 20)))?;
+    let manifest = identity::manifest_check(
+        &identity::session_manifest(r),
+        &guest.manifest,
+        r.identity["instance_build"]["build_id"].as_str(),
+    );
+    if identity::manifest_bad(&manifest) {
+        let m = manifest.clone();
+        session::update_attempt(&r.paths, attempt, |r| {
+            r.event("the restored guest is not the instance's build");
+            if let Some(v) = &mut r.restore {
+                v.manifest = m;
+            }
+        })?;
+        return Err(Error::new(
+            Status::GuestFailure,
+            "manifest_mismatch",
+            format!(
+                "the restored guest is not the build session {} is for: {}",
+                r.id,
+                manifest["detail"].as_str().unwrap_or("")
+            ),
+        )
+        .with_details(manifest));
+    }
+
+    let baseline_cursor = restore.baseline.as_ref().map(|b| b.journal_cursor.as_str());
+    let cursor = retried(deadline, || {
+        end_origin_journal(r, &target, baseline_cursor, soon(deadline, 30))
+    })?;
+    // What the origin's follower wrote to this session's stream since the
+    // guest resumed is its own idea of where to start. QEMU appends, so the
+    // next entry goes to the beginning.
+    if let Ok(f) = fs::OpenOptions::new().write(true).open(&r.paths.diag_log) {
+        f.set_len(0).map_err(|e| Error::io("emptying", &r.paths.diag_log, e))?;
+    }
+    let journal = start_journal(r, &target, cursor.as_deref(), deadline);
+
+    let look = clock_look(r, &target, deadline)?;
+    let resume = resume_uptime(r, &look);
+    let configured_nic = nic.is_some();
+    let access = access_of(
+        &target,
+        method,
+        Some(boot.clone()),
+        &journal,
+        nic.or(restore.nic.clone()),
+    );
+    let (a, b, origin) = (access.clone(), boot.clone(), restore.origin_session.clone());
+    let saved = restore.baseline.as_ref().map(|b| b.boot_id.clone());
+    let rec = session::update_attempt(&r.paths, attempt, |r| {
+        match r.boots.iter_mut().find(|x| x.boot_id == b) {
+            Some(x) => {
+                x.inherited = true;
+                x.origin_session = Some(origin.clone());
+            }
+            // Not the boot the snapshot holds, so one of this session's own.
+            None if saved.is_some_and(|s| s != b) => r.saw_boot(&b),
+            None => r.boots.push(Boot {
+                boot_id: b,
+                first_seen: session::now(),
+                inherited: true,
+                origin_session: Some(origin.clone()),
+            }),
+        }
+        r.event(format!("guest access: {method}, session {origin}'s ended"));
+        r.access = Some(a);
+        let snapshots = r.snapshots.clone();
+        if let Some(v) = &mut r.restore {
+            v.rekeyed_at = Some(session::now());
+            v.manifest = manifest;
+            v.journal_cursor = cursor;
+            v.resume_uptime_ns = resume;
+            note_offset(&mut v.clock, &snapshots, look.offset_ms, &session::now());
+        }
+    })?;
+    // Last, so a clock that cannot be set leaves the access recorded.
+    let clock = if req.set_clock || r.options.set_clock {
+        set_clock(r, &target, &look, attempt, deadline)?
+    } else {
+        rec.restore.map(|v| v.clock).unwrap_or_default()
+    };
+    Ok(Prepared {
+        journal,
+        method: method.into(),
+        started_sshd: given.is_none(),
+        configured_nic,
+        boot_id: Some(boot),
+        serial_ready_ms: Some(serial_ms),
+        elapsed_ms: started.elapsed().as_millis(),
+        access,
+        restored: Some(json!({ "rekeyed": true, "clock": clock })),
+    })
+}
+
+/// Stop the origin's journal follower and return where this session's starts:
+/// the baseline's cursor, or the journal's end when there is none.
+fn end_origin_journal(r: &Record, t: &SshTarget, from: Option<&str>, deadline: Instant) -> Result<Option<String>> {
+    let script = format!(
+        "systemctl stop qengine-journal 2>/dev/null; systemctl reset-failed qengine-journal 2>/dev/null; {}; true",
+        if from.is_some_and(cursor_ok) {
+            "true"
+        } else {
+            LAST_CURSOR
+        }
+    );
+    let o = run(r, t, &script, deadline, 1 << 16)?;
+    let now = o.stdout.lines().find_map(|l| l.strip_prefix("cursor="));
+    // A baseline whose look at the journal failed has an empty one.
+    let ok = |c: &&str| cursor_ok(c);
+    Ok(from.filter(ok).or(now.map(str::trim).filter(ok)).map(str::to_string))
+}
+
+/// Print the cursor of the journal's last entry as `cursor=...`.
+const LAST_CURSOR: &str =
+    "journalctl -n 1 -o cat --show-cursor --no-pager 2>/dev/null | sed -n 's/^-- cursor: /cursor=/p'";
+
+/// What journald makes a cursor of, so one can go into a guest command.
+fn cursor_ok(c: &str) -> bool {
+    !c.is_empty() && c.bytes().all(|b| b.is_ascii_alphanumeric() || b"=;".contains(&b))
+}
+
+/// Where the journal sent to the host starts in a guest still running from a
+/// snapshot, None for its beginning. For the boot in `access`.
+pub fn journal_from(r: &Record) -> Option<String> {
+    let v = r.restored().filter(|v| v.rekeyed_at.is_some())?;
+    v.journal_cursor.clone().filter(|c| cursor_ok(c))
+}
+
+/// The guest's clocks at one moment.
+struct ClockLook {
+    uptime_ns: u64,
+    /// The host's wall clock then.
+    host_ms: i64,
+    /// The guest's wall clock less the host's.
+    offset_ms: i64,
+}
+
+fn unix_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
+/// Wait for the wall clock's next second and print it with the uptime. The
+/// guest's busybox date has no %N (1.36.1 in MPC 3.11.0, 1.29.3 in Legacy), so
+/// only the moment a second begins is known to better than one.
+const WALL_CLOCK: &str = "s=$(date +%s); while w=$(date +%s); [ \"$w\" = \"$s\" ]; do :; done; \
+     read -r t x < /proc/uptime; echo \"wall=$w $t\"";
+
+/// `/proc/uptime`'s first field in nanoseconds.
+fn uptime_ns(s: &str) -> Option<u64> {
+    s.trim().parse::<f64>().ok().map(|u| (u * 1e9) as u64)
+}
+
+/// WALL_CLOCK's line, with the host's clock when it had arrived.
+fn parse_wall(text: &str, host_ms: i64) -> Option<ClockLook> {
+    let (w, t) = text.lines().find_map(|l| l.strip_prefix("wall="))?.split_once(' ')?;
+    Some(ClockLook {
+        uptime_ns: uptime_ns(t)?,
+        host_ms,
+        offset_ms: w.parse::<i64>().ok()? * 1000 - host_ms,
+    })
+}
+
+/// Read the guest's clocks. The output is timed as it arrives, since reaching
+/// the guest takes a second or more under TCG and the answer comes at once.
+fn clock_look(r: &Record, t: &SshTarget, deadline: Instant) -> Result<ClockLook> {
+    retried(deadline, || {
+        let o = run(r, t, WALL_CLOCK, soon(deadline, 20), 4096)?;
+        parse_wall(&o.stdout, unix_ms()).ok_or_else(|| {
+            Error::new(
+                Status::GuestFailure,
+                "clock_unread",
+                format!("the guest's clock could not be read: {}{}", o.stdout, o.stderr.trim()),
+            )
+        })
+    })
+}
+
+/// The guest's uptime when it resumed. Never before the snapshot's own look at
+/// it, whatever the host's clock has done since.
+fn resume_uptime(r: &Record, now: &ClockLook) -> Option<u64> {
+    let v = r.restored()?;
+    let before = v.baseline.as_ref().map(|b| b.uptime_ns);
+    let since = v
+        .resumed_unix_ms
+        .map(|m| (now.host_ms - m as i64).max(0) as u64 * 1_000_000);
+    since
+        .map(|s| now.uptime_ns.saturating_sub(s))
+        .into_iter()
+        .chain(before)
+        .max()
+}
+
+/// A change of the offset smaller than this is how it is measured.
+const OFFSET_NOISE_MS: i64 = 1000;
+
+/// Note an offset, and a step nothing else accounts for: neither the journal's
+/// entries since the last look, nor a snapshot made since, which holds the
+/// guest's clock back while it is paused.
+fn note_offset(c: &mut Clock, snapshots: &[SnapshotMade], offset_ms: i64, at: &str) {
+    if let (Some(last), Some(then)) = (c.last_offset_ms, c.last_measured_at.clone()) {
+        let known: i64 = c.steps.iter().filter(|s| s.at > then).map(|s| s.by_ms).sum();
+        let by_ms = offset_ms - last - known;
+        let paused = by_ms < 0 && snapshots.iter().any(|s| s.at > then);
+        // A step the journal showed only after the last measurement had it: as
+        // on a restored MPC Sample 1.4.0, whose timesyncd steps the clock while
+        // access is prepared.
+        let still = (offset_ms - last).abs() <= OFFSET_NOISE_MS;
+        if by_ms.abs() > OFFSET_NOISE_MS && !still && !paused {
+            c.steps.push(ClockStep {
+                at: at.to_string(),
+                by_ms,
+                uptime_ms: None,
+                source: "measured".into(),
+            });
+        }
+    } else {
+        c.offset_ms = Some(offset_ms);
+        c.measured_at = Some(at.to_string());
+    }
+    c.last_offset_ms = Some(offset_ms);
+    c.last_measured_at = Some(at.to_string());
+}
+
+/// Add the steps the supervisor found in the journal. One a caller asked for
+/// shows there too and is not the guest's own, and one already noted because
+/// the offset had changed is the same step.
+pub fn note_steps(c: &mut Clock, found: Vec<ClockStep>) {
+    for s in found {
+        if c.set
+            .as_ref()
+            .is_some_and(|set| session::age_secs(&set.at) < 120 && is_set(set, &s))
+        {
+            continue;
+        }
+        if let Some(last) = c.steps.last_mut()
+            && last.source == "measured"
+            && (last.by_ms - s.by_ms).abs() <= OFFSET_NOISE_MS
+        {
+            // At the time it was measured: a later one would have the next
+            // measurement, whose last offset holds it, count it again.
+            let at = std::mem::take(&mut last.at);
+            *last = ClockStep { at, ..s };
+            continue;
+        }
+        c.steps.push(s);
+    }
+}
+
+fn is_set(set: &ClockSet, s: &ClockStep) -> bool {
+    s.source == "journal" && (set.after_ms - set.before_ms - s.by_ms).abs() <= OFFSET_NOISE_MS / 2
+}
+
+/// Measure the clock again and record it.
+fn record_clock(r: &Record, attempt: Option<u32>, look: &ClockLook) -> Result<Clock> {
+    let rec = session::update_attempt(&r.paths, attempt, |r| {
+        let snapshots = r.snapshots.clone();
+        if let Some(v) = &mut r.restore {
+            note_offset(&mut v.clock, &snapshots, look.offset_ms, &session::now());
+        }
+    })?;
+    Ok(rec.restore.map(|v| v.clock).unwrap_or_default())
+}
+
+/// Look at a restored guest's clock once more, for a step nobody saw.
+pub fn check_clock(r: &Record, t: &SshTarget, attempt: Option<u32>, deadline: Instant) -> Result<()> {
+    record_clock(r, attempt, &clock_look(r, t, deadline)?).map(drop)
+}
+
+/// Step the guest's clock to the host's. `date` takes whole seconds, so the
+/// guest waits by its uptime for the moment one begins on the host.
+fn set_clock(r: &Record, t: &SshTarget, before: &ClockLook, attempt: Option<u32>, deadline: Instant) -> Result<Clock> {
+    let second = (unix_ms() + 2500) / 1000;
+    let at_ns = before.uptime_ns as i64 + (second * 1000 - before.host_ms) * 1_000_000;
+    let script = format!(
+        "a={}; while read -r t x < /proc/uptime; c=${{t%.*}}${{t#*.}}; [ \"$c\" -lt \"$a\" ]; do :; done; \
+         date -s \"@$(({second} + (c - a) / 100))\" >/dev/null",
+        at_ns / 10_000_000
+    );
+    let o = run(r, t, &script, soon(deadline, 20), 4096)?;
+    if o.exit_code != 0 {
+        return Err(Error::new(
+            Status::GuestFailure,
+            "clock_not_set",
+            format!(
+                "setting the guest's clock failed ({}): {}",
+                o.exit_code,
+                o.stderr.trim()
+            ),
+        ));
+    }
+    let after = clock_look(r, t, deadline)?;
+    let rec = session::update_attempt(&r.paths, attempt, |r| {
+        r.event(format!(
+            "guest clock set, {} ms off before and {} ms after",
+            before.offset_ms, after.offset_ms
+        ));
+        if let Some(v) = &mut r.restore {
+            let set = ClockSet {
+                at: session::now(),
+                before_ms: before.offset_ms,
+                after_ms: after.offset_ms,
+            };
+            // The supervisor may have found it in the journal already.
+            if v.clock.steps.last().is_some_and(|s| is_set(&set, s)) {
+                v.clock.steps.pop();
+            }
+            v.clock.last_offset_ms = Some(after.offset_ms);
+            v.clock.last_measured_at = Some(set.at.clone());
+            v.clock.set = Some(set);
+        }
+    })?;
+    Ok(rec.restore.map(|v| v.clock).unwrap_or_default())
+}
+
 /// QEMU user networking's address for the guest, which its port forwards go
 /// to, and its gateway. run_qemu.sh leaves both at QEMU's defaults.
 const NIC_ADDRESS: &str = "10.0.2.15/24";
@@ -1152,12 +1920,11 @@ const ROUTE_CHECK: &str = "grep -Eq '^[^*[:space:]]+[[:space:]]+00000000[[:space
 /// held only for this, and never for the whole of `prepare`'s timeout.
 fn bring_up_nic(r: &Record, deadline: Instant) -> Result<Option<Nic>> {
     let mut console = Console::connect(&r.paths.serial)?;
-    let soon = |s| deadline.min(Instant::now() + Duration::from_secs(s));
-    console.login(soon(10))?;
-    match console.run(ROUTE_CHECK, soon(20))?.0 {
+    console.login(soon(deadline, 10))?;
+    match console.run(ROUTE_CHECK, soon(deadline, 20))?.0 {
         0 => Ok(None),
         1 => {
-            let (rc, out) = console.run(&nic_script(), soon(60))?;
+            let (rc, out) = console.run(&nic_script(), soon(deadline, 60))?;
             Ok(parse_nic(rc, &out))
         }
         rc => Err(Error::new(
@@ -1216,8 +1983,16 @@ fn parse_nic(rc: i32, out: &str) -> Option<Nic> {
 /// supervisor. A poweroff takes the network down before the launcher's last
 /// lines reach the journal reader, so only the port keeps them (JP24 5.3.0).
 /// Runs as a transient unit without default dependencies, so shutdown leaves
-/// it until the end. Idempotent within a boot.
-fn start_journal(r: &Record, t: &SshTarget, deadline: Instant) -> String {
+/// it until the end. Idempotent within a boot. `from` starts it after an entry
+/// instead, and on a new line: a stream cut off mid-line would swallow the
+/// first entry.
+fn start_journal(r: &Record, t: &SshTarget, from: Option<&str>, deadline: Instant) -> String {
+    let follow = "exec journalctl -b 0 -o json --no-pager -n all -f";
+    // The port opens once at a time.
+    let follow = match from {
+        Some(c) => format!("exec > $p; echo; {follow} --after-cursor='{c}'"),
+        None => format!("{follow} > $p"),
+    };
     let script = r#"p=/dev/virtio-ports/org.qengine.diag
 if [ ! -e "$p" ]; then
   for n in /sys/class/virtio-ports/*/name; do
@@ -1227,7 +2002,7 @@ fi
 if [ -e "$p" ] && command -v systemd-run >/dev/null 2>&1; then
   systemctl -q is-active qengine-journal || {
     systemctl reset-failed qengine-journal 2>/dev/null
-    systemd-run -q --unit=qengine-journal -p DefaultDependencies=no /bin/sh -c "exec journalctl -b 0 -o json --no-pager -n all -f > $p"
+    systemd-run -q --unit=qengine-journal -p DefaultDependencies=no /bin/sh -c "@FOLLOW@"
   }
   # Under TCG the unit can take a few seconds to be active (Prime 4 1.3.3).
   for i in 1 2 3 4 5 6 7 8 9 10; do
@@ -1235,9 +2010,10 @@ if [ -e "$p" ] && command -v systemd-run >/dev/null 2>&1; then
     sleep 1
   done
 fi
-echo journal=ssh"#;
+echo journal=ssh"#
+        .replace("@FOLLOW@", &follow);
     let until = (Instant::now() + Duration::from_secs(10)).min(deadline.max(Instant::now() + Duration::from_secs(3)));
-    match run(r, t, script, until, 4096) {
+    match run(r, t, &script, until, 4096) {
         Ok(o) if o.stdout.contains("journal=virtio") => "virtio".into(),
         Ok(_) => "ssh".into(),
         Err(_) => "ssh".into(),
@@ -1371,14 +2147,20 @@ impl UnitProbe {
 
 /// The probe, in POSIX sh and the tools Engine OS ships: systemctl show, then
 /// the unit's cgroup.procs under cgroup v2 or v1, then each process's
-/// executable and start time from /proc.
+/// executable and start time from /proc. It starts as few programs as it can,
+/// for the reason `look_script` gives.
 pub fn unit_probe_script(unit: &str) -> String {
-    format!(
-        r#"u={unit}
-echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+    format!("u={}\n{UNIT_PROBE}", shell_quote(unit))
+}
+
+/// The probe of the unit in $u. It leaves the processes' PIDs in $l.
+const UNIT_PROBE: &str = r#"echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
 echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
-systemctl show "$u" -p LoadState -p ActiveState -p SubState -p NRestarts -p MainPID -p ControlGroup
-cg=$(systemctl show "$u" -p ControlGroup | cut -d= -f2-)
+i=$(systemctl show "$u" -p LoadState -p ActiveState -p SubState -p NRestarts -p MainPID -p ControlGroup)
+echo "$i"
+cg=
+case "$i" in *ControlGroup=*) cg=${i#*ControlGroup=}; cg=${cg%%
+*} ;; esac
 f=
 if [ -n "$cg" ]; then
   for c in /sys/fs/cgroup$cg/cgroup.procs /sys/fs/cgroup/systemd$cg/cgroup.procs /sys/fs/cgroup/unified$cg/cgroup.procs; do
@@ -1389,21 +2171,20 @@ echo "cgroup_procs=$f"
 if [ -n "$f" ] && l=$(cat "$f" 2>/dev/null); then
   ok=1
   for p in $l; do
-    t=$(sed 's/.*) //' /proc/$p/stat 2>/dev/null)
-    s=$(echo "$t" | cut -d' ' -f20)
+    t=
+    { read -r t < /proc/$p/stat; } 2>/dev/null
+    set -- ${t##*) }
+    s=${20}
     e=$(readlink /proc/$p/exe 2>/dev/null)
     if [ -n "$s" ]; then echo "proc=$p $s $e"; fi
     # Unread and still there, or alive with no executable read (a zombie has
     # none to read): the list is incomplete.
     if [ -z "$s" ]; then [ ! -d /proc/$p ] || ok=0
-    elif [ -z "$e" ] && [ "$(echo "$t" | cut -d' ' -f1)" != Z ]; then ok=0; fi
+    elif [ -z "$e" ] && [ "$1" != Z ]; then ok=0; fi
   done
   echo "procs_complete=$ok"
 fi
-true"#,
-        unit = shell_quote(unit)
-    )
-}
+true"#;
 
 pub fn parse_unit_probe(unit: &str, text: &str) -> Result<UnitProbe> {
     let mut p = UnitProbe {
@@ -1490,6 +2271,12 @@ pub fn unit_probe(r: &Record, t: &SshTarget, unit: &str, app: &GuestApp, deadlin
         ));
     }
     let p = parse_unit_probe(unit, &out.stdout)?;
+    note_probe(r, &p, app, None);
+    Ok(p)
+}
+
+/// Note the boot and the application process a probe saw in the record.
+fn note_probe(r: &Record, p: &UnitProbe, app: &GuestApp, attempt: Option<u32>) {
     let new_boot = !r.boots.iter().any(|b| b.boot_id == p.boot_id);
     let seen = app.application.as_ref().and_then(|a| {
         p.app(a).map(|e| {
@@ -1501,6 +2288,7 @@ pub fn unit_probe(r: &Record, t: &SshTarget, unit: &str, app: &GuestApp, deadlin
                     start_ticks: e.start_ticks,
                     exe: e.exe.clone(),
                     first_seen: session::now(),
+                    inherited: inherited_process(r, &p.boot_id, e.start_ticks),
                 },
             )
         })
@@ -1511,14 +2299,359 @@ pub fn unit_probe(r: &Record, t: &SshTarget, unit: &str, app: &GuestApp, deadlin
             .any(|x| x.boot_id == s.boot_id && x.pid == s.pid && x.start_ticks == s.start_ticks)
     });
     if new_boot || new_app {
-        let _ = session::update(&r.paths, |r| {
+        let _ = session::update_attempt(&r.paths, attempt, |r| {
             r.saw_boot(&p.boot_id);
             if let Some((name, s)) = &seen {
                 r.saw_app(s, app.is_engine(), name);
             }
         });
     }
-    Ok(p)
+}
+
+/// The boot a restored guest was resumed in, for as long as its history lasts,
+/// so also once it has rebooted.
+pub fn inherited_boot(r: &Record) -> Option<&str> {
+    let b = r.restore.as_ref()?.baseline.as_ref().map(|b| b.boot_id.as_str());
+    b.filter(|b| !b.is_empty())
+        .or_else(|| r.boots.iter().find(|b| b.inherited).map(|b| b.boot_id.as_str()))
+}
+
+/// Guest uptime up to which that boot was the origin's.
+pub fn resumed_at_uptime(r: &Record) -> Option<u64> {
+    let v = r.restore.as_ref()?;
+    v.resume_uptime_ns.or(v.baseline.as_ref().map(|b| b.uptime_ns))
+}
+
+/// Whether a process was the origin's before this session's guest resumed.
+fn inherited_process(r: &Record, boot: &str, start_ticks: u64) -> bool {
+    // USER_HZ is 100 on every Linux these guests run.
+    inherited_boot(r) == Some(boot) && resumed_at_uptime(r).is_some_and(|u| start_ticks * 10_000_000 <= u)
+}
+
+// ---- the baseline ----------------------------------------------------------
+
+/// A PCM substream as /proc/asound shows it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PcmLook {
+    /// card0/pcm0p/sub0.
+    pub id: String,
+    /// RUNNING, or closed.
+    pub state: String,
+    pub owner_pid: Option<i32>,
+    pub hw_ptr: Option<u64>,
+    /// When it was last started, as printed.
+    pub trigger: String,
+}
+
+/// One look at everything a snapshot's baseline holds.
+pub struct GuestLook {
+    /// None for a family with no unit recorded.
+    pub probe: Option<UnitProbe>,
+    pub boot_id: String,
+    pub uptime_ns: u64,
+    /// Starts of the unit in this boot's journal, asked for where systemd has
+    /// no NRestarts.
+    pub starts: Option<u32>,
+    /// Every thread of the unit's processes, with its process and state letter.
+    pub threads: Vec<(i32, Thread, String)>,
+    pub pcms: Vec<PcmLook>,
+    pub cursor: String,
+    pub collector: Option<Value>,
+    wall: Option<ClockLook>,
+}
+
+impl GuestLook {
+    /// The unit's restarts, from its starts for systemd before 235.
+    pub fn n_restarts(&self) -> Option<u32> {
+        let p = self.probe.as_ref()?;
+        p.n_restarts.or(self.starts.and_then(|n| n.checked_sub(1)))
+    }
+
+    /// The state letter of a process, from its main thread.
+    pub fn state(&self, pid: i32) -> Option<&str> {
+        self.threads
+            .iter()
+            .find(|(p, t, _)| *p == pid && t.tid == pid)
+            .map(|(_, _, s)| s.as_str())
+    }
+
+    pub fn has_thread(&self, pid: i32, t: &Thread) -> bool {
+        self.threads
+            .iter()
+            .any(|(p, x, _)| *p == pid && x.tid == t.tid && x.start_ticks == t.start_ticks)
+    }
+
+    pub fn app(&self, app: &GuestApp) -> Option<&GuestProc> {
+        self.probe.as_ref()?.app(app.application.as_ref()?)
+    }
+}
+
+/// The look, as one script: the unit probe, then its threads, the PCMs and,
+/// when `full`, what a baseline alone needs. One `grep` for all the threads and
+/// one for the PCMs, since a guest under TCG takes 20 ms and more to start a
+/// program, and an idle MPC has 49 threads and a dozen or more substreams. On
+/// SC5000 5.4.0 under TCG (armv7, still loading its interface), a `cat` and a
+/// `sed` per process and a second `systemctl show` took a look past its limit.
+fn look_script(unit: Option<&str>, app: &GuestApp, full: bool) -> String {
+    let mut s = match (unit, &app.application) {
+        (Some(u), _) => format!("u={}\n", shell_quote(u)),
+        (None, Some(a)) => format!(
+            "u=; for x in {}; do [ \"$(systemctl show \"$x\" -p LoadState)\" = LoadState=loaded ] && u=$x && break; done\n\
+             [ -n \"$u\" ] || u={}\n",
+            a.units.join(" "),
+            a.units.first().map_or("", String::as_str)
+        ),
+        (None, None) => "u=\n".into(),
+    };
+    if unit.is_some() || app.application.is_some() {
+        s += "echo \"unit=$u\"\nl=\n";
+        s += UNIT_PROBE;
+        s += r#"
+f=
+for p in $l; do f="$f /proc/$p/task/*/stat"; done
+[ -z "$f" ] || grep -H '' $f 2>/dev/null
+case "$i" in *NRestarts=?*) true ;; *) false ;; esac ||
+  echo "starts=$(journalctl -b 0 _PID=1 UNIT="$u" -o cat --no-pager | grep -c '^Started ')"
+"#;
+    } else {
+        s += r#"echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
+echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
+"#;
+    }
+    s += "grep -E '^(closed|state|owner_pid|trigger_time|hw_ptr)' /proc/asound/card*/pcm*/sub*/status /dev/null 2>/dev/null\n";
+    if full {
+        if app.is_engine() {
+            s += &format!(
+                "[ ! -x {c} ] || echo \"snapshot=$({c} snapshot | tr -d '\\n')\"\n",
+                c = identity::COLLECTOR
+            );
+        }
+        s += &format!("{LAST_CURSOR}\n{WALL_CLOCK}\n");
+    }
+    s + "true"
+}
+
+pub(crate) fn parse_look(text: &str, host_ms: i64) -> Result<GuestLook> {
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+            .map(str::trim)
+    };
+    let boot_id = get("boot_id").unwrap_or("").to_string();
+    let uptime = get("uptime").and_then(uptime_ns);
+    let (false, Some(uptime_ns)) = (boot_id.is_empty(), uptime) else {
+        return Err(Error::new(
+            Status::GuestFailure,
+            "probe_unparsed",
+            format!("the look at the guest gave nothing usable: {}", text.trim()),
+        ));
+    };
+    let mut pcms: Vec<PcmLook> = Vec::new();
+    for l in text.lines().filter_map(|l| l.strip_prefix("/proc/asound/")) {
+        // card0/pcm0p/sub0/status:hw_ptr      : 21248
+        let Some((id, rest)) = l.split_once("/status:") else {
+            continue;
+        };
+        if pcms.last().is_none_or(|p| p.id != id) {
+            pcms.push(PcmLook {
+                id: id.to_string(),
+                state: "closed".into(),
+                owner_pid: None,
+                hw_ptr: None,
+                trigger: String::new(),
+            });
+        }
+        let (Some(p), Some((k, v))) = (pcms.last_mut(), rest.split_once(':')) else {
+            continue;
+        };
+        match (k.trim(), v.trim()) {
+            ("state", v) => p.state = v.to_string(),
+            ("owner_pid", v) => p.owner_pid = v.parse().ok(),
+            ("trigger_time", v) => p.trigger = v.to_string(),
+            ("hw_ptr", v) => p.hw_ptr = v.parse().ok(),
+            _ => {}
+        }
+    }
+    Ok(GuestLook {
+        probe: get("unit").map(|u| parse_unit_probe(u, text)).transpose()?,
+        boot_id,
+        uptime_ns,
+        starts: get("starts").and_then(|v| v.parse().ok()),
+        threads: text.lines().filter_map(parse_thread).collect(),
+        pcms,
+        cursor: get("cursor").unwrap_or("").to_string(),
+        collector: get("snapshot").and_then(|v| serde_json::from_str(v).ok()),
+        wall: parse_wall(text, host_ms),
+    })
+}
+
+/// `/proc/PID/task/TID/stat:` and that file's line. The name sits in parentheses and may
+/// hold spaces and parentheses itself, as MPC Sample's `<MPCSample> Har` does.
+fn parse_thread(l: &str) -> Option<(i32, Thread, String)> {
+    let (pid, rest) = l.strip_prefix("/proc/")?.split_once("/task/")?;
+    let (_, stat) = rest.split_once("/stat:")?;
+    let (open, close) = (stat.find('(')?, stat.rfind(')')?);
+    // From field 3, the state; field 22 is the start time.
+    let f: Vec<&str> = stat.get(close + 1..)?.split_whitespace().collect();
+    Some((
+        pid.parse().ok()?,
+        Thread {
+            tid: stat[..open].trim().parse().ok()?,
+            start_ticks: f.get(19)?.parse().ok()?,
+            name: stat.get(open + 1..close)?.to_string(),
+        },
+        f.first()?.to_string(),
+    ))
+}
+
+/// Look once, noting the boot and application it saw as `unit_probe` does.
+pub fn look(
+    r: &Record,
+    t: &SshTarget,
+    unit: Option<&str>,
+    app: &GuestApp,
+    attempt: Option<u32>,
+    deadline: Instant,
+) -> Result<GuestLook> {
+    let l = look_at(r, t, unit, app, false, deadline)?;
+    if let Some(p) = &l.probe {
+        note_probe(r, p, app, attempt);
+    }
+    Ok(l)
+}
+
+fn look_at(
+    r: &Record,
+    t: &SshTarget,
+    unit: Option<&str>,
+    app: &GuestApp,
+    full: bool,
+    deadline: Instant,
+) -> Result<GuestLook> {
+    let o = run(r, t, &look_script(unit, app, full), deadline, 4 << 20)?;
+    let host_ms = unix_ms();
+    if o.exit_code != 0 {
+        return Err(Error::new(
+            Status::GuestFailure,
+            "probe_failed",
+            format!("the look at the guest exited {}: {}", o.exit_code, o.stderr.trim()),
+        ));
+    }
+    parse_look(&o.stdout, host_ms)
+}
+
+/// The session's application, for whoever has the record alone.
+fn app_of(r: &Record) -> Result<GuestApp> {
+    GuestApp::of(
+        &Repo {
+            root: r.repo_root.clone(),
+        },
+        r,
+    )
+}
+
+/// What the guest is now, from two looks `gap` apart: only what was there in
+/// both, so a thread or stream on its way out holds no restored guest to it.
+/// For whoever makes a snapshot, whose own operation this does not refuse.
+pub fn take_baseline(r: &Record, gap: Duration, deadline: Instant) -> Result<Baseline> {
+    let (t, app) = (SshTarget::from_record(r)?, app_of(r)?);
+    let first = look_at(r, &t, None, &app, false, deadline)?;
+    std::thread::sleep(gap.min(deadline.saturating_duration_since(Instant::now())));
+    let second = look_at(r, &t, None, &app, true, deadline)?;
+    baseline_of(&first, &second, &app)
+}
+
+fn baseline_of(a: &GuestLook, b: &GuestLook, app: &GuestApp) -> Result<Baseline> {
+    if let Some(why) = moved(a, b.app(app), b.n_restarts(), &b.boot_id, app) {
+        return Err(Error::conflict(
+            "baseline_unsettled",
+            format!("the application changed while it was looked at: {why}"),
+        ));
+    }
+    let process = b.app(app);
+    Ok(Baseline {
+        taken_at: session::now(),
+        boot_id: b.boot_id.clone(),
+        uptime_ns: b.wall.as_ref().map_or(b.uptime_ns, |w| w.uptime_ns),
+        journal_cursor: b.cursor.clone(),
+        unit: b.probe.as_ref().map(|p| p.unit.clone()),
+        n_restarts: b.n_restarts(),
+        main_pid: b.probe.as_ref().and_then(|p| p.main_pid),
+        app: process.map(|p| BaselineApp {
+            pid: p.pid,
+            start_ticks: p.start_ticks,
+            exe: p.exe.clone(),
+            state: b.state(p.pid).unwrap_or("").to_string(),
+        }),
+        threads: b
+            .threads
+            .iter()
+            .filter(|(pid, t, _)| process.is_some_and(|p| p.pid == *pid) && a.has_thread(*pid, t))
+            .map(|(_, t, _)| t.clone())
+            .collect(),
+        pcms: b
+            .pcms
+            .iter()
+            .filter(|p| p.state == "RUNNING")
+            .filter_map(|p| {
+                let before = a.pcms.iter().find(|x| x.id == p.id && x.state == "RUNNING")?;
+                Some(Pcm {
+                    id: p.id.clone(),
+                    owner_pid: p.owner_pid,
+                    moving: before.hw_ptr != p.hw_ptr,
+                })
+            })
+            .collect(),
+        collector: b.collector.as_ref().and_then(|s| {
+            let g = &s["state"]["generation"];
+            g.is_object()
+                .then(|| json!({ "seq": g["last_seq"], "generation": g["gen"] }))
+        }),
+        wall_offset_ms: b.wall.as_ref().map(|w| w.offset_ms),
+    })
+}
+
+/// Why a look is no longer of the application as it was.
+fn moved(
+    now: &GuestLook,
+    process: Option<&GuestProc>,
+    n_restarts: Option<u32>,
+    boot: &str,
+    app: &GuestApp,
+) -> Option<String> {
+    let say = |p: Option<&GuestProc>| p.map_or("none".to_string(), |p| format!("pid {}", p.pid));
+    if now.boot_id != boot {
+        return Some("the guest rebooted".into());
+    }
+    if now.app(app) != process {
+        return Some(format!(
+            "{} is now {} and not {}",
+            app.application.as_ref().map(|a| a.name()).unwrap_or_default(),
+            say(now.app(app)),
+            say(process)
+        ));
+    }
+    (now.n_restarts() != n_restarts).then(|| {
+        let n = |v: Option<u32>| v.map_or("unknown".to_string(), |n| n.to_string());
+        format!("{} restarts, and not {}", n(now.n_restarts()), n(n_restarts))
+    })
+}
+
+pub fn process_of(a: &BaselineApp) -> GuestProc {
+    GuestProc {
+        pid: a.pid,
+        start_ticks: a.start_ticks,
+        exe: a.exe.clone(),
+    }
+}
+
+/// Look again after a snapshot: why its baseline does not hold, None when the
+/// same process still runs with the same restarts.
+pub fn baseline_moved(r: &Record, b: &Baseline, deadline: Instant) -> Result<Option<String>> {
+    let (t, app) = (SshTarget::from_record(r)?, app_of(r)?);
+    let now = look_at(r, &t, b.unit.as_deref(), &app, false, deadline)?;
+    let process = b.app.as_ref().map(process_of);
+    Ok(moved(&now, process.as_ref(), b.n_restarts, &b.boot_id, &app))
 }
 
 /// The guest's boot_id, noted in the record, where there is no unit to probe.
@@ -1782,5 +2915,209 @@ mod tests {
         for (rc, out) in [(0, "nic=route\n"), (11, "nic=none\n"), (12, "nic=failed\n"), (-1, "")] {
             assert!(parse_nic(rc, out).is_none(), "{out}");
         }
+    }
+
+    #[test]
+    fn when_to_type() {
+        let quiet = CONSOLE_QUIET;
+        assert!(may_type(b"JP24 login: ", Duration::ZERO, false));
+        assert!(!may_type(b"[    1.0] Booting", Duration::ZERO, false));
+        assert!(may_type(b"[    1.0] Booting", quiet, false));
+        // Nothing said yet: a guest still to boot, or one that said it to its
+        // origin.
+        assert!(!may_type(b"", quiet, false));
+        assert!(!may_type(b"", Duration::ZERO, true));
+        assert!(may_type(b"", quiet, true));
+    }
+
+    #[test]
+    fn console_scripts_after_a_restore() {
+        for own in [true, false] {
+            let s = end_origin_script(own);
+            // Sent on the line itself: as a file it would come second.
+            assert!(s.len() <= 2 * PIECE && !s.contains('\n'), "{}: {s}", s.len());
+            assert!(Command::new("sh").args(["-nc", &s]).status().unwrap().success(), "{s}");
+        }
+        let s = receive_key_script();
+        // As a file, so what ends it ends no login shell.
+        assert!(s.len() > 2 * PIECE && !s.contains('\n'), "{s}");
+        assert!(Command::new("sh").args(["-nc", &s]).status().unwrap().success(), "{s}");
+        for full in [true, false] {
+            for app in [
+                engine_app(),
+                GuestApp {
+                    application: None,
+                    ..engine_app()
+                },
+            ] {
+                let s = look_script(None, &app, full);
+                assert!(Command::new("sh").args(["-nc", &s]).status().unwrap().success(), "{s}");
+            }
+        }
+    }
+
+    fn engine_app() -> GuestApp {
+        GuestApp {
+            family: ENGINE_FAMILY.into(),
+            arch: "arm64".into(),
+            application: Some(application("engine", "arm64")),
+        }
+    }
+
+    const LOOK: &str = "unit=engine.service
+boot_id=b1
+uptime=81.20
+LoadState=loaded
+ActiveState=active
+SubState=running
+NRestarts=2
+MainPID=412
+proc=412 900 /bin/bash
+proc=420 950 /usr/Engine/Engine
+procs_complete=1
+/proc/412/task/412/stat:412 (bash) S 1 412 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 900 1 2
+/proc/420/task/420/stat:420 (Engine) S 1 420 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 950 1 2
+/proc/420/task/431/stat:431 (<MPCSample> Har) S 1 420 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 960 1 2
+/proc/420/task/432/stat:432 (J:I:a) b (c)) R 1 420 0 0 0 0 0 0 0 0 0 0 0 0 20 0 1 0 970 1 2
+/proc/asound/card0/pcm0p/sub0/status:state: RUNNING
+/proc/asound/card0/pcm0p/sub0/status:owner_pid   : 645
+/proc/asound/card0/pcm0p/sub0/status:trigger_time: 61.519004916
+/proc/asound/card0/pcm0p/sub0/status:hw_ptr      : 21248
+/proc/asound/card0/pcm1c/sub0/status:closed
+cursor=s=1;i=9
+snapshot={\"state\":{\"generation\":{\"gen\":\"g1\",\"last_seq\":44}}}
+";
+
+    fn look_of(change: &[(&str, &str)]) -> GuestLook {
+        let text = change.iter().fold(LOOK.to_string(), |t, (a, b)| {
+            assert!(t.contains(a), "{a}");
+            t.replace(a, b)
+        });
+        parse_look(&text, 0).unwrap()
+    }
+
+    #[test]
+    fn looks() {
+        let l = look_of(&[]);
+        assert_eq!(
+            (l.boot_id.as_str(), l.uptime_ns, l.n_restarts()),
+            ("b1", 81_200_000_000, Some(2))
+        );
+        assert_eq!(l.cursor, "s=1;i=9");
+        assert_eq!((l.state(420), l.state(431)), (Some("S"), None));
+        let names: Vec<_> = l
+            .threads
+            .iter()
+            .map(|(p, t, _)| (*p, t.tid, t.start_ticks, t.name.as_str()))
+            .collect();
+        assert_eq!(
+            names[2..],
+            [(420, 431, 960, "<MPCSample> Har"), (420, 432, 970, "J:I:a) b (c)")]
+        );
+        assert_eq!(l.pcms.len(), 2);
+        assert_eq!((l.pcms[0].state.as_str(), l.pcms[0].hw_ptr), ("RUNNING", Some(21248)));
+        assert_eq!(
+            (l.pcms[1].id.as_str(), l.pcms[1].state.as_str()),
+            ("card0/pcm1c/sub0", "closed")
+        );
+        // systemd 234 has no NRestarts, and the journal the first start too.
+        let old = look_of(&[("NRestarts=2\n", "starts=1\n")]);
+        assert_eq!(old.n_restarts(), Some(0));
+        for cut in ["", "420", "420 7", "420 7 (x", "420 7 (x) S 1", "x 7 (y) S"] {
+            assert!(parse_thread(cut).is_none(), "{cut}");
+        }
+        assert_eq!(parse_look("boot_id=b1\n", 0).err().unwrap().code, "probe_unparsed");
+    }
+
+    #[test]
+    fn baselines_hold_what_both_looks_saw() {
+        let app = engine_app();
+        let ran = [("hw_ptr      : 21248", "hw_ptr      : 21728")];
+        let b = baseline_of(&look_of(&[]), &look_of(&ran), &app).unwrap();
+        assert_eq!(
+            (b.main_pid, b.n_restarts, b.app.as_ref().unwrap().pid),
+            (Some(412), Some(2), 420)
+        );
+        assert_eq!(b.threads.iter().map(|t| t.tid).collect::<Vec<_>>(), [420, 431, 432]);
+        assert_eq!(b.pcms.len(), 1);
+        assert!(b.pcms[0].moving && b.pcms[0].owner_pid == Some(645));
+        assert_eq!(b.collector, Some(json!({ "seq": 44, "generation": "g1" })));
+        // Not one that stood still, that had only begun, or a new thread under
+        // an old one's number.
+        assert!(!baseline_of(&look_of(&[]), &look_of(&[]), &app).unwrap().pcms[0].moving);
+        let before = look_of(&[("state: RUNNING", "state: PREPARED"), ("0 970 1", "0 969 1")]);
+        let b = baseline_of(&before, &look_of(&[]), &app).unwrap();
+        assert!(b.pcms.is_empty() && b.threads.iter().all(|t| t.tid != 432));
+        for change in [
+            ("proc=420 950", "proc=420 951"),
+            ("NRestarts=2", "NRestarts=1"),
+            ("boot_id=b1", "boot_id=b0"),
+        ] {
+            let e = baseline_of(&look_of(&[change]), &look_of(&[]), &app).unwrap_err();
+            assert_eq!(e.code, "baseline_unsettled", "{change:?}");
+        }
+        // A family with no application recorded still has its streams.
+        let none = GuestApp {
+            application: None,
+            ..engine_app()
+        };
+        let b = baseline_of(&look_of(&[]), &look_of(&ran), &none).unwrap();
+        assert!(b.app.is_none() && b.threads.is_empty() && b.pcms.len() == 1);
+    }
+
+    fn step(at: &str, by_ms: i64) -> ClockStep {
+        ClockStep {
+            at: at.into(),
+            by_ms,
+            uptime_ms: Some(1),
+            source: "journal".into(),
+        }
+    }
+
+    #[test]
+    fn clock_steps_are_noted_once() {
+        let mut c = Clock::default();
+        note_offset(&mut c, &[], -40_000, "2026-12-01T00:00:00Z");
+        assert_eq!((c.offset_ms, c.steps.len()), (Some(-40_000), 0));
+        // How it is measured, and then a step nobody saw.
+        note_offset(&mut c, &[], -39_200, "2026-12-01T00:01:00Z");
+        assert!(c.steps.is_empty());
+        note_offset(&mut c, &[], 100, "2026-12-01T00:02:00Z");
+        assert_eq!(
+            (c.steps.len(), c.steps[0].by_ms, c.steps[0].source.as_str()),
+            (1, 39_300, "measured")
+        );
+        assert_eq!((c.offset_ms, c.last_offset_ms), (Some(-40_000), Some(100)));
+        // The journal's word for the same one, which is the better.
+        note_steps(&mut c, vec![step("2026-12-01T00:02:01Z", 39_450)]);
+        assert_eq!((c.steps.len(), c.steps[0].source.as_str()), (1, "journal"));
+        // The journal first, and the offset has nothing to add.
+        note_steps(&mut c, vec![step("2026-12-01T00:03:00Z", 5_000)]);
+        note_offset(&mut c, &[], 5_100, "2026-12-01T00:04:00Z");
+        assert_eq!(c.steps.len(), 2);
+        // Paused for a snapshot, the guest falls behind. It never gets ahead so.
+        let made = [SnapshotMade {
+            name: "next".into(),
+            at: "2026-12-01T00:04:30Z".into(),
+        }];
+        note_offset(&mut c, &made, -2_900, "2026-12-01T00:05:00Z");
+        assert_eq!(c.steps.len(), 2);
+        note_offset(&mut c, &made, -9_900, "2026-12-01T00:06:00Z");
+        assert_eq!((c.steps.len(), c.steps[2].by_ms), (3, -7_000));
+        // The journal shows a step only after a measurement that had it already,
+        // and the next one has nothing to add.
+        let mut late = Clock::default();
+        note_offset(&mut late, &[], -30, "2026-12-01T00:00:00Z");
+        note_steps(&mut late, vec![step("2026-12-01T00:00:01Z", 18_000)]);
+        note_offset(&mut late, &[], -20, "2026-12-01T00:00:10Z");
+        assert_eq!((late.steps.len(), late.steps[0].by_ms), (1, 18_000));
+        // One a caller asked for is not the guest's own.
+        c.set = Some(ClockSet {
+            at: session::now(),
+            before_ms: -9_900,
+            after_ms: 10,
+        });
+        note_steps(&mut c, vec![step("x", 9_905), step("x", 480)]);
+        assert_eq!((c.steps.len(), c.steps[3].by_ms), (4, 480));
     }
 }

@@ -185,6 +185,37 @@ const CASES: &[Case] = &[
         args: &[],
         env: &[("SERIAL_SOCKET", "/tmp/s.sock"), ("SERIAL_LOG", "/tmp/my log")],
     },
+    // Overlays that exist are in overlay_args.rs. Here is what needs none.
+    Case {
+        fixture: "jp22-multihead",
+        args: &[],
+        env: &[("START_PAUSED", "1")],
+    },
+    Case {
+        fixture: "drummodule-sd",
+        args: &[],
+        env: &[("START_PAUSED", ""), ("LOADVM", ""), ("LAYER_DIR", "")],
+    },
+    Case {
+        fixture: "modern-arm64",
+        args: &[],
+        env: &[("START_PAUSED", "0")],
+    },
+    Case {
+        fixture: "modern-arm64",
+        args: &[],
+        env: &[("LOADVM", "ready")],
+    },
+    Case {
+        fixture: "modern-arm64",
+        args: &[],
+        env: &[("LAYER_DIR", "layers/x")],
+    },
+    Case {
+        fixture: "modern-arm64",
+        args: &[],
+        env: &[("LAYER_DIR", "/tmp/a,b")],
+    },
     Case {
         fixture: "drummodule-sd",
         args: &[],

@@ -5,7 +5,7 @@ use crate::{Ctx, Outcome};
 use clap::{Args, Subcommand, ValueEnum};
 use qengine_core::collect::{self, CollectRequest};
 use qengine_core::error::Status;
-use qengine_core::guest::{self, SshTarget};
+use qengine_core::guest::{self, PrepareRequest, SshTarget};
 use qengine_core::health::{self, HealthRequest};
 use qengine_core::screenshot::{self, Method};
 use qengine_core::session;
@@ -26,6 +26,9 @@ pub enum AccessCmd {
         /// Use a key the guest already accepts and start nothing.
         #[arg(long, value_name = "KEY")]
         identity: Option<PathBuf>,
+        /// Set the clock of a guest resumed from a snapshot to the host's.
+        #[arg(long)]
+        set_clock: bool,
     },
     /// Report what access the guest gives now, starting nothing.
     Probe {
@@ -129,11 +132,17 @@ pub fn access(ctx: &Ctx, c: AccessCmd) -> Outcome {
             session: id,
             timeout,
             identity,
+            set_clock,
         } => Outcome {
             operation: "access.prepare",
             result: ctx.repo().and_then(|repo| {
-                guest::prepare(&repo, &id, Duration::from_secs(timeout), identity.as_deref())
-                    .map(|p| serde_json::to_value(p).expect("serializes"))
+                let req = PrepareRequest {
+                    timeout: Duration::from_secs(timeout),
+                    identity: identity.as_deref(),
+                    set_clock,
+                    attempt: None,
+                };
+                guest::prepare(&repo, &id, req).map(|p| serde_json::to_value(p).expect("serializes"))
             }),
             id: Some(id),
         },
@@ -218,6 +227,7 @@ pub fn health(ctx: &Ctx, a: HealthArgs) -> Outcome {
                     require_stable_engine: a.require_stable_engine,
                     stale_after: Duration::from_secs_f64(a.stale_after),
                     require: a.require.clone(),
+                    attempt: None,
                 },
             )
         }),

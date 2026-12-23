@@ -24,6 +24,13 @@ case "$*" in
         esac
         exit 0 ;;
 esac
+case "$*" in
+    "--version") echo "QEMU emulator version ${FAKE_QEMU_VERSION:-10.1.0} (fake-${FAKE_QEMU_VERSION:-10.1.0})"; exit 0 ;;
+    "-machine help")
+        printf 'Supported machines are:\nvirt                 QEMU ARM Virtual Machine (alias of %s)\n' "${FAKE_QEMU_MACHINE:-virt-10.1}"
+        printf 'virt-10.0            QEMU ARM Virtual Machine\n'
+        exit 0 ;;
+esac
 # A session test wants a QEMU that stays up and answers QMP.
 if [ -n "${FAKE_QEMU_SERVE:-}" ]; then
     exec python3 -I "$(dirname "$0")/fake_qmp.py" "$@"

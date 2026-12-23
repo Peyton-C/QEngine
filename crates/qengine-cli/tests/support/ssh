@@ -4,7 +4,8 @@
 Takes the arguments qengine gives ssh: -F, -o options, -i KEY, -p PORT,
 user@host, then `--` and the remote command. Sends the key's public half and
 the command as one JSON line and prints what comes back. Exits 255 as ssh does
-when it cannot connect or the key is refused.
+when it cannot connect or the key is refused. fake_guest.py also says what its
+host key is, which is held to known_hosts when StrictHostKeyChecking says so.
 """
 import json
 import socket
@@ -12,6 +13,7 @@ import sys
 
 args = sys.argv[1:]
 key = port = None
+options = {}
 i = 0
 while i < len(args):
     a = args[i]
@@ -19,6 +21,8 @@ while i < len(args):
         i += 1
         break
     if a in ("-F", "-o"):
+        name, _, value = args[i + 1].partition("=")
+        options[name] = value.strip('"')
         i += 2
         continue
     if a == "-i":
@@ -53,6 +57,12 @@ if not data.strip():
     sys.stderr.write("kex_exchange_identification: Connection closed by remote host\n")
     sys.exit(255)
 reply = json.loads(data)
+if "host_key" in reply and options.get("StrictHostKeyChecking") == "yes":
+    with open(options["UserKnownHostsFile"]) as f:
+        known = [l.split() for l in f]
+    if [options["HostKeyAlias"]] + reply["host_key"].split()[:2] not in known:
+        sys.stderr.write("Host key verification failed.\n")
+        sys.exit(255)
 if not reply.get("auth"):
     sys.stderr.write("root@127.0.0.1: Permission denied (publickey).\n")
     sys.exit(255)

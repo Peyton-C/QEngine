@@ -12,6 +12,55 @@ fn s(v: &Value) -> String {
     }
 }
 
+fn size(v: &Value) -> String {
+    v.as_u64().map_or_else(|| "-".into(), qengine_core::store::human_bytes)
+}
+
+/// Whether a layer or snapshot can be used, in a word or a problem.
+fn entry_state(e: &Value) -> String {
+    if let Some(user) = e["in_use_by"].as_str() {
+        return format!("used by {user}");
+    }
+    match e["problems"][0]["message"].as_str() {
+        Some(why) => format!("unusable: {why}"),
+        None if e["locked"] == true => "in use".into(),
+        None => "usable".into(),
+    }
+}
+
+fn entry(r: &Value) {
+    println!("name      {} of {}", s(&r["name"]), s(&r["instance"]));
+    println!("directory {}", s(&r["directory"]));
+    println!("made      {}", s(&r["created_at"]));
+    let o = &r["origin"];
+    if let Some(session) = o["session"].as_str() {
+        let from = o["snapshot"].as_str().or(o["restored_from"].as_str());
+        println!(
+            "origin    session {session}{}",
+            from.map(|n| format!(", snapshot {n}")).unwrap_or_default()
+        );
+    }
+    println!("size      {}", size(&r["size_bytes"]));
+    if let Some(ms) = r["timing"]["paused_ms"].as_u64() {
+        println!("paused    {ms} ms, copied by {}", s(&r["timing"]["copy_method"]));
+    }
+    if let Some(why) = r["baseline_problem"].as_str() {
+        println!("baseline  none: {why}");
+    }
+    if let Some(c) = r["copy"].as_object() {
+        println!(
+            "a restore needs {} of {} free ({})",
+            size(&c["needed_bytes"]),
+            size(&c["available_bytes"]),
+            s(&c["method"])
+        );
+    }
+    println!("state     {}", entry_state(r));
+    for p in r["problems"].as_array().into_iter().flatten().skip(1) {
+        println!("          {}", s(&p["message"]));
+    }
+}
+
 fn sourced(v: &Value) -> String {
     format!("{} ({})", s(&v["value"]), s(&v["source"]))
 }
@@ -259,8 +308,38 @@ pub fn print(env: &Envelope) {
             }
         }
         "session.prune" => println!(
-            "lost {}, removed {}, expired reservations {}",
-            r["lost"], r["removed"], r["expired_reservations"]
+            "lost {}, removed {}, expired reservations {}, copies left behind {}",
+            r["lost"], r["removed"], r["expired_reservations"], r["removed_copies"]
+        ),
+        "layer.list" => {
+            for l in r["layers"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<24} {:<20} {:>10}  {}",
+                    s(&l["instance"]),
+                    s(&l["name"]),
+                    size(&l["size_bytes"]),
+                    entry_state(l)
+                );
+            }
+        }
+        "snapshot.list" => {
+            for l in r["snapshots"].as_array().into_iter().flatten() {
+                println!(
+                    "{:<24} {:<20} {:>10}  {}  {}",
+                    s(&l["instance"]),
+                    s(&l["name"]),
+                    size(&l["size_bytes"]),
+                    s(&l["created_at"]),
+                    entry_state(l)
+                );
+            }
+        }
+        "layer.inspect" | "snapshot.inspect" | "snapshot.create" => entry(r),
+        "layer.remove" | "snapshot.remove" => println!(
+            "removed   {} of {}, {} freed",
+            s(&r["name"]),
+            s(&r["instance"]),
+            size(&r["freed_bytes"])
         ),
         "session.supervise" | "build.supervise" => {}
         "build.start" => println!("{}", s(&r["id"])),
@@ -275,6 +354,10 @@ pub fn print(env: &Envelope) {
                 }
             );
             plan(r);
+            let d = &r["dependents"];
+            for n in ["layers", "snapshots"].iter().flat_map(|k| d[k].as_array()).flatten() {
+                println!("depends   {}", s(n));
+            }
         }
         "build.inspect" | "build.wait" | "build.cancel" => build(r),
         "build.list" => {
@@ -458,6 +541,12 @@ fn instance(r: &Value) {
             }
         );
     }
+    for o in l["overlays"].as_array().into_iter().flatten() {
+        println!("overlay   {} from {}", s(&o["role"]), s(&o["path"]));
+    }
+    if let Some(tag) = l["loadvm"].as_str() {
+        println!("resumes   {tag}");
+    }
     println!("root      UUID={}", s(&l["root_uuid"]));
     for li in l["listeners"].as_array().into_iter().flatten() {
         let addr = match li["address"].as_str() {
@@ -484,6 +573,12 @@ fn instance(r: &Value) {
         a["card"].as_str().unwrap_or("none"),
         s(&a["backend"]["value"])
     );
+    let sup = &r["snapshot_support"];
+    println!("layers    {}", s(&sup["layers"]));
+    println!("snapshots {}", s(&sup["snapshots"]));
+    for n in ["reasons", "notes"].iter().flat_map(|k| sup[k].as_array()).flatten() {
+        println!("          {}", s(&n["message"]));
+    }
     for o in l["overrides"].as_array().into_iter().flatten() {
         println!(
             "override  {}={} from the {}",
@@ -519,6 +614,37 @@ fn session(r: &Value) {
         s(&m["accel_planned"]),
         r["accel_actual"].as_str().unwrap_or("not yet")
     );
+    let d = &r["disks"];
+    if let Some(layer) = d["layer"].as_str() {
+        let made = if d["layer_created"] == true { ", made by it" } else { "" };
+        println!("layer     {layer}{made}");
+    }
+    if let Some(v) = r["restore"].as_object() {
+        println!(
+            "restored  from {} of session {}, {}",
+            v.get("snapshot").map(s).unwrap_or_default(),
+            v.get("origin_session").map(s).unwrap_or_default(),
+            v.get("phase").map(s).unwrap_or_default()
+        );
+        for a in v.get("attempts").and_then(Value::as_array).into_iter().flatten() {
+            println!(
+                "attempt   {} {}{}",
+                s(&a["number"]),
+                s(&a["result"]),
+                a["reason"]["message"]
+                    .as_str()
+                    .map(|m| format!(", {}: {m}", s(&a["reason"]["code"])))
+                    .unwrap_or_default()
+            );
+        }
+    }
+    if let Some(o) = r["operation"].as_object() {
+        println!(
+            "snapshot  {} is being made, {}",
+            o.get("name").map(s).unwrap_or_default(),
+            o.get("phase").map(s).unwrap_or_default()
+        );
+    }
     if let Some(l) = r["lease"].as_object() {
         println!(
             "lease     {} s, until {}",

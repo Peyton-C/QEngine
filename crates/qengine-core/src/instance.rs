@@ -7,8 +7,9 @@
 use crate::envfile::{EnvFile, SyntaxError};
 use crate::error::{Error, Result};
 use crate::host::Host;
-use crate::launch::{self, LaunchPlan, LaunchRequest, Note, Source, Sourced};
+use crate::launch::{self, LaunchPlan, LaunchRequest, Note, SnapshotSupport, Source, Sourced};
 use crate::registry::{Family, Product, Registry};
+use crate::store;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
@@ -125,12 +126,20 @@ pub struct InstanceReport {
     pub config: Vec<KeyReport>,
     pub duplicate_keys: Vec<String>,
     pub launch: LaunchPlan,
+    /// For the launch above: another display or accelerator can change it.
+    pub snapshot_support: SnapshotSupport,
     pub warnings: Vec<Note>,
     pub problems: Vec<Note>,
 }
 
-/// Launch problems that are about this host rather than the instance.
-const HOST_PROBLEMS: &[&str] = &["qemu_not_found", "qemu_not_executable", "dumpe2fs_missing"];
+/// Launch problems that are about this host, or about the overlays this launch
+/// asks for, rather than the instance.
+const HOST_PROBLEMS: &[&str] = &[
+    "qemu_not_found",
+    "qemu_not_executable",
+    "dumpe2fs_missing",
+    "overlay_missing",
+];
 const INCOMPLETE_PROBLEMS: &[&str] = &[
     "build_unfinished",
     "image_missing",
@@ -391,6 +400,7 @@ pub fn inspect(
         build,
         config,
         duplicate_keys,
+        snapshot_support: launch::snapshot_support(&plan, code.as_deref()),
         launch: plan,
         warnings,
         problems,
@@ -501,7 +511,7 @@ pub fn list(
 /// link is refused: following it would delete what it points at, and removing
 /// it alone is better done by hand. Build records and finished sessions that
 /// name the instance are left to their own prune.
-pub fn remove(repo: &Repo, name: &str) -> Result<Value> {
+pub fn remove(repo: &Repo, name: &str, remove_dependents: bool) -> Result<Value> {
     let dir = repo.instance_dir(name)?;
     let meta = match std::fs::symlink_metadata(&dir) {
         Ok(m) => m,
@@ -539,7 +549,7 @@ pub fn remove(repo: &Repo, name: &str) -> Result<Value> {
             ),
         ));
     }
-    let lock = crate::session::InstanceLock::acquire(&dir).map_err(|e| {
+    let lock = crate::session::InstanceLock::acquire(&dir, crate::restore::LockMode::Exclusive).map_err(|e| {
         if e.code != "instance_busy" {
             return e;
         }
@@ -570,6 +580,10 @@ pub fn remove(repo: &Repo, name: &str) -> Result<Value> {
         )
         .with_details(json!({ "mounts": mounts })));
     }
+    let dependents = store::dependents(repo, name, None)?;
+    if !remove_dependents {
+        dependents.refuse(name, "pass --remove-dependents to delete them with it")?;
+    }
     let aside = repo
         .instances_dir()
         .join(format!(".{name}.removing.{}", crate::session::new_id()?));
@@ -584,10 +598,16 @@ pub fn remove(repo: &Repo, name: &str) -> Result<Value> {
         )
         .with_details(json!({ "mounts": late })));
     }
+    // The instance goes first: layers without one are clutter `layer remove`
+    // still takes, while an instance that lost its layers and then could not
+    // be removed has lost them for nothing. Nobody is on one, since that takes
+    // the instance's lock.
     let removed = std::fs::remove_dir_all(&aside);
+    let gone = dependents.remove(repo, name);
     drop(lock);
     removed.map_err(|e| Error::io("removing", &aside, e))?;
-    Ok(json!({ "instance": name, "removed": dir }))
+    gone?;
+    Ok(json!({ "instance": name, "removed": dir, "dependents": dependents }))
 }
 
 /// Mount points at or below `dir`, from /proc/self/mountinfo. On Linux a

@@ -26,6 +26,12 @@
 #   SERIAL_SOCKET  unix socket for the serial console, replacing SERIAL, with
 #                  SERIAL_LOG as a file that records everything it carries
 #   SNAPSHOT=1     write nothing back to the disks; QEMU keeps changes in $TMPDIR
+#   LAYER_DIR      directory of qcow2 overlays to attach in place of the raw images:
+#                  rootfs.qcow2, data.qcow2, and sd.qcow2 for a guest with an SD card.
+#                  The images are then only read, as the overlays' backing files.
+#                  ROOTFS_IMG still names the raw one, whose root UUID is read
+#   LOADVM         tag of the VM state in those overlays to resume, for -loadvm
+#   START_PAUSED=1 leave the CPUs stopped until a monitor says cont
 #   DIAG_LOG       file QEMU appends whatever the guest writes to the virtio-serial
 #                  port org.qengine.diag. It needs no network, so a guest log sent
 #                  there survives the shutdown that takes the network down first
@@ -166,6 +172,42 @@ fi
 if [ "${SNAPSHOT:-}" = 1 ]; then
     SESSION_ARGS="$SESSION_ARGS -snapshot"
 fi
+LAYER_DIR="${LAYER_DIR:-}"
+if [ -n "$LAYER_DIR" ]; then
+    _option_path LAYER_DIR "$LAYER_DIR"
+    # Under -snapshot the overlays would be left as they are, and a layer whose
+    # writes vanish is never what was meant.
+    if [ "${SNAPSHOT:-}" = 1 ]; then
+        echo "ERROR: LAYER_DIR and SNAPSHOT=1 exclude each other: one keeps what the guest writes, the other drops it." >&2
+        exit 1
+    fi
+    # All or none: a layer's disk beside another's raw image would be two moments
+    # of one device, and the raw one would be written.
+    for _role in rootfs data ${SD_IMG:+sd}; do
+        _overlay="$LAYER_DIR/$_role.qcow2"
+        if [ ! -f "$_overlay" ] || [ ! -s "$_overlay" ]; then
+            echo "ERROR: LAYER_DIR has no overlay for the $_role disk, or an empty one: $_overlay" >&2
+            exit 1
+        fi
+    done
+fi
+if [ -n "${LOADVM:-}" ]; then
+    if ! [[ "$LOADVM" =~ ^[A-Za-z0-9._-]{1,64}$ ]]; then
+        echo "ERROR: LOADVM must be 1 to 64 letters, digits, '.', '_' or '-', got '$LOADVM'." >&2
+        exit 1
+    fi
+    # Raw images cannot hold VM state, so QEMU would only fail later.
+    if [ -z "$LAYER_DIR" ]; then
+        echo "ERROR: LOADVM needs LAYER_DIR; only an overlay holds a VM's state." >&2
+        exit 1
+    fi
+    SESSION_ARGS="$SESSION_ARGS -loadvm $LOADVM"
+fi
+case "${START_PAUSED:-}" in
+    '') ;;
+    1) SESSION_ARGS="$SESSION_ARGS -S" ;;
+    *) echo "ERROR: START_PAUSED must be 1 or unset, got '$START_PAUSED'." >&2; exit 1 ;;
+esac
 if [ -n "${DIAG_LOG:-}" ]; then
     _option_path DIAG_LOG "$DIAG_LOG"
     SESSION_ARGS="$SESSION_ARGS -device virtio-serial-device -chardev file,id=diag,path=$DIAG_LOG,append=on"
@@ -207,12 +249,24 @@ case "$(uname -s):$(uname -m)" in
     *)                     ACCEL="${ACCEL:-tcg}"; CPU="${CPU:-$ARCH_CPU_DEFAULT}" ;;
 esac
 
+# The -drive option for one disk: its raw image, or its overlay in LAYER_DIR.
+# discard=unmap because delvm frees a VM state's clusters by discarding them, and
+# without it the overlay keeps their space for good.
+#   $1 = role, the overlay's name   $2 = drive id   $3 = raw image
+_drive() {
+    if [ -n "$LAYER_DIR" ]; then
+        printf 'if=none,file=%s/%s.qcow2,format=qcow2,discard=unmap,id=%s' "$LAYER_DIR" "$1" "$2"
+    else
+        printf 'if=none,file=%s,format=raw,id=%s' "$3" "$2"
+    fi
+}
+
 # A third drive, for a family whose registry row in new_instance.sh names one: the
 # drum module's internal SD card. Its order among the virtio drives does not matter,
 # the guest finds every disk by UUID.
 SD_ARGS=""
 if [ -n "${SD_IMG:-}" ]; then
-    SD_ARGS="-drive if=none,file=$SD_IMG,format=raw,id=sd -device virtio-blk-device,drive=sd"
+    SD_ARGS="-drive $(_drive sd sd "$SD_IMG") -device virtio-blk-device,drive=sd"
 fi
 
 # Qt VNC in the legacy firmware is separate from QEMU's console framebuffer.
@@ -255,9 +309,9 @@ exec "$QEMU_BIN" \
   $AUDIO_ARGS \
   -kernel "$KERNEL_IMG" \
   -initrd "$INITRD_IMG" \
-  -drive if=none,file="$ROOTFS_IMG",format=raw,id=hd \
+  -drive "$(_drive rootfs hd "$ROOTFS_IMG")" \
   -device virtio-blk-device,drive=hd \
-  -drive if=none,file="$DATA_IMG",format=raw,id=data \
+  -drive "$(_drive data data "$DATA_IMG")" \
   -device virtio-blk-device,drive=data \
   $SD_ARGS \
   -netdev "$NETDEV" -device "$NET_DEV",netdev=net0 \

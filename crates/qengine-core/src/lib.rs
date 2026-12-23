@@ -3,6 +3,7 @@
 
 pub mod build;
 pub mod collect;
+pub mod compat_record;
 pub mod envelope;
 pub mod envfile;
 pub mod error;
@@ -18,7 +19,10 @@ pub mod process;
 pub mod profile;
 pub mod qmp;
 pub mod registry;
+pub mod restore;
 pub mod screenshot;
 pub mod session;
+pub mod snapshot;
+pub mod store;
 
 pub use error::{Error, Result, Status};

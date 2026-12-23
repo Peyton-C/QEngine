@@ -231,6 +231,12 @@ pub fn report(file: &EnvFile, origin: Origin) -> Value {
     });
     if origin == Origin::Plan {
         v["rebuilds_rootfs"] = json!(file.get("KEEP_ROOTFS") != Some("1"));
+        // Layers and snapshots over the instance's images, which a build that
+        // replaces one would leave useless.
+        v["dependents"] = json!({
+            "layers": words(file.get("DEPENDENT_LAYERS")),
+            "snapshots": words(file.get("DEPENDENT_SNAPSHOTS")),
+        });
     }
     if !profiled_record {
         v["target"] = json!({ "qt": null, "engine_release": null, "note": "not recorded before profiles" });
@@ -250,7 +256,7 @@ pub fn rejection(file: &EnvFile) -> Option<Error> {
         | "overlay_unsupported"
         | "settings_unsupported"
         | "preload_owner_unsupported" => Status::Unsupported,
-        "rebuild_required" => Status::Conflict,
+        "rebuild_required" | "dependents_exist" | "dependents_unreadable" => Status::Conflict,
         _ => Status::InvalidRequest,
     };
     Some(Error::new(status, &code, message).with_details(json!({ "plan": report(file, Origin::Plan) })))

@@ -258,15 +258,28 @@ build_publish_file() {
 # Python exits, for as long as the descriptor is open here or in a child.
 _build_flock() {
     python3 -I -c '
-import fcntl, os, sys
+import fcntl, os, sys, time
 fd = int(sys.argv[1])
-a, b = os.fstat(fd), os.stat(sys.argv[2])
-if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
-    sys.exit(2)
-try:
-    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except OSError:
-    sys.exit(1)
+def check():
+    try:
+        a, b = os.fstat(fd), os.stat(sys.argv[2])
+    except OSError:
+        sys.exit(2)
+    if (a.st_dev, a.st_ino) != (b.st_dev, b.st_ino):
+        sys.exit(2)
+check()
+# Whoever asks whether a lock is held takes it for a moment to find out.
+until = time.monotonic() + 0.3
+while True:
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        break
+    except OSError:
+        if time.monotonic() >= until:
+            sys.exit(1)
+        time.sleep(0.02)
+# The instance may have been removed, lock file and all, by whoever held it.
+check()
 ' "$1" "$2"
 }
 

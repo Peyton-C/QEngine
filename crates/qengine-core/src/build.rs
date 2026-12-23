@@ -23,7 +23,9 @@ use crate::error::{Error, Result, Status};
 use crate::instance::{self, Repo};
 use crate::process::{self, ProcId};
 use crate::profile;
+use crate::restore::LockMode;
 use crate::session::{self, InstanceLock};
+use crate::store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fs::{self, OpenOptions};
@@ -98,6 +100,10 @@ pub struct BuildRequest {
     pub preload_owner: Option<String>,
     pub binwalk: bool,
     pub force: bool,
+    /// --remove-dependents: delete layers and snapshots over an image the build
+    /// replaces.
+    #[serde(default)]
+    pub remove_dependents: bool,
 }
 
 impl BuildRequest {
@@ -145,6 +151,9 @@ impl BuildRequest {
         }
         if self.force {
             a.push("--force".into());
+        }
+        if self.remove_dependents {
+            a.push("--remove-dependents".into());
         }
         a
     }
@@ -529,13 +538,38 @@ pub fn plan(repo: &Repo, instance: &str, request: BuildRequest) -> Result<Value>
     Ok(v)
 }
 
+/// Whether a build of this instance makes an image anew: the rootfs, or a
+/// writable disk somebody deleted. new_instance.sh decides the same under the
+/// instance's lock and refuses for itself; asked here first, so the caller
+/// learns at once and not from a failed build.
+fn replaces_a_disk(dir: &Path, force: bool) -> bool {
+    let env = fs::read_to_string(dir.join("instance.env")).ok();
+    let env = env.and_then(|t| EnvFile::parse(&t).ok());
+    let gone = |key: &str| {
+        env.as_ref()
+            .and_then(|e| e.get(key))
+            .is_some_and(|p| !p.is_empty() && !Path::new(p).exists())
+    };
+    force
+        || !dir.join("rootfs.img").exists()
+        || !dir.join(".rootfs.complete").exists()
+        || gone("DATA_IMG")
+        || gone("SD_IMG")
+}
+
 pub fn start(req: StartRequest) -> Result<Record> {
     let (request, script) = prepare(req.repo, req.instance, req.request)?;
 
     let instance_dir = req.repo.instances_dir().join(req.instance);
+    if !request.remove_dependents && replaces_a_disk(&instance_dir, request.force) {
+        store::dependents(req.repo, req.instance, None)?.refuse(
+            req.instance,
+            "the build would replace an image under them; pass --remove-dependents to delete them",
+        )?;
+    }
     let created = !instance_dir.exists();
     fs::create_dir_all(&instance_dir).map_err(|e| Error::io("creating", &instance_dir, e))?;
-    let lock = InstanceLock::acquire(&instance_dir).map_err(|e| {
+    let lock = InstanceLock::acquire(&instance_dir, LockMode::Exclusive).map_err(|e| {
         if e.code != "instance_busy" {
             return e;
         }
@@ -773,7 +807,7 @@ fn remove_empty_instance(r: &Record, lock_held: bool) {
     let _lock = if lock_held {
         None
     } else {
-        match InstanceLock::acquire(&r.instance_dir) {
+        match InstanceLock::acquire(&r.instance_dir, LockMode::Exclusive) {
             Ok(l) => Some(l),
             Err(_) => return,
         }
@@ -1039,6 +1073,18 @@ pub struct CancelReport {
     pub elapsed_ms: u128,
 }
 
+/// Wait for an ended build's supervisor to exit. finish() publishes the outcome
+/// first, then removes the workspace and an instance directory the build made
+/// and left empty, and the instance's lock goes only with the process. Whoever
+/// sees the outcome would otherwise find the instance busy, or still there, for
+/// as long as that takes: 6 ms for one directory fsync on Docker's overlayfs,
+/// more for a workspace. False when the supervisor outlives the wait.
+fn released(r: &Record, deadline: Instant) -> bool {
+    r.supervisor
+        .as_ref()
+        .is_none_or(|sup| session::wait_gone(sup, deadline.max(Instant::now() + Duration::from_secs(2))))
+}
+
 /// Cancel a build. new_instance.sh gets SIGTERM and clears up after itself;
 /// the supervisor then checks with cancel_build.sh. If neither is alive, this
 /// does what they would have. Waits up to `timeout` for the build to end.
@@ -1047,6 +1093,9 @@ pub fn cancel(repo: &Repo, id: &str, timeout: Duration) -> Result<(Record, Cance
     let mut steps = Vec::new();
     let r = find(repo, id)?;
     if effective_state(&r).terminal() && r.state.terminal() {
+        if !released(&r, started + timeout) {
+            steps.push("its supervisor is still releasing the instance".into());
+        }
         return Ok((
             r,
             CancelReport {
@@ -1075,6 +1124,9 @@ pub fn cancel(repo: &Repo, id: &str, timeout: Duration) -> Result<(Record, Cance
         let r = find(repo, id)?;
         if r.state.terminal() {
             steps.push(format!("build ended {:?}", r.state));
+            if !released(&r, deadline) {
+                steps.push("its supervisor is still releasing the instance".into());
+            }
             return Ok((
                 r,
                 CancelReport {
@@ -1120,10 +1172,16 @@ pub fn wait(repo: &Repo, id: &str, timeout: Duration) -> Result<Record> {
         let r = find(repo, id)?;
         let eff = effective_state(&r);
         if eff.terminal() {
+            let released = released(&r, started + timeout);
             let failure = r.failure.clone();
             let msg = |default: &str| failure.as_ref().map(|f| f.message.clone()).unwrap_or(default.into());
             return match eff {
-                BuildState::Succeeded => Ok(r),
+                BuildState::Succeeded if released => Ok(r),
+                BuildState::Succeeded => Err(Error::timeout(
+                    "wait_timeout",
+                    format!("build {id} succeeded and its supervisor is still releasing the instance"),
+                )
+                .with_details(json!({ "state": eff }))),
                 BuildState::Cancelled => Err(Error::new(
                     Status::Cancelled,
                     "build_cancelled",
@@ -1276,7 +1334,9 @@ pub fn prune(repo: &Repo, remove: bool) -> Result<Value> {
                 lost.push(r.id.clone());
             }
         }
-        if !remove || !r.state.terminal() {
+        // One whose supervisor lives has published its outcome and is still
+        // clearing up after it.
+        if !remove || !r.state.terminal() || r.supervisor.as_ref().is_some_and(process::alive) {
             continue;
         }
         if !r.cleanup_ok() {

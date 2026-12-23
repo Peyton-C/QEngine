@@ -822,6 +822,138 @@ fn a_refused_build_fails_before_anything_is_built() {
     assert_eq!(after, before);
 }
 
+/// The real new_instance.sh, by hand and through the CLI: what would replace an
+/// image under a layer or a snapshot is refused before anything is extracted.
+#[test]
+fn a_rebuild_under_layers_is_refused() {
+    let p = P::new();
+    let dir = p.instance("dep", "6.7.2", DESKTOP);
+    let build = p.root().join("build");
+    for d in ["layers/dep/work", "layers/dep/.gone-x-old", "snapshots/dep/ready"] {
+        fs::create_dir_all(build.join(d)).unwrap();
+    }
+    let by_hand = |args: &[&str]| {
+        let out = Command::new(p.root().join("scripts/build_scripts/new_instance.sh"))
+            .args(["--name", "dep", "--firmware"])
+            .arg(p.root().join("fw.img"))
+            .args(args)
+            .env_clear()
+            .envs(p.s.root.base_env())
+            .output()
+            .unwrap();
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
+    };
+    let before = common::snapshot(&dir);
+    let same = || {
+        let mut now = common::snapshot(&dir);
+        now.remove(&dir.join(".run.lock"));
+        assert_eq!(now, before, "a refused build changed the instance");
+        assert!(build.join("layers/dep/work").exists() && build.join("snapshots/dep/ready").exists());
+    };
+    let (ok, said) = by_hand(&["--force"]);
+    assert!(!ok);
+    assert!(
+        said.contains("dep has layers (work) and snapshots (ready)") && said.contains("--remove-dependents"),
+        "{said}"
+    );
+    same();
+    // One that cannot be listed may hold any number. Root can list it.
+    let locked_up = build.join("layers/dep");
+    let mode = |m| fs::set_permissions(&locked_up, std::os::unix::fs::PermissionsExt::from_mode(m)).unwrap();
+    mode(0o300);
+    if fs::read_dir(&locked_up).is_err() {
+        let (ok, said) = by_hand(&["--force", "--remove-dependents"]);
+        assert!(!ok && said.contains("cannot be listed"), "{said}");
+        mode(0o700);
+        same();
+    }
+    mode(0o700);
+    let fw = p.root().join("fw.img").display().to_string();
+    let (code, v) = p.q(&["build", "dep", "--firmware", &fw, "--force"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (4, Some("dependents_exist")),
+        "{v}"
+    );
+    assert_eq!(v["error"]["details"]["layers"], serde_json::json!(["work"]));
+    assert_eq!(v["error"]["details"]["snapshots"], serde_json::json!(["ready"]));
+    same();
+
+    // The plan names them, whether or not the build would take them. A build
+    // that keeps every image may go on, one that makes a disk may not.
+    let (code, v) = p.plan("dep", &[]);
+    assert_eq!(v["result"]["dependents"]["layers"], serde_json::json!(["work"]), "{v}");
+    assert_eq!((code, &v["result"]["rebuilds_rootfs"]), (0, &Value::Bool(false)), "{v}");
+    fs::remove_file(dir.join("data_disk.img")).unwrap();
+    let (ok, said) = by_hand(&[]);
+    assert!(!ok && said.contains("--remove-dependents"), "{said}");
+    let (code, v) = p.q(&["build", "dep", "--firmware", &fw]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (4, Some("dependents_exist")),
+        "{v}"
+    );
+}
+
+/// new_instance.sh's own commit takes the dependents with the image under them,
+/// and only then. A session on one of them keeps every build out before that.
+#[test]
+fn a_commit_takes_the_dependents_along() {
+    use std::os::fd::AsRawFd;
+    let p = P::new();
+    let dir = p.instance("dep", "6.7.2", DESKTOP);
+    let build = p.root().join("build");
+    let fw = p.root().join("fw.img").display().to_string();
+    for d in ["layers/dep/work", "layers/other/work", "snapshots/dep/ready"] {
+        fs::create_dir_all(build.join(d)).unwrap();
+        fs::write(build.join(d).join("f"), "x").unwrap();
+    }
+    let lock = fs::File::create(dir.join(".run.lock")).unwrap();
+    // SAFETY: flock on an open descriptor, shared as a session on a layer has it.
+    assert_eq!(unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_SH) }, 0);
+    let args = ["dep", "--firmware", &fw, "--force", "--remove-dependents"];
+    let (code, v) = p.q(&[&["build"], &args[..]].concat());
+    assert_eq!((code, v["error"]["code"].as_str()), (4, Some("instance_busy")), "{v}");
+    let out = Command::new(p.root().join("scripts/build_scripts/new_instance.sh"))
+        .arg("--name")
+        .args(args)
+        .env_clear()
+        .envs(p.s.root.base_env())
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "a build ran beside a session");
+    drop(lock);
+    assert!(build.join("layers/dep/work/f").exists() && build.join("snapshots/dep/ready/f").exists());
+
+    let commit = |new_data: &str| {
+        let out = Command::new("/bin/bash")
+            .args(["-euc", "eval \"$(sed -n '/^DEPENDENTS_GONE=()/,/^}/p; /^for _d in ..DEPENDENTS_GONE/,/^done/p' \"$1\" | sed 's/^for _d in ..DEPENDENTS_GONE/commit_disks; &/')\"", "sh"])
+            .arg(repo().join("scripts/build_scripts/new_instance.sh"))
+            .env("REPO_ROOT", p.root())
+            .env("NAME", "dep")
+            .env("QENGINE_BUILD_ID", "b1")
+            .env("INSTANCE_DIR", &dir)
+            .env("DATA_IMG", dir.join("data_disk.img"))
+            .envs([("BUILT_ROOTFS", ""), ("NEW_SD", ""), ("NEW_DATA", new_data)])
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    commit("");
+    assert!(
+        build.join("layers/dep/work/f").exists(),
+        "a build that kept every image"
+    );
+    let new = p.root().join("new.img");
+    fs::write(&new, "new").unwrap();
+    commit(new.to_str().unwrap());
+    assert_eq!(fs::read(dir.join("data_disk.img")).unwrap(), b"new");
+    for d in ["layers/dep", "snapshots/dep"] {
+        assert_eq!(fs::read_dir(build.join(d)).unwrap().count(), 0, "{d}");
+    }
+    assert!(build.join("layers/other/work/f").exists(), "another instance's");
+}
+
 #[test]
 fn the_overlay_is_checked_and_recorded() {
     let p = P::new();

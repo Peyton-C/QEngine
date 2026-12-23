@@ -7,6 +7,7 @@
 mod build_cmd;
 mod guest_cmd;
 mod human;
+mod layer_cmd;
 mod session_cmd;
 
 use clap::{Args, Parser, Subcommand};
@@ -60,6 +61,13 @@ enum Command {
     /// Sessions on this host.
     #[command(subcommand)]
     Session(session_cmd::SessionCmd),
+    /// Layers: named, kept overlays a session writes to in place of its
+    /// instance's images.
+    #[command(subcommand)]
+    Layer(layer_cmd::LayerCmd),
+    /// Snapshots: a session's disks and memory, for `start --from`.
+    #[command(subcommand)]
+    Snapshot(layer_cmd::SnapshotCmd),
     /// Guest access: SSH through the session's private forward.
     #[command(subcommand)]
     Access(guest_cmd::AccessCmd),
@@ -110,6 +118,10 @@ enum InstanceCmd {
     Remove {
         /// The instance under build/instances.
         name: String,
+        /// Delete its layers and snapshots with it. Without it an instance that
+        /// has any is refused.
+        #[arg(long)]
+        remove_dependents: bool,
     },
 }
 
@@ -215,7 +227,9 @@ pub fn launch_request(repo: &Repo, launch: &LaunchArgs, env: &EnvArgs) -> Launch
         } else {
             None
         },
+        ask_instance_qemu: false,
         session_env: BTreeMap::new(),
+        ports: Default::default(),
     }
 }
 
@@ -296,10 +310,13 @@ fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
                 Ok(json!({ "instances_dir": repo.instances_dir(), "instances": entries, "warnings": notes }))
             }),
         },
-        Command::Instance(InstanceCmd::Remove { name }) => Outcome {
+        Command::Instance(InstanceCmd::Remove {
+            name,
+            remove_dependents,
+        }) => Outcome {
             operation: "instance.remove",
             id: Some(name.clone()),
-            result: ctx.repo().and_then(|repo| instance::remove(&repo, &name)),
+            result: ctx.repo().and_then(|repo| instance::remove(&repo, &name, remove_dependents)),
         },
         Command::Instance(InstanceCmd::Inspect(a)) | Command::Inspect(a) => Outcome {
             operation: "instance.inspect",
@@ -311,6 +328,8 @@ fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
         Command::Stop(a) => session_cmd::stop(ctx, a),
         Command::Wait(a) => session_cmd::wait(ctx, a),
         Command::Session(c) => session_cmd::session(ctx, c),
+        Command::Layer(c) => layer_cmd::layer(ctx, c),
+        Command::Snapshot(c) => layer_cmd::snapshot(ctx, c),
         Command::Supervise(a) => session_cmd::supervise(ctx, a),
         Command::Access(c) => guest_cmd::access(ctx, c),
         Command::Exec(a) => guest_cmd::exec(ctx, a, json),

@@ -10,6 +10,7 @@
 #
 # Usage: new_instance.sh --name <name> --firmware <image>
 #                        [--device <engine|mpc>] [--size <bytes>] [--force]
+#                        [--remove-dependents]
 #   --name      instance name, e.g. rmz2-5.0.4 or mpc-3.9.1
 #   --device    which device family the firmware is for. Optional: when omitted it
 #               is identified from the firmware itself, which costs one extra
@@ -68,6 +69,9 @@
 #               builds a broken SYSTEM ONE 5.2.0 rootfs. Applies to this run
 #               only, as it changes how the rootfs is found, not what it is.
 #   --force     rebuild the rootfs even if this instance already has one
+#   --remove-dependents  delete the instance's layers and snapshots when this
+#               build replaces an image under them, as the new one goes in.
+#               Without it such a build is refused.
 #
 # The kernel and initrd are deliberately *not* per-instance: they are generic
 # distro kernels, identical for every instance of the same architecture. This script
@@ -114,6 +118,7 @@ DEVICE=""
 FIRMWARE=""
 SIZE=""
 FORCE=0
+REMOVE_DEPENDENTS=0
 PRODUCT_CODE_ARG=""
 MONTERO_ARG=""
 PROFILE_ARG=""
@@ -146,6 +151,7 @@ while [ $# -gt 0 ]; do
         --dry-run) DRY_RUN=1; shift ;;
         --binwalk) BINWALK=1; shift ;;
         --force) FORCE=1; shift ;;
+        --remove-dependents) REMOVE_DEPENDENTS=1; shift ;;
         *) echo "ERROR: unrecognized argument: $1" >&2; exit 1 ;;
     esac
 done
@@ -402,6 +408,87 @@ if [ -z "$DEVICE" ] && [ -f "$RECORDED" ]; then
     [ -n "$DEVICE" ] && echo "--- reusing this instance's recorded device family: $DEVICE ---"
 fi
 
+### refusals ##################################################################
+PLAN_FILE="$QENGINE_BUILD_DIR/plan.env"
+# Everything the plan decided, as instance.env records it, with where each
+# value came from and anything it refused. Values are quoted for the shell and
+# read as data by the qengine CLI.
+write_plan() {
+    {
+        echo "# Build plan for $NAME, from new_instance.sh; build $QENGINE_BUILD_ID."
+        for _k in BUILD_PROFILE BUILD_PROFILE_SOURCE MONTERO_OVERRIDE MONTERO_OVERRIDE_SOURCE \
+                  MONTERO_REQUESTED MONTERO_SOURCE MONTERO MONTERO_UNAVAILABLE GUEST_QT \
+                  ENGINE_RELEASE INSTALLED_MODS MONTERO_MODS_DIR MONTERO_MODS_ONLY CI_MODS \
+                  HEALTH_PROBES HEALTH_PROBES_REASON SETTINGS_ENTRY SETTINGS_ENTRY_REASON \
+                  OVERLAY OVERLAY_DIGEST PRELOAD_OWNER KEEP_ROOTFS DEPENDENT_LAYERS DEPENDENT_SNAPSHOTS \
+                  PLAN_ERROR_CODE PLAN_ERROR; do
+            # The reason MONTERO is out of this build, not every reason it
+            # could not go into this rootfs.
+            if [ "$_k" = MONTERO_UNAVAILABLE ]; then
+                _v="${MONTERO_UNAVAILABLE_REASON:-}"
+            else
+                eval "_v=\"\${$_k:-}\""
+            fi
+            # shellcheck disable=SC2154 # set by the eval
+            printf '%s=%s\n' "$_k" "$(printf '%q' "$_v")"
+        done
+        _n=0
+        while IFS= read -r _w; do
+            [ -n "$_w" ] || continue
+            _n=$((_n + 1))
+            printf 'PLAN_WARNING_%s=%s\n' "$_n" "$(printf '%q' "$_w")"
+        done <<EOF
+${PLAN_WARNINGS:-}
+EOF
+    } > "$PLAN_FILE"
+    [ "$DRY_RUN" != 1 ] || cat "$PLAN_FILE" >&3
+}
+reject_plan() {
+    echo "ERROR: $PLAN_ERROR" >&2
+    write_plan
+    exit 1
+}
+
+### dependents ################################################################
+# Layers and snapshots are qcow2 overlays on this instance's images and hold only
+# what differs from them, so over any other image they are garbage. A build that
+# replaces an image under one is refused unless it was told to delete them. That
+# is asked before anything is extracted, and once more for the writable disks
+# when the family's names for them are known. The instance's lock, held here,
+# keeps new ones from being made meanwhile: every session that could holds it
+# shared. A name with a dot first is one still being made or already removed.
+# A link counts, wherever it leads, as it does for the CLI. A directory that is
+# there and cannot be listed may hold any number of them, and a glob over it
+# finds none, so that is kept for the guard to refuse.
+dependent_names() {
+    for _d in "$REPO_ROOT/build/$1/$NAME"/*; do
+        [ ! -d "$_d" ] && [ ! -L "$_d" ] || printf '%s ' "$(basename "$_d")"
+    done
+}
+DEPENDENT_LAYERS="$(dependent_names layers)"
+DEPENDENT_LAYERS="${DEPENDENT_LAYERS% }"
+DEPENDENT_SNAPSHOTS="$(dependent_names snapshots)"
+DEPENDENT_SNAPSHOTS="${DEPENDENT_SNAPSHOTS% }"
+DEPENDENTS_UNREAD=""
+for _d in "$REPO_ROOT/build"/{layers,snapshots}{,"/$NAME"}; do
+    if [ -e "$_d" ] && { [ ! -r "$_d" ] || [ ! -x "$_d" ]; }; then
+        DEPENDENTS_UNREAD="$_d"
+    fi
+done
+# dependents_guard <disk this build makes>
+dependents_guard() {
+    if [ -n "$DEPENDENTS_UNREAD" ]; then
+        PLAN_ERROR_CODE=dependents_unreadable
+        PLAN_ERROR="$DEPENDENTS_UNREAD cannot be listed, and what is in it may lie on the $1 this build replaces."
+        reject_plan
+    fi
+    [ -n "$DEPENDENT_LAYERS$DEPENDENT_SNAPSHOTS" ] || return 0
+    [ "$REMOVE_DEPENDENTS" != 1 ] && [ "$DRY_RUN" != 1 ] || return 0
+    PLAN_ERROR_CODE=dependents_exist
+    PLAN_ERROR="$NAME has ${DEPENDENT_LAYERS:+layers ($DEPENDENT_LAYERS)}${DEPENDENT_LAYERS:+${DEPENDENT_SNAPSHOTS:+ and }}${DEPENDENT_SNAPSHOTS:+snapshots ($DEPENDENT_SNAPSHOTS)}, which a new $1 makes useless; pass --remove-dependents to delete them."
+    reject_plan
+}
+
 # A probe extraction of the firmware, made at most once and only if something below
 # actually has to look inside it. Three things might: identifying the family when
 # --device was not given, picking between a family's architectures, and the build
@@ -413,6 +500,8 @@ STAMP="$INSTANCE_DIR/.rootfs.complete"
 KEEP_ROOTFS=0
 if [ -e "$ROOTFS_IMG" ] && [ -e "$STAMP" ] && [ "$FORCE" -ne 1 ]; then
     KEEP_ROOTFS=1
+else
+    dependents_guard rootfs
 fi
 PROBE_IMG=""
 ensure_probe() {
@@ -508,6 +597,18 @@ fi
 # already have, and it keeps this script out of the business of knowing which
 # defaults belong to which family.
 if [ -n "$PRODUCT_CODE" ]; then export PRODUCT_CODE; fi
+
+# The drum module row's extra disk is LDMD's SD card. LDMF has none and keeps its
+# content on an eMMC partition instead, which this disk stands in for.
+if [ "$DEVICE" = drummodule ] && [ "${PRODUCT_CODE:-}" = LDMF ]; then
+    EXTRA_DISK="drum-content:content.img"
+fi
+
+# A writable disk is made again only where it is missing, deleted by hand as
+# INSTANCES.md says, and is then as new to a layer as another rootfs.
+[ -e "$DATA_IMG" ] || dependents_guard "$DATA_NAME"
+[ "$EXTRA_DISK" = - ] || [ -e "$INSTANCE_DIR/${EXTRA_DISK#*:}" ] || dependents_guard "${EXTRA_DISK#*:}"
+
 # The row's architecture, for a builder that serves more than one. The single-arch
 # builders ignore it and guard their own.
 export ARCH="$ROW_ARCH"
@@ -558,45 +659,6 @@ case "$ROOTFS_BUILDER" in
     build_arm64_rootfs.sh|build_armv7_engine_rootfs.sh) ENGINE_BUILDER=1 ;;
     *) ENGINE_BUILDER=0 ;;
 esac
-
-PLAN_FILE="$QENGINE_BUILD_DIR/plan.env"
-# Everything the plan decided, as instance.env records it, with where each
-# value came from and anything it refused. Values are quoted for the shell and
-# read as data by the qengine CLI.
-write_plan() {
-    {
-        echo "# Build plan for $NAME, from new_instance.sh; build $QENGINE_BUILD_ID."
-        for _k in BUILD_PROFILE BUILD_PROFILE_SOURCE MONTERO_OVERRIDE MONTERO_OVERRIDE_SOURCE \
-                  MONTERO_REQUESTED MONTERO_SOURCE MONTERO MONTERO_UNAVAILABLE GUEST_QT \
-                  ENGINE_RELEASE INSTALLED_MODS MONTERO_MODS_DIR MONTERO_MODS_ONLY CI_MODS \
-                  HEALTH_PROBES HEALTH_PROBES_REASON SETTINGS_ENTRY SETTINGS_ENTRY_REASON \
-                  OVERLAY OVERLAY_DIGEST PRELOAD_OWNER KEEP_ROOTFS PLAN_ERROR_CODE PLAN_ERROR; do
-            # The reason MONTERO is out of this build, not every reason it
-            # could not go into this rootfs.
-            if [ "$_k" = MONTERO_UNAVAILABLE ]; then
-                _v="${MONTERO_UNAVAILABLE_REASON:-}"
-            else
-                eval "_v=\"\${$_k:-}\""
-            fi
-            # shellcheck disable=SC2154 # set by the eval
-            printf '%s=%s\n' "$_k" "$(printf '%q' "$_v")"
-        done
-        _n=0
-        while IFS= read -r _w; do
-            [ -n "$_w" ] || continue
-            _n=$((_n + 1))
-            printf 'PLAN_WARNING_%s=%s\n' "$_n" "$(printf '%q' "$_w")"
-        done <<EOF
-${PLAN_WARNINGS:-}
-EOF
-    } > "$PLAN_FILE"
-    [ "$DRY_RUN" != 1 ] || cat "$PLAN_FILE" >&3
-}
-reject_plan() {
-    echo "ERROR: $PLAN_ERROR" >&2
-    write_plan
-    exit 1
-}
 
 GUEST_QT=""
 ENGINE_RELEASE=""
@@ -840,12 +902,6 @@ else
     build_run "$SCRIPT_DIR/make_disk.sh" --family "$DISK_LAYOUT" "$NEW_DATA"
 fi
 
-# The drum module row's extra disk is LDMD's SD card. LDMF has none and keeps its
-# content on an eMMC partition instead, which this disk stands in for.
-if [ "$DEVICE" = drummodule ] && [ "${PRODUCT_CODE:-}" = LDMF ]; then
-    EXTRA_DISK="drum-content:content.img"
-fi
-
 # Kept the same way as /data, since it holds what the guest writes.
 SD_IMG=""
 NEW_SD=""
@@ -884,7 +940,23 @@ fi
 # The rootfs has passed every check, so it and any new disk go into the instance
 # now, ahead of the kernel: a kernel that fails to build leaves an instance whose
 # rootfs is complete and kept by the next run, as before.
+DEPENDENTS_GONE=()
 commit_disks() {
+    # Aside by a rename each, so they go in the same moment as the image under
+    # them and a build that failed before this cost nothing. One that is killed
+    # here leaves dot names, which qengine clears away.
+    if [ -n "$BUILT_ROOTFS$NEW_DATA$NEW_SD" ]; then
+        for _d in "$REPO_ROOT/build/layers/$NAME"/*/ "$REPO_ROOT/build/snapshots/$NAME"/*/; do
+            [ -d "$_d" ] || continue
+            _gone="$(dirname "$_d")/.gone-$QENGINE_BUILD_ID-$(basename "$_d")"
+            # `qengine layer remove` takes no instance lock and may get there first.
+            if mv "${_d%/}" "$_gone" 2>/dev/null; then
+                DEPENDENTS_GONE+=("$_gone")
+            elif [ -d "$_d" ]; then
+                echo "WARNING: could not remove $_d; it is unusable now." >&2
+            fi
+        done
+    fi
     if [ -n "$BUILT_ROOTFS" ]; then
         # The old manifest goes with the old stamp, and the new one goes in
         # with the rootfs it describes, before the stamp: a stamped rootfs
@@ -905,6 +977,10 @@ build_phase commit
 # never a stamped rootfs beside settings that are not its own.
 [ -z "$BUILT_ROOTFS" ] || rm -f "$STAMP"
 commit commit_disks
+for _d in ${DEPENDENTS_GONE[@]+"${DEPENDENTS_GONE[@]}"}; do
+    echo "--- removing ${_d#"$REPO_ROOT/"}, made over the images this build replaced ---"
+    rm -rf "$_d" || echo "WARNING: could not remove $_d." >&2
+done
 
 KERNEL_IMG="$REPO_ROOT/build/vmlinuz-generic-$ARCH"
 INITRD_IMG="$REPO_ROOT/build/initrd-generic-$ARCH"

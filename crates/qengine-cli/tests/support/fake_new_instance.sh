@@ -25,7 +25,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --name) NAME="$2"; shift 2 ;;
         --firmware) FIRMWARE="$2"; shift 2 ;;
-        --force|--montero|--no-montero|--binwalk) shift ;;
+        --force|--montero|--no-montero|--binwalk|--remove-dependents) shift ;;
         *) shift 2 ;;
     esac
 done

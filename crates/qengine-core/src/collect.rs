@@ -29,6 +29,10 @@
 //! such launcher, so its history is what systemd logged about its unit, tied to
 //! its own process, and a line of its output is never read as a quit reason.
 //!
+//! A session resumed from a snapshot shares its boot with its origin, so an
+//! event of that boot from before it resumed is marked `origin` and counts
+//! against no restored session.
+//!
 //! identity.json holds the instance's manifest, the guest's copy checked
 //! against it, the mods the live Engine registered and the probe's collector,
 //! beside the runtime's identity.
@@ -37,12 +41,14 @@ use crate::error::{Error, Result};
 use crate::guest::{self, GuestApp, GuestProc, SshTarget};
 use crate::identity;
 use crate::instance::Repo;
+use crate::restore::ClockStep;
 use crate::session::{self, Record};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -81,6 +87,9 @@ pub struct QuitEvent {
     /// known).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirmation: Option<&'static str>,
+    /// From before this session's guest was resumed: the origin session's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub origin: bool,
 }
 
 /// Releases whose launcher (/usr/Engine/Scripts/engine) has been read and
@@ -311,6 +320,7 @@ fn classify(msg: &str, from_systemd: bool) -> Option<Classified> {
 /// about it count, and its own output only from Engine's launcher.
 pub fn quit_events(r: &Record, unit: &str, engine: bool, lines: &mut dyn Iterator<Item = Value>) -> Vec<QuitEvent> {
     let processes = r.app_processes();
+    let inherited = guest::inherited_boot(r).zip(guest::resumed_at_uptime(r));
     let mut seen = BTreeSet::new();
     let mut restarts: std::collections::BTreeMap<String, u32> = Default::default();
     let mut out = Vec::new();
@@ -348,6 +358,8 @@ pub fn quit_events(r: &Record, unit: &str, engine: bool, lines: &mut dyn Iterato
                 .filter(|e| e.boot_id.replace('-', "") == b.replace('-', "") && e.start_ticks * 10_000 <= m)
                 .max_by_key(|e| e.start_ticks)
         });
+        let origin =
+            inherited.is_some_and(|(id, resumed)| same_boot(id, &b) && mono.is_some_and(|m| m * 1000 <= resumed));
         out.push(QuitEvent {
             session: r.id.clone(),
             boot_id: boot,
@@ -371,9 +383,99 @@ pub fn quit_events(r: &Record, unit: &str, engine: bool, lines: &mut dyn Iterato
             message: msg,
             cursor,
             confirmation: None,
+            origin,
         });
     }
     out
+}
+
+/// A change of the guest's wall clock this large between two journal entries is
+/// a step. timesyncd steps by 0.40 to 0.50 s and more once it has an answer, not
+/// always saying so, and journald's own jitter stayed under 61 ms in every
+/// recorded guest.
+const STEP_US: i64 = 250_000;
+
+/// How much of the stream one poll reads. A guest streams its whole boot in a
+/// few of these.
+const TAIL_BYTES: u64 = 4 << 20;
+
+/// Follows the journal stream in a session's directory for steps of the guest's
+/// clock, whoever writes it: QEMU from the diagnostics port or the supervisor
+/// over SSH. The file may be emptied and begun again, and the journal may start
+/// over in it, so an entry counts once by its place on the boot's own clock.
+pub struct ClockTail {
+    path: PathBuf,
+    /// The file read so far, by inode, and how far.
+    inode: u64,
+    offset: u64,
+    /// A line whose end was not there yet.
+    partial: Vec<u8>,
+    /// For each boot its latest entry: monotonic time, and realtime less that.
+    last: BTreeMap<String, (i64, i64)>,
+}
+
+impl ClockTail {
+    pub fn new(path: impl Into<PathBuf>) -> ClockTail {
+        ClockTail {
+            path: path.into(),
+            inode: 0,
+            offset: 0,
+            partial: Vec::new(),
+            last: BTreeMap::new(),
+        }
+    }
+
+    /// The steps in what was written since the last poll.
+    pub fn poll(&mut self) -> Vec<ClockStep> {
+        let new = self.read().unwrap_or_default();
+        let mut steps = Vec::new();
+        let mut rest = std::mem::take(&mut self.partial);
+        rest.extend_from_slice(&new);
+        let whole = rest.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        for line in rest[..whole].split(|b| *b == b'\n') {
+            // Also the end of a line whose beginning an emptied file lost.
+            if let Ok(v) = serde_json::from_slice::<Value>(line) {
+                steps.extend(self.entry(&v));
+            }
+        }
+        self.partial = rest.split_off(whole);
+        steps
+    }
+
+    fn read(&mut self) -> std::io::Result<Vec<u8>> {
+        let mut f = File::open(&self.path)?;
+        let m = f.metadata()?;
+        if m.ino() != self.inode || m.len() < self.offset {
+            self.inode = m.ino();
+            self.offset = 0;
+            self.partial.clear();
+        }
+        f.seek(SeekFrom::Start(self.offset))?;
+        let mut new = Vec::new();
+        self.offset += f.take(TAIL_BYTES).read_to_end(&mut new)? as u64;
+        Ok(new)
+    }
+
+    fn entry(&mut self, v: &Value) -> Option<ClockStep> {
+        let mono = field_u64(v, "__MONOTONIC_TIMESTAMP")? as i64;
+        let ahead = field_u64(v, "__REALTIME_TIMESTAMP")? as i64 - mono;
+        let boot = v["_BOOT_ID"].as_str()?;
+        let Some(last) = self.last.get_mut(boot) else {
+            self.last.insert(boot.to_string(), (mono, ahead));
+            return None;
+        };
+        if mono <= last.0 {
+            return None;
+        }
+        let by = ahead - last.1;
+        *last = (mono, ahead);
+        (by.abs() > STEP_US).then(|| ClockStep {
+            at: session::now(),
+            by_ms: by / 1000,
+            uptime_ms: Some(mono as u64 / 1000),
+            source: "journal".into(),
+        })
+    }
 }
 
 /// JSON lines from a file, until the deadline.
@@ -491,6 +593,44 @@ fn copy_item(src: &Path, out: &Path, name: &str, deadline: Instant) -> Item {
     }
 }
 
+/// Copy a restore's attempts, each a directory of what was kept of it, and list
+/// every file.
+fn copy_attempts(r: &Record, out: &Path, deadline: Instant) -> Vec<Item> {
+    let mut items = Vec::new();
+    let mut dirs = vec![PathBuf::from("attempts")];
+    while let Some(rel) = dirs.pop() {
+        let Ok(found) = fs::read_dir(r.paths.dir.join(&rel)) else {
+            continue;
+        };
+        let to = out.join(&rel);
+        // A link left at this name is replaced, not followed, as for a file.
+        if to.is_symlink() {
+            let _ = fs::remove_file(&to);
+        }
+        if let Err(e) = fs::create_dir_all(&to) {
+            items.push(Item {
+                name: rel.display().to_string(),
+                status: "unwritable",
+                bytes: None,
+                reason: Some(e.to_string()),
+            });
+            continue;
+        }
+        for e in found.flatten() {
+            let name = rel.join(e.file_name());
+            match e.file_type() {
+                Ok(t) if t.is_dir() => dirs.push(name),
+                Ok(t) if t.is_file() => {
+                    items.push(copy_item(&e.path(), out, &name.display().to_string(), deadline));
+                }
+                _ => {}
+            }
+        }
+    }
+    items.sort_by(|a, b| a.name.cmp(&b.name));
+    items
+}
+
 /// The current quit-reason file and whether the launcher logs reasons at all.
 /// Read with hexdump, as BusyBox on 5.3.0 has it while its od and head take
 /// neither -A, -t nor -c; od is the fallback for a guest with GNU tools.
@@ -526,7 +666,6 @@ fn unhex(s: &str) -> Vec<u8> {
 
 /// Copy until the end or the deadline.
 fn copy_until(from: &mut File, to: &mut File, deadline: Instant) -> std::io::Result<()> {
-    use std::io::Read;
     let mut buf = vec![0u8; 1 << 20];
     while Instant::now() < deadline {
         let n = from.read(&mut buf)?;
@@ -575,6 +714,9 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     let end = started + req.timeout;
     let deadline = end - Duration::from_secs(1).min(req.timeout / 2);
     let r = session::find(repo, id)?;
+    if session::effective_state(&r) == session::SessionState::Running {
+        guest::not_busy(&r)?;
+    }
     let app = GuestApp::of(repo, &r)?;
     let out = req.out;
     fs::create_dir_all(out).map_err(|e| Error::io("creating", out, e))?;
@@ -616,6 +758,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         };
         items.push(copy_item(&src, out, name, end));
     }
+    items.extend(copy_attempts(&r, out, end));
     let stream_copied = items
         .iter()
         .any(|i| i.name == "journal-stream.jsonl" && i.status == "copied");
@@ -733,7 +876,14 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
                         live_app = None;
                     }
                     let probe = if app.is_engine() {
-                        identity::evaluate_probe(manifest, &g, live_app.as_ref(), None, identity::DEFAULT_STALE_AFTER)
+                        identity::evaluate_probe(
+                            manifest,
+                            &g,
+                            live_app.as_ref(),
+                            None,
+                            identity::DEFAULT_STALE_AFTER,
+                            identity::Resumed::of(&r).as_ref(),
+                        )
                     } else {
                         identity::ProbeReport::not_engine(&app.family)
                     };
@@ -845,7 +995,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     let live_seen = live_app
         .as_ref()
         .map(|e| json!({ "pid": e.pid, "start_ticks": e.start_ticks, "boot_id": live_boot }));
-    let quit = json!({
+    let mut quit = json!({
         "session": r.id,
         "family": app.family,
         "application": app.application.as_ref().map(|a| a.name()),
@@ -870,6 +1020,15 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         "qemu_exit": r.exit,
         "failure": r.failure,
     });
+    // The boot it was resumed in, and where in it this session's history starts.
+    if let Some(v) = &r.restore {
+        quit["restored_from"] = json!({
+            "snapshot": v.snapshot,
+            "session": v.origin_session,
+            "boot_id": guest::inherited_boot(&r),
+            "resume_uptime_ns": guest::resumed_at_uptime(&r),
+        });
+    }
     let qpath = out.join("quit-reasons.json");
     let n = replace_file(&qpath, |f| {
         f.write_all(&serde_json::to_vec_pretty(&quit).expect("serializes"))
@@ -882,7 +1041,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         reason: None,
     });
     // The build and the run, side by side.
-    let ident = json!({
+    let mut ident = json!({
         "session": r.id,
         "instance": r.instance,
         "build": manifest_read,
@@ -905,6 +1064,9 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         },
         "guest": guest_identity,
     });
+    if r.restore.is_some() {
+        ident["runtime"]["channel"] = json!(r.channel());
+    }
     let ipath = out.join("identity.json");
     let n = replace_file(&ipath, |f| {
         f.write_all(&serde_json::to_vec_pretty(&ident).expect("serializes"))
@@ -940,7 +1102,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         "out": out,
         "items": items,
         "missing": missing,
-        "quit_events": quit["events"].as_array().map_or(0, |a| a.len()),
+        "quit_events": events.iter().filter(|e| !e.origin).count(),
         "build_id": manifest.and_then(|m| m["build_id"].as_str()),
         "guest_manifest": ident["guest"]["manifest"]["status"],
         "elapsed_ms": started.elapsed().as_millis(),
@@ -1095,6 +1257,7 @@ mod tests {
             start_ticks: 900,
             exe: "/usr/bin/MPC Sample".into(),
             first_seen: "t".into(),
+            inherited: false,
         });
         let systemd = |s: u64, m: &str| {
             let mut l = line("b1", s, m);
@@ -1154,5 +1317,131 @@ mod tests {
         );
         assert!(classify("Engine quit with reason: x", true).is_none());
         assert!(classify("ordinary Engine log", false).is_none());
+    }
+
+    #[test]
+    fn quits_split_where_the_guest_resumed() {
+        let mut r = record(&[("b1", 420, 900), ("b1", 500, 9_000), ("b2", 700, 900)], &["b1", "b2"]);
+        // An old record has none of the restore's fields.
+        assert!(r.restore.is_none() && r.restored().is_none() && !r.boots[0].inherited);
+        let lines = || {
+            let quit = |boot, at| line(boot, at, "Engine quit with reason: Reboot");
+            vec![quit("b1", 80), quit("b1", 81), quit("b2", 20)].into_iter()
+        };
+        let origins = |r: &Record| -> Vec<bool> {
+            let ev = quit_events(r, "engine.service", true, &mut lines());
+            let v = serde_json::to_value(&ev).unwrap();
+            assert!(
+                v.as_array()
+                    .unwrap()
+                    .iter()
+                    .zip(&ev)
+                    .all(|(v, e)| v.get("origin").is_some() == e.origin)
+            );
+            ev.iter().map(|e| e.origin).collect()
+        };
+        assert_eq!(origins(&r), [false; 3]);
+        r.restore = Some(crate::restore::Restore {
+            baseline: Some(crate::restore::Baseline {
+                boot_id: "b1".into(),
+                uptime_ns: 70_000_000_000,
+                ..Default::default()
+            }),
+            resume_uptime_ns: Some(80_000_000_000),
+            ..Default::default()
+        });
+        // At it is still the origin's, and another boot's early quit never is.
+        assert_eq!(origins(&r), [true, false, false]);
+        // After a reset the first boot's history is still split there.
+        r.resets = 1;
+        assert_eq!(origins(&r), [true, false, false]);
+    }
+
+    /// A journal line of boot `b` at `mono_ms`, its clock `ahead_ms` ahead of a
+    /// fixed time.
+    fn entry(b: &str, mono_ms: i64, ahead_ms: i64) -> String {
+        let real = 1_700_000_000_000 + mono_ms + ahead_ms;
+        format!(
+            "{{\"__REALTIME_TIMESTAMP\":\"{real}000\",\"__MONOTONIC_TIMESTAMP\":\"{mono_ms}000\",\"_BOOT_ID\":\"{b}\"}}\n"
+        )
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("qengine-{name}-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn clock_steps_in_the_stream() {
+        let dir = scratch("tail");
+        let path = dir.join("journal-stream.jsonl");
+        let mut tail = ClockTail::new(&path);
+        assert!(tail.poll().is_empty(), "no file yet");
+        let add = |text: &str| {
+            let mut f = fs::OpenOptions::new().create(true).append(true).open(&path).unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let by = |steps: Vec<ClockStep>| steps.iter().map(|s| s.by_ms).collect::<Vec<_>>();
+
+        // The end of a line whose beginning was cut, then journald's jitter.
+        add("GE\":\"x\"}\n");
+        add(&entry("b1", 1000, 0));
+        add(&entry("b1", 2000, 60));
+        add(&entry("b1", 3000, 0));
+        assert!(tail.poll().is_empty());
+        // timesyncd's step, its line arriving in two halves.
+        let line = entry("b1", 4000, 480);
+        add(&line[..50]);
+        assert!(tail.poll().is_empty());
+        add(&line[50..]);
+        let steps = tail.poll();
+        assert_eq!((steps[0].uptime_ms, steps[0].source.as_str()), (Some(4000), "journal"));
+        assert_eq!(by(steps), [480]);
+        assert!(tail.poll().is_empty());
+        // Another boot has its own clock, and the first again after it.
+        add(&entry("b2", 500, 90_000));
+        add(&entry("b2", 600, 89_700));
+        add(&entry("b1", 5000, 480));
+        assert_eq!(by(tail.poll()), [-300]);
+        // Emptied, with a line half read, and the same entries sent again.
+        add("{\"half");
+        assert!(tail.poll().is_empty());
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+        add(&entry("b1", 3000, 0));
+        add(&entry("b1", 4000, 480));
+        add(&entry("b1", 6000, 980));
+        assert_eq!(by(tail.poll()), [500]);
+        // Another file in its place.
+        fs::write(dir.join("new"), entry("b1", 7000, 0)).unwrap();
+        fs::rename(dir.join("new"), &path).unwrap();
+        assert_eq!(by(tail.poll()), [-980]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_long_stream_is_read_in_parts() {
+        let dir = scratch("long-tail");
+        let path = dir.join("s");
+        let (mut text, mut n) = (String::new(), 0);
+        while (text.len() as u64) < 2 * TAIL_BYTES + 1000 {
+            n += 1;
+            text += &entry("b1", n * 10, if n > 50_000 { 480 } else { 0 });
+        }
+        fs::write(&path, &text).unwrap();
+        let mut tail = ClockTail::new(&path);
+        let mut found = Vec::new();
+        for polls in 1..=3 {
+            found.extend(tail.poll());
+            assert_eq!(tail.offset, (polls * TAIL_BYTES).min(text.len() as u64));
+        }
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].uptime_ms, Some(500_010));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

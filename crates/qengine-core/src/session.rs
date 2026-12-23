@@ -16,6 +16,7 @@
 //! reader never sees half of one. Processes are named by PID and start time,
 //! so a stale record cannot signal whatever now holds its PID.
 
+use crate::compat_record;
 use crate::error::{Error, Result, Status};
 use crate::host::Host;
 use crate::instance::{self, Repo};
@@ -23,6 +24,10 @@ use crate::launch::{self, LaunchRequest, Virgl};
 use crate::process::{self, ProcId};
 use crate::qmp::Qmp;
 use crate::registry::Registry;
+use crate::restore::{
+    Baseline, DiskFile, DiskMode, Disks, Kind, LockMode, Operation, Reason, Restore, SnapshotMade, Space, reason,
+};
+use crate::store;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -75,6 +80,25 @@ pub struct StartOptions {
     /// the options above leave unset, and never anything in the guest.
     #[serde(default)]
     pub profile: Option<String>,
+    /// A named layer, made or reopened.
+    #[serde(default)]
+    pub layer: Option<String>,
+    /// A snapshot to resume a copy of.
+    #[serde(default)]
+    pub from: Option<String>,
+    /// Seconds the application of a restored guest has to last before the
+    /// session counts as running.
+    #[serde(default)]
+    pub observe: Option<u64>,
+    /// How often to try a restore, each one recorded.
+    #[serde(default)]
+    pub attempts: Option<u32>,
+    /// Set a restored guest's clock from the host's.
+    #[serde(default)]
+    pub set_clock: bool,
+    /// Write the base images although layers or snapshots depend on them.
+    #[serde(default)]
+    pub write_base: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -187,6 +211,9 @@ pub struct AppSeen {
     pub start_ticks: u64,
     pub exe: String,
     pub first_seen: String,
+    /// Already running when the snapshot this session resumed was made.
+    #[serde(default)]
+    pub inherited: bool,
 }
 
 /// A guest boot seen within the session, from its kernel boot_id.
@@ -194,6 +221,13 @@ pub struct AppSeen {
 pub struct Boot {
     pub boot_id: String,
     pub first_seen: String,
+    /// Booted by the origin session and carried over by a restore. Two
+    /// restores of one snapshot share its boot_id, so a boot is named by the
+    /// session and the boot_id together.
+    #[serde(default)]
+    pub inherited: bool,
+    #[serde(default)]
+    pub origin_session: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -205,6 +239,10 @@ pub struct Record {
     pub repo_root: PathBuf,
     pub state: SessionState,
     pub created_at: String,
+    /// When the launch was resolved, which for a reserved session is later than
+    /// its creation. None before that, and in a record from before the field.
+    #[serde(default)]
+    pub started_at: Option<String>,
     pub updated_at: String,
     pub host: Value,
     pub options: StartOptions,
@@ -252,17 +290,68 @@ pub struct Record {
     /// loaded mods and collector. Null for sessions from before it.
     #[serde(default)]
     pub identity: Value,
+    #[serde(default)]
+    pub kind: Kind,
+    /// None in a record from before layers.
+    #[serde(default)]
+    pub disks: Option<Disks>,
+    /// MONTERO_SESSION as the guest has it: this session's ID, or after a
+    /// restore the origin's. Empty in a record from before it; see channel().
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub operation: Option<Operation>,
+    /// An operation whose leftovers the session's disks still have: one it ended
+    /// in the middle of, or one whose undoing QEMU refused.
+    #[serde(default)]
+    pub interrupted: Option<Operation>,
+    #[serde(default)]
+    pub snapshots: Vec<SnapshotMade>,
+    /// What this launch allows, as launch::snapshot_support said.
+    #[serde(default)]
+    pub snapshot_support: Value,
+    #[serde(default)]
+    pub restore: Option<Restore>,
+    /// Fields a later qengine wrote. Kept, so an update by this one does not
+    /// erase them.
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
 }
 
 const MAX_EVENTS: usize = 64;
 
 impl Record {
+    /// The guest's channel ID, from a record of any age.
+    pub fn channel(&self) -> &str {
+        if !self.channel.is_empty() {
+            return &self.channel;
+        }
+        self.identity["montero_session"].as_str().unwrap_or(&self.id)
+    }
+
+    /// The restore this session's guest is still running from: none for a
+    /// boot, and none once the guest has reset, which ends everything the
+    /// origin left in it. A boot seen after the inherited one shows a reset
+    /// too, should QEMU's event for it have been missed.
+    pub fn restored(&self) -> Option<&Restore> {
+        let rebooted = self.boots.iter().any(|b| b.inherited) && self.boots.last().is_some_and(|b| !b.inherited);
+        self.restore.as_ref().filter(|_| self.resets == 0 && !rebooted)
+    }
+
+    /// What the guest was when the snapshot was made, while it still runs
+    /// from it.
+    pub fn baseline(&self) -> Option<&Baseline> {
+        self.restored().and_then(|r| r.baseline.as_ref())
+    }
+
     /// Note a boot_id a probe saw, once per boot.
     pub fn saw_boot(&mut self, boot_id: &str) {
         if !boot_id.is_empty() && !self.boots.iter().any(|b| b.boot_id == boot_id) {
             self.boots.push(Boot {
                 boot_id: boot_id.to_string(),
                 first_seen: now(),
+                inherited: false,
+                origin_session: None,
             });
             self.event(format!("guest boot {boot_id}"));
         }
@@ -481,6 +570,16 @@ impl Paths {
         Paths::from_dirs(state_root.join(id), runtime_root.join(id))
     }
 
+    /// Where a restore without a named layer keeps its copy of the snapshot.
+    pub fn disks(&self) -> PathBuf {
+        self.dir.join("disks")
+    }
+
+    /// What one attempt at a restore left.
+    pub fn attempt(&self, number: u32) -> PathBuf {
+        self.dir.join("attempts").join(number.to_string())
+    }
+
     fn from_dirs(dir: PathBuf, runtime: PathBuf) -> Paths {
         // QEMU takes these inside option strings; a checkout path with a comma
         // or a space cannot carry the serial log, so it moves to the runtime
@@ -632,14 +731,40 @@ pub fn update(paths: &Paths, f: impl FnOnce(&mut Record)) -> Result<Record> {
     Ok(r)
 }
 
+/// update() for one attempt at a restore. A check that outlived its attempt
+/// writes nothing: the guest it looked at is gone. None is an ordinary update.
+pub fn update_attempt(paths: &Paths, attempt: Option<u32>, f: impl FnOnce(&mut Record)) -> Result<Record> {
+    let mut stale = false;
+    let r = update(paths, |r| {
+        let now = r.restore.as_ref().and_then(|v| v.attempts.last()).map(|a| a.number);
+        if attempt.is_some() && attempt != now {
+            stale = true;
+            return;
+        }
+        f(r);
+    })?;
+    if stale {
+        return Err(Error::conflict("attempt_over", "this restore attempt has ended"));
+    }
+    Ok(r)
+}
+
 /// The instance's lifetime lock, the same file run_instance.sh locks on Linux.
+/// Exclusive for whatever writes the instance's own images: a session on them,
+/// a build, a removal, run_instance.sh. Shared by sessions that only read them,
+/// on a layer, on a snapshot's copy or under --ephemeral, where QEMU opens the
+/// images read-only below an overlay.
 pub struct InstanceLock {
     file: File,
     pub path: PathBuf,
 }
 
+/// How long an exclusive lock is tried again. Whoever asks whether a lock is
+/// held takes it for a moment to find out, and is not a user of it.
+const PROBE_GRACE: Duration = Duration::from_millis(300);
+
 impl InstanceLock {
-    pub fn acquire(instance_dir: &Path) -> Result<InstanceLock> {
+    pub fn acquire(instance_dir: &Path, mode: LockMode) -> Result<InstanceLock> {
         let path = instance_dir.join(".run.lock");
         let file = OpenOptions::new()
             .write(true)
@@ -650,16 +775,28 @@ impl InstanceLock {
             .custom_flags(libc::O_NOFOLLOW)
             .open(&path)
             .map_err(|e| Error::io("opening", &path, e))?;
-        match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
-            Ok(()) => Ok(InstanceLock { file, path }),
-            Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => Err(Error::conflict(
-                "instance_busy",
-                format!(
-                    "{} is locked: a session, a build or run_instance.sh is using it",
-                    instance_dir.display()
-                ),
-            )),
-            Err(e) => Err(Error::io("locking", &path, e)),
+        let op = match mode {
+            LockMode::Exclusive => libc::LOCK_EX,
+            LockMode::Shared => libc::LOCK_SH,
+        };
+        let until = Instant::now() + PROBE_GRACE;
+        loop {
+            match flock(&file, op | libc::LOCK_NB) {
+                Ok(()) => return Ok(InstanceLock { file, path }),
+                Err(e) if e.raw_os_error() == Some(libc::EWOULDBLOCK) => {
+                    if Instant::now() >= until {
+                        return Err(Error::conflict(
+                            "instance_busy",
+                            format!(
+                                "{} is locked: a session, a build or run_instance.sh is using it",
+                                instance_dir.display()
+                            ),
+                        ));
+                    }
+                }
+                Err(e) => return Err(Error::io("locking", &path, e)),
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -676,17 +813,23 @@ impl InstanceLock {
         now.file_type().is_file() && held.dev() == now.dev() && held.ino() == now.ino()
     }
 
-    /// Whether anything holds the lock now, without keeping it.
+    /// Whether something no record explains holds the lock exclusively now,
+    /// without keeping it. Asked with a shared lock, so sharing sessions never
+    /// see the question. Who shares it only the records can say.
     pub fn held(instance_dir: &Path) -> bool {
         let path = instance_dir.join(".run.lock");
         let Ok(file) = File::open(&path) else { return false };
-        match flock(&file, libc::LOCK_EX | libc::LOCK_NB) {
+        match flock(&file, libc::LOCK_SH | libc::LOCK_NB) {
             Ok(()) => {
                 let _ = flock(&file, libc::LOCK_UN);
                 false
             }
             Err(_) => true,
         }
+    }
+
+    pub fn fd(&self) -> RawFd {
+        self.file.as_raw_fd()
     }
 
     pub fn into_raw_fd(self) -> RawFd {
@@ -753,10 +896,24 @@ pub struct StartRequest<'a> {
     pub program: PathBuf,
     /// How long this call waits for the session to come up. The session itself
     /// continues past it.
-    pub wait: Duration,
+    /// None for what this start can reasonably take.
+    pub wait: Option<Duration>,
 }
 
-fn session_env(paths: &Paths, id: &str, o: &StartOptions) -> BTreeMap<String, String> {
+/// How long to wait for a session to run when the caller does not say: QEMU's
+/// start, and for a restore all its attempts, each a copy, a load and, with
+/// `observe`, access and the window. 40 MB/s is a slow disk; it is a bound for
+/// a script, not a prediction.
+fn default_wait(o: &StartOptions, copy_bytes: u64) -> Duration {
+    if o.from.is_none() {
+        return Duration::from_secs(90);
+    }
+    let observe = o.observe.map_or(0, |w| RESTORE_ACCESS.as_secs() + w + 30);
+    let one = o.start_timeout + copy_bytes / 40_000_000 + observe;
+    Duration::from_secs(one * o.attempts.unwrap_or(1).max(1) as u64 + 10)
+}
+
+fn session_env(paths: &Paths, id: &str, channel: &str, o: &StartOptions) -> BTreeMap<String, String> {
     let mut env = BTreeMap::new();
     env.insert("QENGINE_SESSION".to_string(), id.to_string());
     env.insert("LISTEN_ADDR".into(), "127.0.0.1".into());
@@ -766,10 +923,16 @@ fn session_env(paths: &Paths, id: &str, o: &StartOptions) -> BTreeMap<String, St
     env.insert("SERIAL_LOG".into(), paths.serial_log.display().to_string());
     env.insert("DIAG_LOG".into(), paths.diag_log.display().to_string());
     // The session's prefix for MONTERO's channels, every session alike so a
-    // ci and a ci-minimal run get the same command line.
-    env.insert("MONTERO_SESSION".into(), id.to_string());
+    // ci and a ci-minimal run get the same command line. After a restore it is
+    // the origin's, which the guest was booted with and its processes hold.
+    env.insert("MONTERO_SESSION".into(), channel.to_string());
     if o.ephemeral {
         env.insert("SNAPSHOT".into(), "1".into());
+    }
+    // Emptied, so ones exported in the caller's shell cannot send a session's
+    // writes to a layer it holds no lock on. start fills in its own.
+    for key in ["LAYER_DIR", "LOADVM", "START_PAUSED"] {
+        env.insert(key.into(), String::new());
     }
     if !o.forwards.is_empty() {
         env.insert("HOSTFWD".into(), o.forwards.join(" "));
@@ -777,11 +940,252 @@ fn session_env(paths: &Paths, id: &str, o: &StartOptions) -> BTreeMap<String, St
     env
 }
 
-/// Sessions on this host that are still alive for an instance.
+/// The launch a session with these options and this environment asks for.
+fn launch_request(
+    repo: &Repo,
+    caller_env: &BTreeMap<String, String>,
+    options: &StartOptions,
+    env: &BTreeMap<String, String>,
+    ports: launch::Ports,
+) -> LaunchRequest {
+    let mut session_env = env.clone();
+    if let Some(b) = &options.audio_backend {
+        session_env.insert("AUDIODEV_BACKEND".into(), b.clone());
+    }
+    LaunchRequest {
+        repo_root: repo.root.clone(),
+        caller_env: caller_env.clone(),
+        display: options.display.clone(),
+        virgl: options.gl.map(|g| if g { Virgl::On } else { Virgl::Off }),
+        ports,
+        ask_instance_qemu: true,
+        session_env,
+    }
+}
+
+/// What `snapshot inspect` reports: the snapshot held to the launch these
+/// options would give a restore of it, with the same defaults as `start`.
+pub fn snapshot_against(
+    repo: &Repo,
+    registry: &Registry,
+    host: &dyn Host,
+    instance: &str,
+    name: &str,
+    caller_env: &BTreeMap<String, String>,
+    mut options: StartOptions,
+) -> Result<Value> {
+    let dir = store::entry_dir(repo, store::What::Snapshot, instance, name)?;
+    // Cheap first: a snapshot that cannot be read, or whose instance is gone,
+    // has nothing to be compared.
+    let cheap = store::snapshot_report(repo, instance, name, None)?;
+    let Ok(file) = store::SnapshotFile::read(&dir) else {
+        return Ok(cheap);
+    };
+    if options.display.is_none() && options.gl.is_none() {
+        options.display = file.origin.launched_with.display.clone();
+        options.gl = file.origin.launched_with.gl;
+    }
+    let id = new_id()?;
+    let paths = Paths::new(&state_root(repo), &runtime_root(), &id);
+    let env = session_env(&paths, &id, &file.channel, &options);
+    let report = match instance::inspect(
+        repo,
+        registry,
+        instance,
+        &launch_request(repo, caller_env, &options, &env, launch::Ports::default()),
+        host,
+    ) {
+        Ok(r) => r,
+        Err(e) if e.code == "instance_not_found" => return Ok(cheap),
+        Err(e) => return Err(e),
+    };
+    let build_id = report.build.build_info["build_id"].as_str();
+    let compared_with = json!({ "display": options.display, "gl": options.gl, "mode": report.launch.display.mode });
+    let mut also = Vec::new();
+    also.extend(report.problems.iter().chain(&report.launch.problems));
+    if report.snapshot_support.snapshots == launch::Support::Unsupported {
+        also.extend(&report.snapshot_support.reasons);
+    }
+    let base = compat_record::base_now(&report.launch, build_id)?;
+    let product = report.product.code.clone().or(report.product.builder_default.clone());
+    let mut v = match compat_record::facts(&report.launch)
+        .and_then(|f| compat_record::Compat::of(&report.launch, &f, build_id, product.as_deref()))
+    {
+        Ok(compat) => {
+            let against = store::Against {
+                base: &base,
+                compat: &compat,
+                compared_with,
+            };
+            store::snapshot_report(repo, instance, name, Some(&against))?
+        }
+        Err(e) => {
+            let mut v = cheap;
+            v["compared_with"] = compared_with;
+            v["usable"] = json!(false);
+            if let Some(p) = v["problems"].as_array_mut() {
+                p.push(json!({ "code": e.code, "message": e.message }));
+            }
+            v
+        }
+    };
+    if !also.is_empty() {
+        v["usable"] = json!(false);
+        if let Some(p) = v["problems"].as_array_mut() {
+            p.extend(also.iter().map(|n| json!(n)));
+        }
+    }
+    Ok(v)
+}
+
+/// Whether a snapshot can be judged after a restore: its family's application
+/// is known, it says what to compare with, and the application was running then.
+fn observable(
+    name: &str,
+    file: &store::SnapshotFile,
+    report: &instance::InstanceReport,
+    registry: &crate::registry::Registry,
+) -> Result<()> {
+    let app = crate::guest::GuestApp {
+        family: report.launch.device.value.clone(),
+        arch: report.launch.arch.value.clone(),
+        application: None,
+    };
+    if registry
+        .family(&app.family, &app.arch)
+        .is_none_or(|f| f.application.is_none())
+    {
+        app.require()?;
+    }
+    let Some(b) = &file.baseline else {
+        return Err(Error::conflict(
+            "baseline_missing",
+            format!(
+                "snapshot {name} has nothing to observe a restore against ({}); prepare access before creating it, or start without --observe",
+                file.baseline_problem.as_deref().unwrap_or("no baseline")
+            ),
+        ));
+    };
+    match &b.app {
+        Some(a) if !a.state.starts_with(['T', 't']) => Ok(()),
+        a => Err(Error::conflict(
+            "application_stopped",
+            format!(
+                "the application was {} when snapshot {name} was made; start without --observe, resume it, then use `qengine health`",
+                if a.is_some() { "stopped" } else { "not running" }
+            ),
+        )),
+    }
+}
+
+/// Refuse a launch whose state QEMU cannot save or load again.
+pub fn unsupported(s: &launch::SnapshotSupport) -> Result<()> {
+    if s.snapshots != launch::Support::Unsupported {
+        return Ok(());
+    }
+    let why: Vec<&str> = s.reasons.iter().map(|n| n.message.as_str()).collect();
+    Err(Error::unsupported(
+        "snapshot_unsupported",
+        format!("no snapshots with this launch: {}", why.join("; ")),
+    )
+    .with_details(json!({ "reasons": s.reasons })))
+}
+
+/// A free loopback TCP port above VNC's base, so it can be a display too.
+fn free_port(claimed: &[(String, u16)], taken: &[u16]) -> Result<u16> {
+    for _ in 0..200 {
+        let port = std::net::TcpListener::bind(("127.0.0.1", 0))
+            .and_then(|l| l.local_addr())
+            .map_err(|e| Error::conflict("port_unavailable", format!("no free port: {e}")))?
+            .port();
+        if port > 5900 && !taken.contains(&port) && !claimed.iter().any(|(p, n)| p == "tcp" && *n == port) {
+            return Ok(port);
+        }
+    }
+    Err(Error::conflict("port_unavailable", "found no free loopback port"))
+}
+
+/// Check a layer about to be booted again, which is this start's by now.
+fn reopen_layer(
+    state_root: &Path,
+    dir: &Path,
+    name: &str,
+    report: &instance::InstanceReport,
+    build_id: Option<&str>,
+) -> Result<()> {
+    let file = store::LayerFile::read(dir)?;
+    file.whole()?;
+    if file.state != store::LayerState::Ready {
+        return Err(Error::conflict(
+            "layer_incomplete",
+            format!("a restore into layer {name} never finished; remove it, or restore into it again with --from"),
+        ));
+    }
+    let changed = file
+        .base
+        .differences(&compat_record::base_of(&report.launch, build_id)?);
+    if !changed.is_empty() {
+        return Err(compat_record::base_changed(name, &changed));
+    }
+    // A session that ended while a snapshot was being made leaves the state in
+    // the overlays, and killed in the middle of it, clusters nothing refers to.
+    let interrupted = file
+        .last_session
+        .as_ref()
+        // A record that is gone cannot say, and looking costs little.
+        .is_some_and(|s| {
+            read_record(&state_root.join(s)).map_or(true, |r| r.operation.is_some() || r.interrupted.is_some())
+        });
+    store::drop_snapshots(&store::qemu_img(&report.launch)?, dir, &file.disks, interrupted)?;
+    Ok(())
+}
+
+/// Make way for a restore into a layer whose last restore never finished. Any
+/// other stays, one that cannot be read too: it may be a later qengine's.
+fn replace_unfinished(repo: &Repo, instance: &str, name: &str, dir: &Path) -> Result<()> {
+    let exists = || {
+        Error::conflict(
+            "layer_exists",
+            format!("{instance} already has a layer {name}; --from needs a new one"),
+        )
+        .with_details(json!({ "layer": name }))
+    };
+    let lock = store::lock_entry(repo, store::What::Layer, instance, name, true)
+        .map_err(|e| if e.code == "layer_busy" { exists() } else { e })?;
+    if !store::LayerFile::says_restoring(dir)? {
+        return Err(exists());
+    }
+    store::remove_locked(repo, store::What::Layer, instance, name, lock).map(|_| ())
+}
+
+/// Take away what a session wrote to that nothing keeps: its copy, or the layer
+/// of a restore that never ran. `lock` is the caller's own hold on it; without
+/// one it is taken here, and what somebody else holds stays.
+fn abandon_disks(repo: &Repo, r: &Record, lock: Option<store::EntryLock>) {
+    let Some(d) = &r.disks else { return };
+    match (&d.mode, &d.layer, &d.directory) {
+        (DiskMode::Copy, _, Some(dir)) => {
+            if let Some(lock) = lock.or_else(|| store::lock_dir(dir, true).ok()) {
+                let _ = store::delete_locked(dir, lock);
+            }
+        }
+        (DiskMode::Layer, Some(name), _) if r.kind == Kind::Restore && d.layer_created => {
+            let _ = match lock {
+                Some(l) => store::remove_locked(repo, store::What::Layer, &r.instance, name, l),
+                None => store::remove(repo, store::What::Layer, &r.instance, name),
+            };
+        }
+        _ => {}
+    }
+}
+
+/// Sessions on this host that have an instance or are about to. A reservation
+/// holds nothing, and may never be started.
 pub fn active_for(state_root: &Path, instance_dir: &Path) -> Vec<String> {
     list_records(state_root)
         .into_iter()
-        .filter(|r| r.instance_dir == instance_dir && !effective_state(r).terminal())
+        .filter(|r| r.instance_dir == instance_dir)
+        .filter(|r| r.state != SessionState::Reserved && !effective_state(r).terminal())
         .map(|r| r.id)
         .collect()
 }
@@ -832,6 +1236,7 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
     }
     let state = state_root(repo);
     sweep_reservations(&state);
+    sweep_copies(&state);
     let id = new_id()?;
     let paths = Paths::new(&state, &runtime_root(), &id);
     private_dir(&state)?;
@@ -846,6 +1251,7 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         repo_root: repo.root.clone(),
         state: SessionState::Reserved,
         created_at: now_s.clone(),
+        started_at: None,
         updated_at: now_s,
         host: json!({ "hostname": hostname() }),
         options: StartOptions::default(),
@@ -874,6 +1280,15 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         resets: 0,
         guest_shutdown: None,
         identity: Value::Null,
+        kind: Kind::Boot,
+        disks: None,
+        channel: String::new(),
+        operation: None,
+        interrupted: None,
+        snapshots: Vec::new(),
+        snapshot_support: Value::Null,
+        restore: None,
+        extra: BTreeMap::new(),
     };
     record.event("reserved");
     write_atomic(
@@ -923,70 +1338,122 @@ fn reservation_for_start(repo: &Repo, id: &str, instance: Option<&str>) -> Resul
     Ok(r)
 }
 
-pub fn start(mut req: StartRequest) -> Result<Record> {
-    crate::profile::apply_runtime(&mut req.options)?;
-    let reserved = match &req.session {
-        Some(id) => Some(reservation_for_start(req.repo, id, req.instance)?),
-        None => None,
-    };
-    let instance_name = match (&reserved, req.instance) {
-        (Some(r), _) => r.instance.clone(),
-        (None, Some(n)) => n.to_string(),
-        (None, None) => {
-            return Err(Error::invalid(
-                "invalid_arguments",
-                "name an instance or pass --session with a reservation",
-            ));
-        }
-    };
-    let id = match &reserved {
-        Some(r) => r.id.clone(),
-        None => new_id()?,
-    };
-    let state = state_root(req.repo);
-    let paths = Paths::new(&state, &runtime_root(), &id);
-    let env = session_env(&paths, &id, &req.options);
+/// Held by a start from choosing its ports until its record says which, so two
+/// cannot choose the same, count the same free space or see each other's copy
+/// half made, and by a snapshot while it checks for space and claims it. Per user, since sessions of different state directories share the
+/// host's ports.
+pub(crate) struct StartLock {
+    _file: File,
+}
 
-    // Resolve first. Nothing is created or locked for a launch that cannot work.
-    let mut launch_req = LaunchRequest {
-        repo_root: req.repo.root.clone(),
-        caller_env: std::env::vars().collect(),
-        display: req.options.display.clone(),
-        virgl: req.options.gl.map(|g| if g { Virgl::On } else { Virgl::Off }),
-        session_env: {
-            let mut e = env.clone();
-            if let Some(b) = &req.options.audio_backend {
-                e.insert("AUDIODEV_BACKEND".into(), b.clone());
-            }
-            e
-        },
-    };
-    let mut report = instance::inspect(req.repo, req.registry, &instance_name, &launch_req, req.host)?;
-    // The boot profile is headless: a mode that would open a window on this
-    // host gets its VNC counterpart, unless the caller chose a display.
-    if let Some(mode) = crate::profile::boot_display(&req.options, &report.launch.display.requested.value) {
-        req.options.display = Some(mode.clone());
-        launch_req.display = Some(mode);
-        report = instance::inspect(req.repo, req.registry, &instance_name, &launch_req, req.host)?;
+impl StartLock {
+    pub(crate) fn acquire() -> Result<StartLock> {
+        let root = runtime_root();
+        private_dir(&root)?;
+        let path = root.join("start.lock");
+        let file = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&path)
+            .map_err(|e| Error::io("opening", &path, e))?;
+        flock(&file, libc::LOCK_EX).map_err(|e| Error::io("locking", &path, e))?;
+        Ok(StartLock { _file: file })
     }
-    if !report.launchable_here {
+}
+
+/// The host ports live sessions have, or are about to have: one that is still
+/// copying a snapshot has bound none of its own yet.
+fn claimed_ports(state_root: &Path) -> Vec<(String, u16)> {
+    let mut out = Vec::new();
+    for r in list_records(state_root) {
+        if effective_state(&r).terminal() {
+            continue;
+        }
+        for kind in ["ssh", "vnc", "engine_vnc"] {
+            if let Some(p) = r.endpoints[kind]
+                .as_str()
+                .and_then(|e| e.rsplit(':').next())
+                .and_then(|p| p.parse().ok())
+            {
+                out.push(("tcp".to_string(), p));
+            }
+        }
+        for f in r.endpoints["forwards"].as_array().into_iter().flatten() {
+            if let (Some(proto), Some(p)) = (f["protocol"].as_str(), f["host_port"].as_u64()) {
+                out.push((proto.to_string(), p as u16));
+            }
+        }
+    }
+    out
+}
+
+/// The code of the last restore attempt that failed.
+fn last_reason(r: &Record) -> Value {
+    json!(
+        r.restore
+            .as_ref()
+            .and_then(|v| v.attempts.last())
+            .and_then(|a| a.reason.as_ref())
+            .map(|v| &v.code)
+    )
+}
+
+/// Options that contradict each other, before anything is read.
+fn check_options(o: &StartOptions) -> Result<()> {
+    let bad = |m: &str| Err(Error::invalid("invalid_arguments", m));
+    if o.ephemeral && (o.layer.is_some() || o.from.is_some() || o.write_base) {
+        return bad("--ephemeral keeps nothing; it goes with neither --layer, --from nor --write-base");
+    }
+    if o.write_base && (o.layer.is_some() || o.from.is_some()) {
+        return bad("--write-base is for a start on the instance's own images");
+    }
+    if o.from.is_none() && (o.observe.is_some() || o.attempts.is_some() || o.set_clock) {
+        return bad("--observe, --attempts and --set-clock need --from");
+    }
+    if o.attempts.is_some_and(|n| !(1..=20).contains(&n)) {
+        return bad("--attempts takes 1 to 20");
+    }
+    if o.attempts.is_some_and(|n| n > 1) && o.observe.is_none() {
+        return bad("--attempts needs --observe, which is what an attempt can fail");
+    }
+    if o.observe.is_some_and(|n| !(1..=3600).contains(&n)) {
+        return bad("--observe takes 1 to 3600 seconds");
+    }
+    if let Some(n) = &o.layer {
+        store::check_name(store::What::Layer, n)?;
+    }
+    if let Some(n) = &o.from {
+        store::check_name(store::What::Snapshot, n)?;
+    }
+    Ok(())
+}
+
+/// Refuse a resolved launch a session cannot have.
+fn vet(name: &str, report: &instance::InstanceReport, options: &StartOptions) -> Result<()> {
+    // The overlays of a restore are copied later, by the supervisor.
+    let later = |n: &&launch::Note| !(options.from.is_some() && n.code == "overlay_missing");
+    let launch_problems: Vec<&launch::Note> = report.launch.problems.iter().filter(later).collect();
+    if !report.launchable_here && !(report.problems.is_empty() && launch_problems.is_empty()) {
         let reasons: Vec<&str> = report
             .problems
             .iter()
-            .chain(report.launch.problems.iter())
+            .chain(launch_problems.iter().copied())
             .map(|n| n.message.as_str())
             .collect();
         return Err(Error::invalid(
             "instance_not_launchable",
-            format!("{instance_name} cannot start: {}", reasons.join("; ")),
+            format!("{name} cannot start: {}", reasons.join("; ")),
         )
         .with_details(
-            json!({ "state": report.state, "problems": report.problems, "launch_problems": report.launch.problems }),
+            json!({ "state": report.state, "problems": report.problems, "launch_problems": launch_problems }),
         ));
     }
     // ACCEL may carry the accelerator's options, as tcg,thread=multi does; the
     // requirement names the accelerator, which QMP later reports bare.
-    if let Some(want) = &req.options.require_accel
+    if let Some(want) = &options.require_accel
         && report.launch.qemu.accel.value.split(',').next() != Some(want.as_str())
     {
         return Err(Error::unsupported(
@@ -1026,10 +1493,16 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             ),
         ));
     }
-    if req.options.ephemeral && !report.launch.snapshot {
+    if options.ephemeral && !report.launch.snapshot {
         return Err(Error::internal(
             "snapshot_not_planned",
             "ephemeral start resolved without -snapshot",
+        ));
+    }
+    if (options.layer.is_some() || options.from.is_some()) && report.launch.snapshot {
+        return Err(Error::invalid(
+            "invalid_arguments",
+            "SNAPSHOT=1 is set, which keeps nothing; unset it for --layer or --from",
         ));
     }
     for l in &report.launch.listeners {
@@ -1040,10 +1513,166 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             ));
         }
     }
+    Ok(())
+}
 
-    let lock = InstanceLock::acquire(&report.directory).map_err(|e| {
+/// A snapshot a start is about to resume, read and locked.
+struct From {
+    file: store::SnapshotFile,
+    dir: PathBuf,
+    lock: store::EntryLock,
+}
+
+/// Refuse a snapshot this launch cannot resume, before anything is made.
+fn vet_snapshot(
+    name: &str,
+    file: &store::SnapshotFile,
+    report: &instance::InstanceReport,
+    facts: &compat_record::Facts,
+) -> Result<()> {
+    let build_id = report.build.build_info["build_id"].as_str();
+    let product = report.product.code.clone().or(report.product.builder_default.clone());
+    let now = compat_record::Compat::of(&report.launch, facts, build_id, product.as_deref())?;
+    let mut mismatches = compat_record::compare(&file.compat, &now);
+    mismatches.extend(
+        file.base
+            .differences(&compat_record::base_of(&report.launch, build_id)?),
+    );
+    if mismatches.is_empty() {
+        return Ok(());
+    }
+    Err(compat_record::incompatible(
+        name,
+        &mismatches,
+        &file.origin.launched_with,
+    ))
+}
+
+/// The overlays a start writes to, held from here on, and removed again unless
+/// the session takes them over when the start made them.
+struct Held<'a> {
+    repo: &'a Repo,
+    instance: &'a str,
+    dir: PathBuf,
+    /// None once passed on.
+    lock: Option<store::EntryLock>,
+    made: Option<Made>,
+}
+
+/// What a start made and has to take back when it fails.
+enum Made {
+    Layer(String),
+    Copy,
+}
+
+impl Drop for Held<'_> {
+    fn drop(&mut self) {
+        let (Some(made), Some(lock)) = (self.made.take(), self.lock.take()) else {
+            return;
+        };
+        let _ = match made {
+            Made::Layer(n) => store::remove_locked(self.repo, store::What::Layer, self.instance, &n, lock).map(|_| ()),
+            Made::Copy => store::delete_locked(&self.dir, lock),
+        };
+    }
+}
+
+pub fn start(mut req: StartRequest) -> Result<Record> {
+    crate::profile::apply_runtime(&mut req.options)?;
+    check_options(&req.options)?;
+    let reserved = match &req.session {
+        Some(id) => Some(reservation_for_start(req.repo, id, req.instance)?),
+        None => None,
+    };
+    let instance_name = match (&reserved, req.instance) {
+        (Some(r), _) => r.instance.clone(),
+        (None, Some(n)) => n.to_string(),
+        (None, None) => {
+            return Err(Error::invalid(
+                "invalid_arguments",
+                "name an instance or pass --session with a reservation",
+            ));
+        }
+    };
+    instance::check_name(&instance_name)?;
+    let id = match &reserved {
+        Some(r) => r.id.clone(),
+        None => new_id()?,
+    };
+    let state = state_root(req.repo);
+    let paths = Paths::new(&state, &runtime_root(), &id);
+    sweep_copies(&state);
+    if req.options.layer.is_some() || req.options.from.is_some() {
+        store::sweep_partials(req.repo);
+    }
+
+    // The snapshot first: its guest already has a display, so a caller who
+    // names none gets that one rather than the instance's.
+    let snapshot_name = req.options.from.clone();
+    let early = match &snapshot_name {
+        Some(n) => {
+            let dir = store::entry_dir(req.repo, store::What::Snapshot, &instance_name, n)?;
+            if !dir.is_dir() {
+                return Err(store::not_found(store::What::Snapshot, &instance_name, n));
+            }
+            let file = store::SnapshotFile::read(&dir)?;
+            if req.options.display.is_none() && req.options.gl.is_none() {
+                req.options.display = file.origin.launched_with.display.clone();
+                req.options.gl = file.origin.launched_with.gl;
+            }
+            Some(file)
+        }
+        None => None,
+    };
+    let channel = early.as_ref().map_or_else(|| id.clone(), |f| f.channel.clone());
+
+    // Forwards that name their host port are fixed now, and those that leave it
+    // open once nothing else is choosing one.
+    let specs = req.options.forwards.clone();
+    req.options.forwards = specs.iter().map(|f| forward_entry(f)).collect::<Result<_>>()?;
+    let mut env = session_env(&paths, &id, &channel, &req.options);
+
+    // Resolve first. Nothing is created or locked for a launch that cannot work.
+    let caller_env: BTreeMap<String, String> = std::env::vars().collect();
+    let resolve = |options: &StartOptions, env: &BTreeMap<String, String>, ports: launch::Ports| {
+        instance::inspect(
+            req.repo,
+            req.registry,
+            &instance_name,
+            &launch_request(req.repo, &caller_env, options, env, ports),
+            req.host,
+        )
+    };
+    let mut report = resolve(&req.options, &env, launch::Ports::default())?;
+    // The boot profile is headless: a mode that would open a window on this
+    // host gets its VNC counterpart, unless the caller chose a display.
+    if let Some(mode) = crate::profile::boot_display(&req.options, &report.launch.display.requested.value) {
+        req.options.display = Some(mode);
+        report = resolve(&req.options, &env, launch::Ports::default())?;
+    }
+    vet(&instance_name, &report, &req.options)?;
+    if let (Some(n), Some(file), Some(_)) = (&snapshot_name, &early, req.options.observe) {
+        observable(n, file, &report, req.registry)?;
+    }
+    let mut facts = None;
+    if snapshot_name.is_some() {
+        unsupported(&report.snapshot_support)?;
+        // Hashing the kernels and QEMU takes a moment, so before any lock that
+        // another start waits for.
+        facts = Some((
+            compat_record::sources(&report.launch)?,
+            compat_record::facts(&report.launch)?,
+        ));
+    }
+
+    let mode = if req.options.ephemeral || req.options.layer.is_some() || snapshot_name.is_some() {
+        LockMode::Shared
+    } else {
+        LockMode::Exclusive
+    };
+    let lock = InstanceLock::acquire(&report.directory, mode).or_else(|e| {
         if e.code != "instance_busy" {
-            return e;
+            return Err(e);
         }
         // A start that won the lock a moment ago writes its record just after;
         // give it that moment so the refusal can name the session.
@@ -1052,19 +1681,183 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         let mut builds = crate::build::active_for(req.repo, &report.directory);
         while active.is_empty() && builds.is_empty() && Instant::now() < until {
             std::thread::sleep(Duration::from_millis(50));
+            // Nothing says who had it, so it may have been nobody for long.
+            if let Ok(lock) = InstanceLock::acquire(&report.directory, mode) {
+                return Ok(lock);
+            }
             active = active_for(&state, &report.directory);
             builds = crate::build::active_for(req.repo, &report.directory);
         }
-        e.with_details(json!({ "sessions": active, "builds": builds }))
+        Err(e.with_details(json!({ "sessions": active, "builds": builds })))
     })?;
+    if !lock.is_current(&report.directory) {
+        return Err(Error::conflict(
+            "instance_busy",
+            format!("{instance_name} was removed while it was being locked"),
+        ));
+    }
+    // Again now that nothing can rebuild the instance: a build may have ended
+    // since, and a layer must not be recorded over its new disks with the old
+    // build's ID. Whatever was concluded from the first look is concluded again
+    // from this one.
+    let report = resolve(&req.options, &env, launch::Ports::default())?;
+    vet(&instance_name, &report, &req.options)?;
+    let writes_base = mode == LockMode::Exclusive && !report.launch.snapshot;
+    if writes_base && !req.options.write_base {
+        let base = compat_record::base_of(&report.launch, report.build.build_info["build_id"].as_str())?;
+        store::dependents(req.repo, &instance_name, Some(&base))?.refuse(
+            &instance_name,
+            "a session that writes its images would make them unusable; use --ephemeral or --layer, or --write-base to do it anyway",
+        )?;
+    }
 
-    for f in &report.launch.forwards {
-        let free = if f.protocol == "udp" {
-            udp_free(&f.host_address, f.host_port)
+    // Read again once locked, since it may have been replaced meanwhile.
+    let from = match &snapshot_name {
+        Some(n) => {
+            let lock = store::lock_entry(req.repo, store::What::Snapshot, &instance_name, n, false)?;
+            let dir = store::entry_dir(req.repo, store::What::Snapshot, &instance_name, n)?;
+            let file = store::SnapshotFile::read(&dir)?;
+            if early.as_ref().is_some_and(|e| e.tag != file.tag) {
+                return Err(Error::conflict(
+                    "snapshot_busy",
+                    format!("snapshot {n} was replaced while it was being read; try again"),
+                ));
+            }
+            Some(From { file, dir, lock })
+        }
+        None => None,
+    };
+
+    let starting = StartLock::acquire()?;
+    // Another start may have taken the reservation up since, and holds this
+    // lock until its record says so. From here on the session's directories are
+    // this one's to make, and to remove when it is refused.
+    if reserved.is_some() {
+        reservation_for_start(req.repo, &id, req.instance)?;
+    }
+    let shared_with: Vec<String> = active_for(&state, &report.directory)
+        .into_iter()
+        .filter(|s| *s != id)
+        .collect();
+    let claimed = claimed_ports(&state);
+    let free = |proto: &str, addr: &str, port: u16| {
+        !claimed.iter().any(|(p, n)| p == proto && *n == port)
+            && if proto == "udp" {
+                udp_free(addr, port)
+            } else {
+                tcp_free(addr, port)
+            }
+    };
+    // Forwards whose host port was left open.
+    for (spec, entry) in specs.iter().zip(req.options.forwards.iter_mut()) {
+        for _ in 0..50 {
+            let f = launch::parse_hostfwd(entry).ok_or_else(|| Error::internal("invalid_forward", entry.clone()))?;
+            if free(&f.protocol, &f.host_address, f.host_port) || forward_entry(spec)? == *entry {
+                break;
+            }
+            *entry = forward_entry(spec)?;
+        }
+    }
+    let mut ports = launch::Ports::default();
+    let mut allocated = Vec::new();
+    if mode == LockMode::Shared && !shared_with.is_empty() {
+        // The instance's own ports go to whoever came first. Beside a neighbour
+        // on the same instance any that is taken moves, whoever has it, since
+        // the caller reads the endpoints then anyway. Alone, it is refused below.
+        let mut taken: Vec<u16> = req
+            .options
+            .forwards
+            .iter()
+            .filter_map(|f| launch::parse_hostfwd(f))
+            .map(|f| f.host_port)
+            .collect();
+        for l in &report.launch.listeners {
+            let Some(port) = l.port else { continue };
+            if !matches!(l.kind, "ssh" | "qemu_vnc" | "engine_vnc") || free("tcp", &l.address, port) {
+                continue;
+            }
+            let new = free_port(&claimed, &taken)?;
+            taken.push(new);
+            match l.kind {
+                "ssh" => ports.ssh = Some(new),
+                "qemu_vnc" => ports.vnc_display = Some(new - 5900),
+                _ => ports.engine_vnc = Some(new),
+            }
+            allocated.push(if l.kind == "qemu_vnc" { "vnc" } else { l.kind });
+        }
+    }
+
+    // The disks: where they will be, then everything that can refuse them, and
+    // only then anything on disk.
+    let layer_dir = req
+        .options
+        .layer
+        .as_ref()
+        .map(|n| store::entry_dir(req.repo, store::What::Layer, &instance_name, n))
+        .transpose()?;
+    let mut held: Option<Held> = None;
+    let mut layer_created = false;
+    let mut space = Space::default();
+    let build_id = report.build.build_info["build_id"].as_str().map(str::to_string);
+    if let (Some(dir), None) = (&layer_dir, &from) {
+        let name = req.options.layer.as_deref().unwrap_or_default();
+        if dir.exists() {
+            let l = store::lock_entry(req.repo, store::What::Layer, &instance_name, name, true)?;
+            reopen_layer(&state, dir, name, &report, build_id.as_deref())?;
+            held = Some(Held {
+                repo: req.repo,
+                instance: &instance_name,
+                dir: dir.clone(),
+                lock: Some(l),
+                made: None,
+            });
         } else {
-            tcp_free(&f.host_address, f.host_port)
-        };
-        if !free {
+            let base = compat_record::base_of(&report.launch, build_id.as_deref())?;
+            let new = store::Staging::new(req.repo, store::What::Layer, &instance_name)?;
+            let disks = store::create_overlays(&store::qemu_img(&report.launch)?, &report.launch, &new.dir)?;
+            store::LayerFile {
+                name: name.to_string(),
+                instance: instance_name.clone(),
+                state: store::LayerState::Ready,
+                created_at: now(),
+                origin: store::LayerOrigin::new_layer(),
+                base,
+                disks,
+                ..Default::default()
+            }
+            .write(&new.dir)?;
+            let (dir, l) = new.publish(name)?;
+            held = Some(Held {
+                repo: req.repo,
+                instance: &instance_name,
+                dir,
+                lock: Some(l),
+                made: Some(Made::Layer(name.to_string())),
+            });
+            layer_created = true;
+        }
+    }
+    let disks_dir = match (&layer_dir, &from) {
+        (Some(d), _) => Some(d.clone()),
+        (None, Some(_)) => Some(paths.disks()),
+        (None, None) => None,
+    };
+    if let Some(d) = &disks_dir {
+        env.insert("LAYER_DIR".into(), d.display().to_string());
+    }
+    if let Some(f) = &from {
+        env.insert("LOADVM".into(), f.file.tag.clone());
+        env.insert("START_PAUSED".into(), "1".into());
+    }
+    if !req.options.forwards.is_empty() {
+        env.insert("HOSTFWD".into(), req.options.forwards.join(" "));
+    }
+    // Again with everything settled and the instance locked, so the record
+    // says what the launcher will do and not what it would have done.
+    let report = resolve(&req.options, &env, ports)?;
+    vet(&instance_name, &report, &req.options)?;
+    for f in &report.launch.forwards {
+        if !free(&f.protocol, &f.host_address, f.host_port) {
             return Err(Error::conflict(
                 "port_in_use",
                 format!(
@@ -1077,7 +1870,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     }
     if let Some(vnc) = report.launch.listeners.iter().find(|l| l.kind == "qemu_vnc")
         && let Some(p) = vnc.port
-        && !tcp_free(&vnc.address, p)
+        && !free("tcp", &vnc.address, p)
     {
         return Err(Error::conflict(
             "port_in_use",
@@ -1085,11 +1878,82 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         ));
     }
 
+    if let (Some(n), Some(f), Some((sources, facts))) = (&snapshot_name, &from, facts) {
+        unsupported(&report.snapshot_support)?;
+        let facts = if compat_record::sources(&report.launch)? == sources {
+            facts
+        } else {
+            compat_record::facts(&report.launch)?
+        };
+        vet_snapshot(n, &f.file, &report, &facts)?;
+        // Before the space is counted, which it takes some of.
+        if let (Some(dir), Some(name)) = (&layer_dir, &req.options.layer)
+            && fs::symlink_metadata(dir).is_ok()
+        {
+            replace_unfinished(req.repo, &instance_name, name, dir)?;
+        }
+        let target = match &layer_dir {
+            Some(_) => store::root(req.repo, store::What::Layer),
+            None => state.clone(),
+        };
+        private_dir(&target)?;
+        let overlays: Vec<PathBuf> = f.file.disks.iter().map(|d| f.dir.join(&d.file)).collect();
+        let plan = store::plan_copy(&overlays, &target, 0, store::reserved_bytes(&state, &target))?;
+        plan.require(&target)?;
+        space = Space {
+            method: plan.method.to_string(),
+            needed_bytes: plan.needed_bytes,
+            available_bytes: plan.available_bytes,
+        };
+        if let Some(name) = &req.options.layer {
+            let new = store::Staging::new(req.repo, store::What::Layer, &instance_name)?;
+            store::LayerFile {
+                name: name.clone(),
+                instance: instance_name.clone(),
+                state: store::LayerState::Restoring,
+                created_at: now(),
+                origin: store::LayerOrigin::of_snapshot(n, &f.file.origin.session),
+                base: f.file.base.clone(),
+                disks: f
+                    .file
+                    .disks
+                    .iter()
+                    .map(|d| store::StoredDisk {
+                        // A layer's files grow; only a snapshot's have a length
+                        // to hold them to.
+                        file_bytes: None,
+                        ..d.clone()
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+            .write(&new.dir)?;
+            let (dir, l) = new.publish(name)?;
+            held = Some(Held {
+                repo: req.repo,
+                instance: &instance_name,
+                dir,
+                lock: Some(l),
+                made: Some(Made::Layer(name.clone())),
+            });
+            layer_created = true;
+        }
+    }
+
     private_dir(&state)?;
     private_dir(&paths.dir)?;
     private_dir(paths.runtime.parent().unwrap_or(Path::new("/tmp")))?;
     private_dir(&paths.runtime)?;
     private_dir(&paths.tmp)?;
+    if from.is_some() && layer_dir.is_none() {
+        held = Some(Held {
+            repo: req.repo,
+            instance: &instance_name,
+            lock: Some(store::make_locked_dir(&paths.disks())?),
+            dir: paths.disks(),
+            made: Some(Made::Copy),
+        });
+    }
 
     let plan = &report.launch;
     let endpoint = |kind: &str| {
@@ -1107,6 +1971,48 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             expires_unix,
         }
     });
+    let disks = Disks {
+        mode: match (&layer_dir, &from) {
+            (Some(_), _) => DiskMode::Layer,
+            (None, Some(_)) => DiskMode::Copy,
+            (None, None) if plan.snapshot => DiskMode::Ephemeral,
+            (None, None) => DiskMode::Base,
+        },
+        layer: req.options.layer.clone(),
+        layer_created,
+        directory: disks_dir.clone(),
+        files: plan
+            .disks
+            .iter()
+            .map(|d| {
+                let base = PathBuf::from(&d.path.value);
+                let over = plan.overlays.iter().find(|o| o.role == d.role);
+                DiskFile {
+                    role: d.role.to_string(),
+                    path: over.map_or_else(|| base.clone(), |o| PathBuf::from(&o.path)),
+                    base: over.map(|_| base),
+                    source: "instance".into(),
+                    // -snapshot writes to temporary files of QEMU's own.
+                    read_only: plan.snapshot,
+                }
+            })
+            .collect(),
+        instance_lock: mode,
+    };
+    let restore = from.as_ref().zip(snapshot_name.as_ref()).map(|(f, n)| Restore {
+        snapshot: n.clone(),
+        created_at: f.file.created_at.clone(),
+        origin_session: f.file.origin.session.clone(),
+        origin_channel: f.file.channel.clone(),
+        layer: req.options.layer.clone(),
+        phase: "copying".into(),
+        space,
+        baseline: f.file.baseline.clone(),
+        baseline_problem: f.file.baseline_problem.clone(),
+        prompt_seen: f.file.console.prompt_seen,
+        nic: f.file.nic.clone(),
+        ..Default::default()
+    });
     let mut record = Record {
         record_version: RECORD_VERSION,
         id: id.clone(),
@@ -1115,11 +2021,13 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         repo_root: req.repo.root.clone(),
         state: SessionState::Starting,
         created_at: now.clone(),
+        started_at: Some(now.clone()),
         updated_at: now,
         host: json!({ "hostname": hostname(), "os": req.host.os(), "machine": req.host.machine() }),
         options: req.options.clone(),
         session_env: env.clone(),
         summary: json!({
+            "kind": if restore.is_some() { Kind::Restore } else { Kind::Boot },
             "device": plan.device.value,
             "arch": plan.arch.value,
             "product": report.product.code.clone().or(report.product.builder_default.clone()),
@@ -1140,6 +2048,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             "forwards": plan.forwards,
             "qmp": paths.qmp,
             "serial": paths.serial,
+            "allocated": allocated,
         }),
         paths: paths.clone(),
         launch: serde_json::to_value(plan).expect("plans serialize"),
@@ -1162,14 +2071,35 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         identity: json!({
             "runtime": crate::identity::runtime_build(),
             "launch_profile": req.options.profile.clone().unwrap_or_else(|| "default".into()),
-            "montero_session": id,
+            "montero_session": channel,
             // The whole manifest, so a later rebuild of the instance cannot
             // change which build this session is reported as.
             "instance_build": report.build.build_info,
             "last_check": null,
         }),
+        kind: if restore.is_some() { Kind::Restore } else { Kind::Boot },
+        disks: Some(disks),
+        channel: channel.clone(),
+        operation: None,
+        interrupted: None,
+        snapshots: Vec::new(),
+        snapshot_support: json!(report.snapshot_support),
+        restore,
+        extra: BTreeMap::new(),
     };
-    record.event(format!("created; lock {}", lock.path.display()));
+    record.event(format!(
+        "created; lock {} {}",
+        lock.path.display(),
+        if mode == LockMode::Shared {
+            "shared"
+        } else {
+            "exclusive"
+        }
+    ));
+    if let Some(v) = &record.restore {
+        let what = format!("restoring snapshot {} of session {}", v.snapshot, v.origin_session);
+        record.event(what);
+    }
     if let Some(l) = &record.lease {
         record.event(format!("lease {} s, until {}", l.seconds, l.expires_at));
     }
@@ -1224,15 +2154,38 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             &serde_json::to_vec_pretty(&record).expect("records serialize"),
         )?;
     }
+    // From here the record says which ports and space this session has, and its
+    // supervisor owns the disks.
+    if let Some(h) = &mut held {
+        h.made = None;
+    }
+    if let Some(d) = &layer_dir {
+        let _ = store::LayerFile::read(d).and_then(|mut l| {
+            l.last_session = Some(id.clone());
+            l.last_started_at = record.started_at.clone();
+            l.write(d)
+        });
+    }
+    drop(starting);
 
-    let fd = lock.into_raw_fd();
+    // Kept here until the supervisor has its copies: were they let go first,
+    // somebody else's layer could have the name by the time a failed spawn is
+    // cleared up after.
+    let disk_lock = held.as_mut().and_then(|h| h.lock.take());
+    let mut fds = vec![("QENGINE_LOCK_FD", lock.fd())];
+    if let Some(l) = &disk_lock {
+        fds.push(("QENGINE_LAYER_LOCK_FD", l.fd()));
+    }
+    if let Some(f) = &from {
+        fds.push(("QENGINE_SNAPSHOT_LOCK_FD", f.lock.fd()));
+    }
     let mut cmd = Command::new(&req.program);
     cmd.arg("--root")
         .arg(&req.repo.root)
         .arg("__supervise")
         .arg(&id)
         .envs(&env)
-        .env("QENGINE_LOCK_FD", fd.to_string())
+        .envs(fds.iter().map(|(k, fd)| (k, fd.to_string())))
         .env("QENGINE_STATE_DIR", &state)
         .env("TMPDIR", &paths.tmp)
         .stdin(Stdio::null())
@@ -1241,6 +2194,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     if let Some(b) = &req.options.audio_backend {
         cmd.env("AUDIODEV_BACKEND", b);
     }
+    let passed: Vec<RawFd> = fds.iter().map(|(_, fd)| *fd).collect();
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -1248,35 +2202,40 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             if libc::setsid() < 0 {
                 return Err(std::io::Error::last_os_error());
             }
-            // Keep the lock across exec, into the supervisor and on to QEMU.
-            if libc::fcntl(fd, libc::F_SETFD, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
+            // Keep the locks across exec, into the supervisor.
+            for fd in &passed {
+                if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
             }
             Ok(())
         });
     }
-    let spawned = cmd.spawn();
-    // SAFETY: the descriptor came from into_raw_fd above and is ours to close;
-    // the supervisor holds its own copy now.
-    unsafe { libc::close(fd) };
-    let mut child = match spawned {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            let r = update(&paths, |r| {
+            abandon_disks(req.repo, &record, disk_lock);
+            let _ = fs::remove_dir_all(&paths.runtime);
+            update(&paths, |r| {
                 r.state = SessionState::Failed;
                 r.failure = Some(Failure {
                     code: "supervisor_spawn_failed".into(),
                     message: e.to_string(),
                 });
             })?;
-            let _ = fs::remove_dir_all(&paths.runtime);
             return Err(
-                Error::internal("supervisor_spawn_failed", e.to_string()).with_details(json!({ "session": r.id }))
+                Error::internal("supervisor_spawn_failed", e.to_string()).with_details(json!({ "session": id }))
             );
         }
     };
+    // The supervisor holds its own copies now.
+    drop((lock, disk_lock, from));
 
-    let deadline = Instant::now() + req.wait;
+    let deadline = Instant::now()
+        + req.wait.unwrap_or_else(|| {
+            let copy = record.restore.as_ref().map_or(0, |v| v.space.needed_bytes);
+            default_wait(&record.options, copy)
+        });
     loop {
         let r = read_record(&paths.dir)?;
         if r.state != SessionState::Starting {
@@ -1299,8 +2258,13 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                             "the session ended while starting".to_string(),
                         ),
                     };
-                    Err(Error::new(Status::GuestFailure, &code, message)
-                        .with_details(json!({ "session": r.id, "record": r })))
+                    // A restore that was stopped did not fail.
+                    let status = match code.as_str() {
+                        "cancelled" | "lease_expired" if r.kind == Kind::Restore => Status::Cancelled,
+                        _ => Status::GuestFailure,
+                    };
+                    Err(Error::new(status, &code, message)
+                        .with_details(json!({ "session": r.id, "reason": last_reason(&r), "record": r })))
                 }
             };
         }
@@ -1345,7 +2309,7 @@ fn reap(child: &mut Child) {
     let _ = child.try_wait();
 }
 
-fn log(paths: &Paths, msg: &str) {
+pub(crate) fn log(paths: &Paths, msg: &str) {
     if let Ok(mut f) = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1526,7 +2490,15 @@ impl Follower {
         let Ok(target) = crate::guest::SshTarget::from_record(r) else {
             return;
         };
-        let (boot, cursor) = self.last.lock().map(|g| g.clone()).unwrap_or_default();
+        let (mut boot, mut cursor) = self.last.lock().map(|g| g.clone()).unwrap_or_default();
+        // A restored guest's journal begins with the origin's, which is not
+        // this session's to report.
+        if cursor.is_empty()
+            && let Some(c) = crate::guest::journal_from(r)
+            && let Some(b) = r.access.as_ref().and_then(|a| a.boot_id.as_ref())
+        {
+            (boot, cursor) = (b.replace('-', ""), c);
+        }
         let all = "exec journalctl -b 0 -o json --no-pager -n all -f";
         let remote = if cursor.is_empty() {
             all.to_string()
@@ -1581,42 +2553,132 @@ impl Follower {
     }
 }
 
+/// A descriptor `start` handed down, closed on exec from here on: everything
+/// this process starts would otherwise keep the lock for as long as it runs. The
+/// launcher is given it back by itself.
+fn handed(var: &str) -> Option<RawFd> {
+    let fd: RawFd = std::env::var(var).ok()?.parse().ok()?;
+    // SAFETY: fcntl on a number from the environment; a bad one fails.
+    (fd > 2 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0).then_some(fd)
+}
+
+/// Whether a descriptor holds the instance's lock in the mode given. Asking for
+/// another mode than it has would change it: LOCK_EX tries to upgrade a shared
+/// lock and drops it, and LOCK_SH quietly downgrades an exclusive one.
+fn holds_instance(fd: RawFd, path: &Path, mode: LockMode) -> bool {
+    let op = match mode {
+        LockMode::Exclusive => libc::LOCK_EX,
+        LockMode::Shared => libc::LOCK_SH,
+    };
+    // SAFETY: fstat and flock on an open descriptor.
+    unsafe {
+        let mut st: libc::stat = std::mem::zeroed();
+        libc::fstat(fd, &mut st) == 0
+            && fs::metadata(path).is_ok_and(|m| m.dev() == st.st_dev as u64 && m.ino() == st.st_ino as u64)
+            && libc::flock(fd, op | libc::LOCK_NB) == 0
+    }
+}
+
+/// How one QEMU ended, for the supervisor to go on from.
+struct VmEnd {
+    status: std::process::ExitStatus,
+    /// The session got to running.
+    running: bool,
+    /// Why the restore attempt it was for failed.
+    failed: Option<Reason>,
+}
+
+impl VmEnd {
+    /// An attempt that never started QEMU, as the end of one.
+    fn without(why: Reason) -> VmEnd {
+        use std::os::unix::process::ExitStatusExt;
+        VmEnd {
+            status: std::process::ExitStatus::from_raw(1 << 8),
+            running: false,
+            failed: Some(why),
+        }
+    }
+}
+
+struct Supervisor<'a> {
+    repo: &'a Repo,
+    id: &'a str,
+    paths: Paths,
+    /// The record as last read.
+    current: Record,
+    /// The instance's lock, which QEMU inherits.
+    instance_lock: RawFd,
+    /// The layer's or the copy's, which it inherits too.
+    disk_lock: Option<store::EntryLock>,
+    /// The snapshot's, shared, until nothing will copy it again.
+    snapshot_lock: Option<store::EntryLock>,
+    lease_at: Option<u64>,
+    lease_fired: bool,
+}
+
+fn reason_of(code: &str, e: &Error) -> Reason {
+    Reason {
+        code: code.into(),
+        message: e.message.clone(),
+        problems: Vec::new(),
+    }
+}
+
 /// The detached half of `start`: runs the launcher, records what started and
-/// how it ended, then releases the instance by exiting.
+/// how it ended, then releases the instance by exiting. A restore may run it
+/// more than once, each time over a new copy of the snapshot.
 pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
     check_id(id)?;
     let state = state_root(repo);
     let record = read_record(&state.join(id))?;
     let paths = record.paths.clone();
-    let lock_fd: Option<RawFd> = std::env::var("QENGINE_LOCK_FD").ok().and_then(|v| v.parse().ok());
+    // Launch only under the locks start took: each inherited descriptor must be
+    // the file at its path and hold it. QENGINE_SESSION in the environment
+    // alone is not that proof.
+    let disks = record.disks.clone().unwrap_or_default();
+    let mut lock_ok = true;
+    let instance_lock = handed("QENGINE_LOCK_FD")
+        .filter(|fd| holds_instance(*fd, &record.instance_dir.join(".run.lock"), disks.instance_lock));
+    let mut adopt = |var: &str, dir: &Path, exclusive: bool| {
+        // SAFETY: start passed the descriptor for this process alone.
+        let lock = handed(var).and_then(|fd| unsafe { store::EntryLock::adopt(fd, exclusive, dir) }.ok());
+        lock_ok &= lock.is_some();
+        lock
+    };
+    let disk_lock = disks
+        .directory
+        .as_ref()
+        .and_then(|d| adopt("QENGINE_LAYER_LOCK_FD", d, true));
+    let snapshot = match &record.restore {
+        Some(v) => Some(store::entry_dir(
+            repo,
+            store::What::Snapshot,
+            &record.instance,
+            &v.snapshot,
+        )?),
+        None => None,
+    };
+    let snapshot_lock = snapshot
+        .as_ref()
+        .and_then(|d| adopt("QENGINE_SNAPSHOT_LOCK_FD", d, false));
     log(
         &paths,
         &format!(
-            "supervisor {} for {} holding lock fd {lock_fd:?}",
+            "supervisor {} for {} holding lock fd {instance_lock:?}, disks {:?}, snapshot {:?}",
             std::process::id(),
-            record.instance
+            record.instance,
+            disk_lock.as_ref().map(|l| l.fd()),
+            snapshot_lock.as_ref().map(|l| l.fd())
         ),
     );
-    // Launch only under the lock start took: the inherited descriptor must be
-    // the instance's .run.lock and hold it. QENGINE_SESSION in the environment
-    // alone is not that proof.
-    let lock_path = record.instance_dir.join(".run.lock");
-    let lock_ok = lock_fd.is_some_and(|fd| {
-        // SAFETY: fstat and flock on a descriptor number from the environment;
-        // a bad number fails both.
-        unsafe {
-            let mut st: libc::stat = std::mem::zeroed();
-            let same = libc::fstat(fd, &mut st) == 0
-                && fs::metadata(&lock_path).is_ok_and(|m| m.dev() == st.st_dev as u64 && m.ino() == st.st_ino as u64);
-            same && libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) == 0
-        }
-    });
     let me = process::identify(std::process::id() as i32);
     let r = update(&paths, |r| {
         r.supervisor = me.clone();
         r.event("supervisor started");
     })?;
-    if !lock_ok || r.state != SessionState::Starting || r.qemu.is_some() {
+    let Some(instance_lock) =
+        instance_lock.filter(|_| lock_ok && r.state == SessionState::Starting && r.qemu.is_none())
+    else {
         update(&paths, |r| {
             if r.state.terminal() {
                 return;
@@ -1624,12 +2686,24 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
             r.state = SessionState::Failed;
             r.failure = Some(Failure {
                 code: "lock_not_held".into(),
-                message: "the supervisor was not handed the instance lock for a starting session".into(),
+                message: "the supervisor was not handed the locks of a starting session".into(),
             });
         })?;
         return Ok(());
-    }
-    if r.stop_requested_at.is_some() {
+    };
+    let mut sup = Supervisor {
+        repo,
+        id,
+        paths: paths.clone(),
+        lease_at: record.lease.as_ref().map(|l| l.expires_unix),
+        lease_fired: false,
+        current: r,
+        instance_lock,
+        disk_lock,
+        snapshot_lock,
+    };
+    if sup.current.stop_requested_at.is_some() {
+        abandon_disks(repo, &sup.current, sup.disk_lock.take());
         update(&paths, |r| {
             r.state = SessionState::Failed;
             r.failure = Some(Failure {
@@ -1641,241 +2715,971 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
         remove_runtime(&paths, id);
         return Ok(());
     }
-
-    let open_log = || {
-        OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&paths.launcher_log)
-            .map_err(|e| Error::io("opening", &paths.launcher_log, e))
+    let end = match &snapshot {
+        Some(dir) => sup.restore(dir),
+        None => sup.run_vm(None).map(Some),
     };
-    let mut cmd = Command::new("/bin/bash");
-    cmd.arg(repo.run_instance()).args(["--name", &record.instance]);
-    if let Some(d) = &record.options.display {
-        cmd.args(["--display", d]);
-    }
-    match record.options.gl {
-        Some(true) => {
-            cmd.arg("--gl");
-        }
-        Some(false) => {
-            cmd.arg("--no-gl");
-        }
-        None => {}
-    }
-    cmd.stdin(Stdio::null()).stdout(open_log()?).stderr(open_log()?);
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    let end = match end {
+        Ok(end) => end,
         Err(e) => {
-            update(&paths, |r| {
-                r.state = SessionState::Failed;
-                r.failure = Some(Failure {
-                    code: "launcher_spawn_failed".into(),
-                    message: e.to_string(),
-                });
+            // Nothing runs any more; say so and let the instance go.
+            log(&paths, &format!("giving up: {}", e.message));
+            abandon_disks(repo, &sup.current, sup.disk_lock.take());
+            sup.update(|r| {
+                if !r.state.terminal() {
+                    r.state = SessionState::Failed;
+                    r.failure.get_or_insert(Failure {
+                        code: e.code.clone(),
+                        message: e.message.clone(),
+                    });
+                }
             })?;
+            remove_runtime(&paths, id);
+            let _ = fs::remove_dir_all(&paths.tmp);
             return Ok(());
         }
     };
-    let pid = child.id() as i32;
-    let qemu = process::identify(pid);
-    update(&paths, |r| {
-        r.qemu = qemu.clone();
-        r.event(format!("launcher started as pid {pid}"));
-    })?;
-    log(&paths, &format!("launcher pid {pid}"));
+    sup.finish(end)
+}
 
-    let deadline = Instant::now() + Duration::from_secs(record.options.start_timeout.max(5));
-    let mut stop_sent = false;
-    let mut running = false;
-    let mut lease_fired = false;
-    let mut events: Option<Qmp> = None;
-    let mut events_retry = Instant::now();
-    let mut follower = Follower::new();
-    // From here on QEMU runs, so nothing may end this loop but QEMU's exit: a
-    // record that cannot be read or written (a full disk, say) is logged and
-    // worked around, never a reason to leave QEMU holding the instance. The
-    // lease deadline is taken once, so a record that cannot be read later
-    // cannot postpone it, and QEMU is only ever signalled through the child
-    // this process owns, never through a PID read back from the record.
-    let lease_at = record.lease.as_ref().map(|l| l.expires_unix);
-    let mut current = record.clone();
-    let status = loop {
-        if let Ok(Some(status)) = child.try_wait() {
-            break status;
+impl Supervisor<'_> {
+    /// Take the record as it is now, but for what an older qengine dropped from
+    /// it, which update() puts back.
+    fn reread(&mut self) -> Result<()> {
+        let mut r = read_record(&self.paths.dir)?;
+        let was = &mut self.current;
+        if r.restore.is_none() && was.restore.is_some() {
+            r.restore = was.restore.take();
+            r.kind = was.kind;
         }
-        match read_record(&paths.dir) {
-            Ok(r) => current = r,
-            Err(e) => log(&paths, &format!("reading the record: {}", e.message)),
+        r.disks = r.disks.or(was.disks.take());
+        if r.channel.is_empty() {
+            r.channel = std::mem::take(&mut was.channel);
         }
-        // The lease is the supervisor's to enforce, so it holds whatever happened
-        // to the client that set it.
-        if !lease_fired && lease_at.is_some_and(|at| unix_now() >= at) {
-            lease_fired = true;
-            log(&paths, "lease expired");
-            let _ = update(&paths, |r| {
-                r.stop_requested_at.get_or_insert_with(now);
+        self.current = r;
+        Ok(())
+    }
+
+    /// update(), putting back what an older qengine would have dropped from a
+    /// record it rewrote without knowing the fields.
+    fn update(&mut self, f: impl FnOnce(&mut Record)) -> Result<Record> {
+        let (kind, disks, channel, restore) = (
+            self.current.kind,
+            self.current.disks.clone(),
+            self.current.channel.clone(),
+            self.current.restore.clone(),
+        );
+        let r = update(&self.paths, |r| {
+            if r.restore.is_none() && restore.is_some() {
+                r.restore = restore;
+                r.kind = kind;
+            }
+            if r.disks.is_none() {
+                r.disks = disks;
+            }
+            if r.channel.is_empty() {
+                r.channel = channel;
+            }
+            f(r);
+        })?;
+        self.current = r.clone();
+        Ok(r)
+    }
+
+    /// Change the attempt under way.
+    fn attempt(&mut self, f: impl FnOnce(&mut Restore, &mut crate::restore::Attempt)) {
+        let _ = self.update(|r| {
+            if let Some(v) = &mut r.restore
+                && let Some(mut a) = v.attempts.pop()
+            {
+                f(v, &mut a);
+                v.attempts.push(a);
+            }
+        });
+    }
+
+    /// Why to give up now: a stop, or the lease.
+    fn ended(&mut self) -> Option<Reason> {
+        let _ = self.reread();
+        // The supervisor asks QEMU to stop for this too, which is no stop of
+        // the caller's.
+        if let Some(f) = self
+            .current
+            .failure
+            .as_ref()
+            .filter(|f| f.code == reason::ACCEL_UNAVAILABLE)
+        {
+            return Some(Reason {
+                code: f.code.clone(),
+                message: f.message.clone(),
+                problems: Vec::new(),
+            });
+        }
+        if self.lease_at.is_some_and(|at| unix_now() >= at) {
+            let secs = self.current.lease.as_ref().map_or(0, |l| l.seconds);
+            return Some(Reason {
+                code: reason::LEASE_EXPIRED.into(),
+                message: format!("the {secs} s lease ran out during the restore"),
+                problems: Vec::new(),
+            });
+        }
+        self.current.stop_requested_at.is_some().then(|| Reason {
+            code: reason::CANCELLED.into(),
+            message: "stopped during the restore".into(),
+            problems: Vec::new(),
+        })
+    }
+
+    /// Run the snapshot until the guest is up, once or as often as the caller
+    /// allows, and record every attempt. None when none got that far.
+    fn restore(&mut self, snapshot: &Path) -> Result<Option<VmEnd>> {
+        let target = self
+            .current
+            .disks
+            .as_ref()
+            .and_then(|d| d.directory.clone())
+            .ok_or_else(|| Error::internal("no_disks", "a restore without a directory for its disks"))?;
+        let files: Vec<PathBuf> = store::SnapshotFile::read(snapshot)?
+            .disks
+            .iter()
+            .map(|d| snapshot.join(&d.file))
+            .collect();
+        let attempts = self.current.options.attempts.unwrap_or(1).max(1);
+        for number in 1..=attempts {
+            let last = number == attempts;
+            let started = now();
+            self.update(|r| {
+                let v = r.restore.get_or_insert_default();
+                // Everything known about the guest was about the attempt before,
+                // which kept its own copy. This one is the origin's again.
+                v.phase = "copying".into();
+                v.resumed_at = None;
+                v.resumed_unix_ms = None;
+                v.rekeyed_at = None;
+                v.manifest = Value::Null;
+                v.resume_uptime_ns = None;
+                v.journal_cursor = None;
+                v.verified_at = None;
+                v.clock = Default::default();
+                v.attempts.push(crate::restore::Attempt {
+                    number,
+                    started_at: started,
+                    result: "running".into(),
+                    ..Default::default()
+                });
+                r.access = None;
+                r.boots.clear();
+                r.applications.clear();
+                r.engines.clear();
+                r.resets = 0;
+                r.guest_shutdown = None;
+                r.event(format!("restore attempt {number} of {attempts}"));
+            })?;
+            let mut running = false;
+            let mut end = None;
+            let failed = match self.copy(&files, &target, last) {
+                Err(why) => Some(why),
+                Ok(()) => {
+                    let mut vm = self.run_vm(Some(number))?;
+                    running = vm.running;
+                    let why = vm.failed.take();
+                    end = Some(vm);
+                    why
+                }
+            };
+            if running {
+                return Ok(end);
+            }
+            let why = failed.unwrap_or_else(|| Reason {
+                code: reason::LAUNCH_FAILED.into(),
+                message: "QEMU ended before the guest was up".into(),
+                problems: Vec::new(),
+            });
+            let over = matches!(why.code.as_str(), reason::CANCELLED | reason::LEASE_EXPIRED);
+            let evidence = self.keep_evidence(number);
+            let text = format!("restore attempt {number} {}: {}", why.code, why.message);
+            log(&self.paths, &text);
+            let again = !last && reason::retried(&why.code);
+            let _ = self.update(|r| {
+                // Copied, and left at the top as the last attempt's: another
+                // one empties it there when it begins.
+                let (boots, applications, resets) = (r.boots.clone(), r.applications.clone(), r.resets);
+                if let Some(v) = &mut r.restore {
+                    let clock = v.clock.clone();
+                    if !again {
+                        v.phase = "failed".into();
+                    }
+                    if let Some(a) = v.attempts.last_mut() {
+                        a.result = if over { "stopped" } else { "failed" }.into();
+                        a.ended_at = Some(now());
+                        a.reason = Some(why.clone());
+                        a.evidence = evidence;
+                        a.boots = boots;
+                        a.applications = applications;
+                        a.resets = resets;
+                        a.clock = clock;
+                    }
+                }
+                r.event(text);
+                if !again {
+                    r.failure = Some(Failure {
+                        code: match why.code.as_str() {
+                            reason::APP_UNSTABLE => "restore_unstable",
+                            c @ (reason::CANCELLED | reason::LEASE_EXPIRED) => c,
+                            _ => "restore_failed",
+                        }
+                        .into(),
+                        message: if attempts > 1 && !over {
+                            format!("attempt {number} of {attempts}: {}", why.message)
+                        } else {
+                            why.message.clone()
+                        },
+                    });
+                }
+            });
+            if !again {
+                return Ok(end);
+            }
+        }
+        Ok(None)
+    }
+
+    /// Fill the session's directory from the snapshot. The last copy lets the
+    /// snapshot go, so it can be removed while its guest runs.
+    fn copy(&mut self, files: &[PathBuf], target: &Path, last: bool) -> std::result::Result<(), Reason> {
+        if let Some(why) = self.ended() {
+            return Err(why);
+        }
+        let (dir, lease_at) = (self.paths.dir.clone(), self.lease_at);
+        let cancelled = move || {
+            lease_at.is_some_and(|at| unix_now() >= at)
+                || read_record(&dir).is_ok_and(|r| r.stop_requested_at.is_some())
+        };
+        let done = store::copy_files(files, target, &cancelled);
+        if last {
+            self.snapshot_lock = None;
+        }
+        match done {
+            Ok(d) => {
+                self.attempt(|v, a| {
+                    v.phase = "loading".into();
+                    a.copy_method = Some(d.method.to_string());
+                    a.copy_bytes = Some(d.bytes);
+                    a.copy_ms = Some(d.ms);
+                });
+                Ok(())
+            }
+            Err(e) => Err(self.ended().unwrap_or_else(|| {
+                let code = if e.code == reason::INSUFFICIENT_SPACE {
+                    reason::INSUFFICIENT_SPACE
+                } else {
+                    reason::COPY_FAILED
+                };
+                reason_of(code, &e)
+            })),
+        }
+    }
+
+    /// Put a failed attempt's logs aside, since the next one writes the same
+    /// files.
+    fn keep_evidence(&self, number: u32) -> Option<PathBuf> {
+        let dir = self.paths.attempt(number);
+        private_dir(&dir).ok()?;
+        let p = &self.paths;
+        for f in [&p.serial_log, &p.diag_log, &p.events_log, &p.launcher_log] {
+            let Some(name) = f.file_name() else { continue };
+            if f.exists() && fs::rename(f, dir.join(name)).is_err() {
+                // From the runtime directory, which is another filesystem.
+                let _ = fs::copy(f, dir.join(name));
+                let _ = fs::remove_file(f);
+            }
+        }
+        Some(dir)
+    }
+
+    /// The ports this session was given, still free. A copy can take long
+    /// enough for another program to take one, and QEMU's own words for that
+    /// would pass for a snapshot that does not load.
+    fn ports_free(&self) -> std::result::Result<(), Reason> {
+        let e = &self.current.endpoints;
+        let mut all: Vec<(String, String, u16)> = Vec::new();
+        if let Some((a, p)) = e["vnc"].as_str().and_then(|v| v.rsplit_once(':')) {
+            all.push(("tcp".into(), a.into(), p.parse().unwrap_or(0)));
+        }
+        for f in e["forwards"].as_array().into_iter().flatten() {
+            if let (Some(proto), Some(a), Some(p)) = (
+                f["protocol"].as_str(),
+                f["host_address"].as_str(),
+                f["host_port"].as_u64(),
+            ) {
+                all.push((proto.into(), a.into(), p as u16));
+            }
+        }
+        for (proto, addr, port) in all {
+            let free = if proto == "udp" {
+                udp_free(&addr, port)
+            } else {
+                tcp_free(&addr, port)
+            };
+            if port != 0 && !free {
+                return Err(Reason {
+                    code: reason::PORT_IN_USE.into(),
+                    message: format!("{proto} port {port} was taken by something else before QEMU could use it"),
+                    problems: Vec::new(),
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Let a loaded guest go on: drop the state from its copy, which gives the
+    /// space back, and run it.
+    fn resume(&mut self, started: Instant) -> std::result::Result<(), Reason> {
+        let go = || -> Result<()> {
+            let mut q = Qmp::connect(&self.paths.qmp, Duration::from_secs(5))?;
+            q.set_timeout(Duration::from_secs(60));
+            if let Some(tag) = self.current.session_env.get("LOADVM") {
+                let said = q.hmp(&format!("delvm {tag}"))?;
+                if !said.is_empty() {
+                    return Err(Error::new(Status::GuestFailure, "load_failed", said));
+                }
+            }
+            q.execute("cont", None)?;
+            let s = q.execute("query-status", None)?;
+            if s["running"] != true {
+                return Err(Error::new(
+                    Status::GuestFailure,
+                    "load_failed",
+                    format!("the guest did not resume: {}", s["status"]),
+                ));
+            }
+            Ok(())
+        };
+        go().map_err(|e| reason_of(reason::LOAD_FAILED, &e))?;
+        let unix_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let at = now();
+        let load_ms = started.elapsed().as_millis() as u64;
+        let _ = self.update(|r| {
+            let Some(v) = &mut r.restore else { return };
+            v.resumed_at = Some(at.clone());
+            v.resumed_unix_ms = Some(unix_ms);
+            if let Some(a) = v.attempts.last_mut() {
+                a.resumed_at = Some(at.clone());
+                a.load_ms = Some(load_ms);
+            }
+            // The boot and the application came with the snapshot. This session
+            // did not boot them, and says so.
+            if let Some(b) = &v.baseline {
+                r.boots = vec![Boot {
+                    boot_id: b.boot_id.clone(),
+                    first_seen: at.clone(),
+                    inherited: true,
+                    origin_session: Some(v.origin_session.clone()),
+                }];
+                if let Some(a) = &b.app {
+                    let seen = AppSeen {
+                        boot_id: b.boot_id.clone(),
+                        pid: a.pid,
+                        start_ticks: a.start_ticks,
+                        exe: a.exe.clone(),
+                        first_seen: at.clone(),
+                        inherited: true,
+                    };
+                    if r.summary["device"] == "engine" {
+                        r.engines = vec![seen.clone()];
+                    }
+                    r.applications = vec![seen];
+                }
+            }
+            let (snapshot, origin) = (v.snapshot.clone(), v.origin_session.clone());
+            r.event(format!("resumed from snapshot {snapshot} of session {origin}"));
+        });
+        Ok(())
+    }
+
+    /// The restore holds: the layer is a layer, and the session runs. The layer
+    /// first, so no session runs on one that says it is unfinished. Until the
+    /// record says running a stop still wins, and the caller takes the layer
+    /// away again.
+    fn settled(&mut self) -> std::result::Result<(), Reason> {
+        if let Some(why) = self.ended() {
+            return Err(why);
+        }
+        let layer = self.current.disks.clone().filter(|d| d.mode == DiskMode::Layer);
+        let layer = layer.and_then(|d| d.directory);
+        let say = |state| match &layer {
+            Some(dir) => store::LayerFile::read(dir).and_then(|mut l| {
+                l.state = state;
+                l.write(dir)
+            }),
+            None => Ok(()),
+        };
+        say(store::LayerState::Ready).map_err(|e| reason_of(reason::COPY_FAILED, &e))?;
+        let done = self.commit_running();
+        if done.is_err() {
+            // Should this process die before it has removed it.
+            let _ = say(store::LayerState::Restoring);
+        }
+        done
+    }
+
+    fn commit_running(&mut self) -> std::result::Result<(), Reason> {
+        let lease_at = self.lease_at;
+        self.update(|r| {
+            if r.stop_requested_at.is_some() || lease_at.is_some_and(|at| unix_now() >= at) {
+                return;
+            }
+            if let Some(v) = &mut r.restore {
+                v.phase = "resumed".into();
+                if let Some(a) = v.attempts.last_mut() {
+                    a.result = "ok".into();
+                }
+            }
+            r.state = SessionState::Running;
+        })
+        .map_err(|e| reason_of(reason::COPY_FAILED, &e))?;
+        if self.current.state != SessionState::Running {
+            return Err(self.ended().unwrap_or_else(|| Reason {
+                code: reason::CANCELLED.into(),
+                message: "stopped during the restore".into(),
+                problems: Vec::new(),
+            }));
+        }
+        // The attempts it was kept for will not be needed.
+        self.snapshot_lock = None;
+        Ok(())
+    }
+
+    fn launcher(&self) -> Result<Command> {
+        let open_log = || {
+            OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(&self.paths.launcher_log)
+                .map_err(|e| Error::io("opening", &self.paths.launcher_log, e))
+        };
+        let record = &self.current;
+        let mut cmd = Command::new("/bin/bash");
+        cmd.arg(self.repo.run_instance()).args(["--name", &record.instance]);
+        if let Some(d) = &record.options.display {
+            cmd.args(["--display", d]);
+        }
+        match record.options.gl {
+            Some(true) => {
+                cmd.arg("--gl");
+            }
+            Some(false) => {
+                cmd.arg("--no-gl");
+            }
+            None => {}
+        }
+        // Ports given to this session because a neighbour has the instance's.
+        for kind in record.endpoints["allocated"].as_array().into_iter().flatten() {
+            let kind = kind.as_str().unwrap_or_default();
+            let Some(port) = record.endpoints[kind]
+                .as_str()
+                .and_then(|e| e.rsplit(':').next())
+                .and_then(|p| p.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            match kind {
+                "ssh" => cmd.args(["--ssh-port", &port.to_string()]),
+                "vnc" => cmd.args(["--vnc-display", &(port - 5900).to_string()]),
+                _ => cmd.args(["--engine-vnc-port", &port.to_string()]),
+            };
+        }
+        cmd.stdin(Stdio::null()).stdout(open_log()?).stderr(open_log()?);
+        let locks: Vec<RawFd> = [Some(self.instance_lock), self.disk_lock.as_ref().map(|l| l.fd())]
+            .into_iter()
+            .flatten()
+            .collect();
+        // SAFETY: fcntl is async-signal-safe. QEMU holds the instance and its
+        // disks for as long as it runs, whatever happens to this process.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            cmd.pre_exec(move || {
+                for fd in &locks {
+                    if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                }
+                Ok(())
+            });
+        }
+        Ok(cmd)
+    }
+
+    /// Run the launcher and follow QEMU until it exits. For a restore attempt,
+    /// also resume the guest and, when asked, see that its application lasts.
+    fn run_vm(&mut self, attempt: Option<u32>) -> Result<VmEnd> {
+        let paths = self.paths.clone();
+        let started = Instant::now();
+        let mut failed: Option<Reason> = None;
+        if attempt.is_some()
+            && let Err(why) = self.ports_free()
+        {
+            return Ok(VmEnd::without(why));
+        }
+        let spawned = self.launcher().and_then(|mut c| {
+            c.spawn()
+                .map_err(|e| Error::internal("launcher_spawn_failed", e.to_string()))
+        });
+        let mut child = match spawned {
+            Ok(c) => c,
+            Err(e) if attempt.is_some() => return Ok(VmEnd::without(reason_of(reason::LAUNCH_FAILED, &e))),
+            Err(e) => return Err(e),
+        };
+        let pid = child.id() as i32;
+        let qemu = process::identify(pid);
+        // From here on QEMU runs, so nothing may end this loop but QEMU's exit:
+        // a record that cannot be read or written (a full disk, say) is logged
+        // and worked around, never a reason to leave QEMU holding the instance.
+        // The lease deadline is taken once, so a record that cannot be read
+        // later cannot postpone it, and QEMU is only ever signalled through the
+        // child this process owns, never through a PID read back from the record.
+        if let Err(e) = self.update(|r| {
+            r.qemu = qemu.clone();
+            r.event(format!("launcher started as pid {pid}"));
+        }) {
+            log(&paths, &format!("recording the launcher: {}", e.message));
+        }
+        log(&paths, &format!("launcher pid {pid}"));
+
+        let deadline = started + Duration::from_secs(self.current.options.start_timeout.max(5));
+        let mut stop_sent = false;
+        // QMP answers; `running` is the session's state, which a restore reaches
+        // only once its checks pass.
+        let mut up = false;
+        let mut running = false;
+        let mut events: Option<Qmp> = None;
+        let mut events_retry = Instant::now();
+        let mut follower = Follower::new();
+        let mut clock = attempt.map(|_| crate::collect::ClockTail::new(&paths.diag_log));
+        let mut clock_next = Instant::now();
+        let mut checks: Option<std::thread::JoinHandle<std::result::Result<(), Reason>>> = None;
+        let status = loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                break status;
+            }
+            if let Err(e) = self.reread() {
+                log(&paths, &format!("reading the record: {}", e.message));
+            }
+            // The lease is the supervisor's to enforce, so it holds whatever happened
+            // to the client that set it.
+            if !self.lease_fired && self.lease_at.is_some_and(|at| unix_now() >= at) {
+                self.lease_fired = true;
+                log(&paths, "lease expired");
+                let _ = self.update(|r| {
+                    r.stop_requested_at.get_or_insert_with(now);
+                    if r.failure.is_none() {
+                        r.failure = Some(Failure {
+                            code: "lease_expired".into(),
+                            message: format!(
+                                "the {} s lease ran out and the supervisor stopped the VM",
+                                r.lease.as_ref().map_or(0, |l| l.seconds)
+                            ),
+                        });
+                    }
+                    if r.state == SessionState::Running {
+                        r.state = SessionState::Stopping;
+                    }
+                    r.event("lease expired; stopping");
+                });
+                if running {
+                    end_qemu(&mut child, events.as_mut(), &paths);
+                } else {
+                    let _ = child.kill();
+                }
+                continue;
+            }
+            if self.current.stop_requested_at.is_some() && !running && !stop_sent {
+                // A stop while starting: nothing is up to power down cleanly.
+                // SAFETY: the child is unreaped, so its PID is still its own.
+                unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+                stop_sent = true;
+            }
+            if !up && let Some((status, accel, version)) = qmp_up(&paths, pid) {
+                up = true;
+                let exe_now = process::identify(pid);
+                let mismatch = self
+                    .current
+                    .options
+                    .require_accel
+                    .as_ref()
+                    .filter(|want| accel.as_deref() != Some(want.as_str()))
+                    .cloned();
+                // A required accelerator that is missing is a failure from the first
+                // moment the record says anything about QEMU being up.
+                let _ = self.update(|r| {
+                    if let Some(q) = exe_now.clone() {
+                        r.qemu = Some(q);
+                    }
+                    r.accel_actual = accel.clone();
+                    r.qemu_version = version.clone();
+                    if let Some(want) = &mismatch {
+                        r.failure = Some(Failure {
+                            code: "accel_unavailable".into(),
+                            message: format!(
+                                "{want} was required and QEMU reports {}",
+                                accel.as_deref().unwrap_or("none")
+                            ),
+                        });
+                        r.stop_requested_at.get_or_insert_with(now);
+                    } else if r.stop_requested_at.is_none() && attempt.is_none() {
+                        r.state = SessionState::Running;
+                    }
+                    r.event(format!(
+                        "QMP up, guest {status}, accelerator {}",
+                        accel.as_deref().unwrap_or("unknown")
+                    ));
+                });
+                log(&paths, &format!("QMP up ({status}), accel {accel:?}"));
+                if mismatch.is_some() {
+                    quit_or_kill(&mut child, &paths);
+                    continue;
+                }
+                let Some(number) = attempt else {
+                    running = true;
+                    continue;
+                };
+                if self.current.stop_requested_at.is_some() {
+                    continue;
+                }
+                // Listening before the guest runs, or a reset right after it
+                // would pass for the boot it was resumed in.
+                events = Qmp::connect(&paths.qmp_events, Duration::from_secs(2)).ok();
+                let next = match (self.resume(started), self.current.options.observe) {
+                    (Err(why), _) => Err(why),
+                    (Ok(()), None) => self.settled().map(|()| running = true),
+                    (Ok(()), Some(secs)) => {
+                        self.attempt(|v, _| v.phase = "preparing".into());
+                        let (repo, id) = (self.repo.clone(), self.id.to_string());
+                        checks = Some(std::thread::spawn(move || {
+                            check_restored(&repo, &id, number, Duration::from_secs(secs))
+                        }));
+                        Ok(())
+                    }
+                };
+                if let Err(why) = next {
+                    failed = Some(why);
+                    quit_or_kill(&mut child, &paths);
+                }
+                continue;
+            }
+            if !up && Instant::now() >= deadline {
+                let _ = child.kill();
+                let late = format!("QMP did not come up within {} s", self.current.options.start_timeout);
+                if attempt.is_some() {
+                    failed = Some(Reason {
+                        code: reason::LOAD_FAILED.into(),
+                        message: late,
+                        problems: Vec::new(),
+                    });
+                } else {
+                    let _ = self.update(|r| {
+                        r.failure = Some(Failure {
+                            code: "start_timeout".into(),
+                            message: late,
+                        });
+                    });
+                }
+                break child
+                    .wait()
+                    .map_err(|e| Error::internal("wait_failed", e.to_string()))?;
+            }
+            if up {
+                if checks.as_ref().is_some_and(|c| c.is_finished())
+                    && let Some(c) = checks.take()
+                {
+                    let result = c.join().unwrap_or_else(|_| {
+                        Err(Reason {
+                            code: reason::APP_UNSTABLE.into(),
+                            message: "the check of the restored guest crashed".into(),
+                            problems: Vec::new(),
+                        })
+                    });
+                    match result.and_then(|()| self.settled()) {
+                        Ok(()) => running = true,
+                        Err(why) => {
+                            failed = Some(why);
+                            quit_or_kill(&mut child, &paths);
+                            continue;
+                        }
+                    }
+                }
+                // A snapshot whose maker is gone leaves the guest paused.
+                if let Some(op) = self.current.operation.clone()
+                    && (op.abandoned || op.by.as_ref().is_none_or(|p| !process::alive(p)))
+                {
+                    crate::snapshot::undo(&paths, &op);
+                }
+                // Follow QMP events on the second monitor, so the first stays free
+                // for stop, inspect and screenshots, and the guest journal once
+                // access is prepared, until QEMU exits.
+                if events.is_none() && Instant::now() >= events_retry {
+                    events = Qmp::connect(&paths.qmp_events, Duration::from_secs(2)).ok();
+                    events_retry = Instant::now() + Duration::from_secs(2);
+                }
+                match events.as_mut().map(|q| q.next_event(Duration::from_millis(250))) {
+                    Some(Ok(Some(ev))) => on_qmp_event(&paths, &ev),
+                    Some(Ok(None)) => {}
+                    Some(Err(_)) => events = None,
+                    None => std::thread::sleep(Duration::from_millis(250)),
+                }
+                follower.tick(&paths, &self.current);
+                if let Some(tail) = &mut clock
+                    && Instant::now() >= clock_next
+                    && self.current.restored().is_some_and(|v| v.rekeyed_at.is_some())
+                {
+                    clock_next = Instant::now() + Duration::from_secs(2);
+                    let steps = tail.poll();
+                    if !steps.is_empty() {
+                        let _ = self.update(|r| {
+                            for s in &steps {
+                                r.event(format!("guest clock stepped by {} ms", s.by_ms));
+                            }
+                            if let Some(v) = &mut r.restore {
+                                crate::guest::note_steps(&mut v.clock, steps);
+                            }
+                        });
+                    }
+                }
+                continue;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        };
+        follower.stop();
+        // Events QEMU sent on its way out.
+        if let Some(q) = events.as_mut() {
+            while let Ok(Some(ev)) = q.next_event(Duration::from_millis(50)) {
+                on_qmp_event(&paths, &ev);
+            }
+        }
+        log(&paths, &format!("launcher exited: {status}"));
+        if attempt.is_some() && !running {
+            let over = self.ended();
+            // Before the thread is waited for, so it finds its attempt over.
+            self.attempt(|_, a| a.result = "failed".into());
+            let checked = checks.and_then(|c| c.join().ok()).and_then(|r| r.err());
+            failed = over.or(failed).or_else(|| {
+                let tail = last_lines(&paths.launcher_log);
+                Some(Reason {
+                    code: if self.current.restore.as_ref().is_some_and(|v| v.resumed_at.is_some()) {
+                        reason::APP_UNSTABLE
+                    } else if up {
+                        reason::LOAD_FAILED
+                    } else {
+                        load_or_launch(&tail)
+                    }
+                    .into(),
+                    message: if tail.is_empty() {
+                        format!("QEMU exited with {status}")
+                    } else {
+                        tail
+                    },
+                    problems: checked.map(|c| vec![c.message]).unwrap_or_default(),
+                })
+            });
+        }
+        Ok(VmEnd {
+            status,
+            running,
+            failed,
+        })
+    }
+
+    /// Record how the session ended and clear up after it.
+    fn finish(&mut self, end: Option<VmEnd>) -> Result<()> {
+        let paths = self.paths.clone();
+        let running = end.as_ref().is_some_and(|e| e.running);
+        let status = end.as_ref().map(|e| e.status);
+        let tail = last_lines(&paths.launcher_log);
+        if paths.serial_log.starts_with(&paths.runtime) {
+            let _ = fs::copy(&paths.serial_log, paths.dir.join("serial.log"));
+        }
+        if paths.diag_log.starts_with(&paths.runtime) {
+            let _ = fs::copy(&paths.diag_log, &paths.journal_stream);
+        }
+        // Before the record, which a disk this copy filled may not take.
+        if !running || self.current.disks.as_ref().is_some_and(|d| d.mode == DiskMode::Copy) {
+            let (r, lock) = (self.current.clone(), self.disk_lock.take());
+            abandon_disks(self.repo, &r, lock);
+        }
+        let done = self.update(|r| {
+            let after_stop = r.stop_requested_at.is_some();
+            if let Some(status) = status {
+                r.exit = Some(exit_of(status, after_stop));
+            }
+            r.state = if r.state == SessionState::Starting && !running {
                 if r.failure.is_none() {
                     r.failure = Some(Failure {
-                        code: "lease_expired".into(),
-                        message: format!(
-                            "the {} s lease ran out and the supervisor stopped the VM",
-                            r.lease.as_ref().map_or(0, |l| l.seconds)
-                        ),
+                        code: if after_stop {
+                            "cancelled".into()
+                        } else {
+                            "launch_failed".into()
+                        },
+                        message: if tail.is_empty() {
+                            format!(
+                                "the launcher exited with {}",
+                                status.map_or("nothing".into(), |s| s.to_string())
+                            )
+                        } else {
+                            tail.clone()
+                        },
                     });
                 }
-                if r.state == SessionState::Running {
-                    r.state = SessionState::Stopping;
-                }
-                r.event("lease expired; stopping");
-            });
-            if running {
-                end_qemu(&mut child, events.as_mut(), &paths);
+                SessionState::Failed
+            } else if r.failure.is_some() {
+                SessionState::Failed
             } else {
-                let _ = child.kill();
-            }
-            continue;
-        }
-        if current.stop_requested_at.is_some() && !running && !stop_sent {
-            // A stop while starting: nothing is up to power down cleanly.
-            // SAFETY: the child is unreaped, so its PID is still its own.
-            unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
-            stop_sent = true;
-        }
-        if !running && let Some((status, accel, version)) = qmp_up(&paths, pid) {
-            running = true;
-            let exe_now = process::identify(pid);
-            let mismatch = current
-                .options
-                .require_accel
-                .as_ref()
-                .filter(|want| accel.as_deref() != Some(want.as_str()))
-                .cloned();
-            // A required accelerator that is missing is a failure from the first
-            // moment the record says anything about QEMU being up.
-            let _ = update(&paths, |r| {
-                if let Some(q) = exe_now.clone() {
-                    r.qemu = Some(q);
-                }
-                r.accel_actual = accel.clone();
-                r.qemu_version = version.clone();
-                if let Some(want) = &mismatch {
-                    r.failure = Some(Failure {
-                        code: "accel_unavailable".into(),
-                        message: format!(
-                            "{want} was required and QEMU reports {}",
-                            accel.as_deref().unwrap_or("none")
-                        ),
-                    });
-                    r.stop_requested_at.get_or_insert_with(now);
-                } else if r.stop_requested_at.is_none() {
-                    r.state = SessionState::Running;
-                }
-                r.event(format!(
-                    "QMP up, guest {status}, accelerator {}",
-                    accel.as_deref().unwrap_or("unknown")
-                ));
+                SessionState::Exited
+            };
+            r.interrupted = r.operation.take().or(r.interrupted.take());
+            r.event(match status {
+                Some(s) => format!("QEMU exited: {s}"),
+                None => "ended before QEMU was started".into(),
             });
-            log(&paths, &format!("QMP up ({status}), accel {accel:?}"));
-            if mismatch.is_some() {
-                if let Ok(mut q) = Qmp::connect(&paths.qmp, Duration::from_secs(2)) {
-                    let _ = q.execute("quit", None);
-                }
-                let until = Instant::now() + Duration::from_secs(5);
-                while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                let _ = child.kill();
-            }
-            continue;
-        }
-        if !running && Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = update(&paths, |r| {
-                r.failure = Some(Failure {
-                    code: "start_timeout".into(),
-                    message: format!("QMP did not come up within {} s", r.options.start_timeout),
-                });
-            });
-            break child
-                .wait()
-                .map_err(|e| Error::internal("wait_failed", e.to_string()))?;
-        }
-        if running {
-            // Follow QMP events on the second monitor, so the first stays free
-            // for stop, inspect and screenshots, and the guest journal once
-            // access is prepared, until QEMU exits.
-            if events.is_none() && Instant::now() >= events_retry {
-                events = Qmp::connect(&paths.qmp_events, Duration::from_secs(2)).ok();
-                events_retry = Instant::now() + Duration::from_secs(2);
-            }
-            match events.as_mut().map(|q| q.next_event(Duration::from_millis(250))) {
-                Some(Ok(Some(ev))) => on_qmp_event(&paths, &ev),
-                Some(Ok(None)) => {}
-                Some(Err(_)) => events = None,
-                None => std::thread::sleep(Duration::from_millis(250)),
-            }
-            follower.tick(&paths, &current);
-            continue;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    };
-    follower.stop();
-    // Events QEMU sent on its way out.
-    if let Some(q) = events.as_mut() {
-        while let Ok(Some(ev)) = q.next_event(Duration::from_millis(50)) {
-            on_qmp_event(&paths, &ev);
-        }
+        });
+        remove_runtime(&paths, self.id);
+        let _ = fs::remove_dir_all(&paths.tmp);
+        done.map(|_| ())
     }
-    log(&paths, &format!("launcher exited: {status}"));
-    let tail = fs::read_to_string(&paths.launcher_log)
-        .map(|s| {
-            s.lines()
-                .rev()
-                .take(6)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join("\n")
-        })
-        .unwrap_or_default();
-    if paths.serial_log.starts_with(&paths.runtime) {
-        let _ = fs::copy(&paths.serial_log, paths.dir.join("serial.log"));
-    }
-    if paths.diag_log.starts_with(&paths.runtime) {
-        let _ = fs::copy(&paths.diag_log, &paths.journal_stream);
-    }
-    update(&paths, |r| {
-        let after_stop = r.stop_requested_at.is_some();
-        r.exit = Some(exit_of(status, after_stop));
-        r.state = if r.state == SessionState::Starting && !running {
-            if r.failure.is_none() {
-                r.failure = Some(Failure {
-                    code: if after_stop {
-                        "cancelled".into()
-                    } else {
-                        "launch_failed".into()
-                    },
-                    message: if tail.is_empty() {
-                        format!("the launcher exited with {status}")
-                    } else {
-                        tail.clone()
-                    },
-                });
-            }
-            SessionState::Failed
-        } else if r.failure.is_some() {
-            SessionState::Failed
-        } else {
-            SessionState::Exited
-        };
-        r.event(format!("QEMU exited: {status}"));
+}
+
+/// Prepare access to a restored guest and see that its application lasts the
+/// window. Runs beside the supervisor's loop, for one attempt.
+fn check_restored(repo: &Repo, id: &str, attempt: u32, window: Duration) -> std::result::Result<(), Reason> {
+    let paths = find(repo, id).map_err(|e| reason_of(reason::ACCESS_FAILED, &e))?.paths;
+    crate::guest::prepare(
+        repo,
+        id,
+        crate::guest::PrepareRequest {
+            timeout: RESTORE_ACCESS,
+            identity: None,
+            set_clock: false,
+            attempt: Some(attempt),
+        },
+    )
+    .map_err(|e| {
+        reason_of(
+            match e.code.as_str() {
+                reason::MANIFEST_MISMATCH => reason::MANIFEST_MISMATCH,
+                // Access worked by then.
+                reason::CLOCK_NOT_SET => reason::CLOCK_NOT_SET,
+                _ => reason::ACCESS_FAILED,
+            },
+            &e,
+        )
     })?;
-    remove_runtime(&paths, id);
-    let _ = fs::remove_dir_all(&paths.tmp);
-    Ok(())
+    // An application that is stable after a reboot is a new one, which nothing
+    // here compares with the snapshot's.
+    let same_boot = |r: &Record| match r.restored() {
+        Some(_) => Ok(()),
+        None => Err(Reason {
+            code: reason::APP_UNSTABLE.into(),
+            message: "the guest booted again after it was resumed".into(),
+            problems: Vec::new(),
+        }),
+    };
+    let r = update_attempt(&paths, Some(attempt), |r| {
+        if let Some(v) = &mut r.restore {
+            v.phase = "observing".into();
+        }
+    })
+    .map_err(|e| reason_of(reason::APP_UNSTABLE, &e))?;
+    same_boot(&r)?;
+    let checked = crate::health::health(
+        repo,
+        id,
+        crate::health::HealthRequest {
+            observe: window,
+            interval: Duration::from_secs(1),
+            unit: None,
+            require_stable_app: true,
+            require_stable_engine: false,
+            stale_after: Duration::from_secs(3),
+            require: Vec::new(),
+            attempt: Some(attempt),
+        },
+    );
+    // A window that did not hold is an error with the report in its details,
+    // which is the evidence somebody will look for.
+    let nothing = Value::Null;
+    let report = match &checked {
+        Ok(v) => v,
+        Err(e) => e.details.as_ref().unwrap_or(&nothing),
+    };
+    let dir = paths.attempt(attempt);
+    if report["observations"].is_array() && private_dir(&dir).is_ok() {
+        let _ = write_atomic(
+            &dir.join("health.json"),
+            &serde_json::to_vec_pretty(report).unwrap_or_default(),
+        );
+        let _ = update_attempt(&paths, Some(attempt), |r| {
+            if let Some(a) = r.restore.as_mut().and_then(|v| v.attempts.last_mut()) {
+                a.evidence = Some(dir.clone());
+            }
+        });
+    }
+    let Err(e) = &checked else {
+        return read_record(&paths.dir)
+            .map_err(|e| reason_of(reason::APP_UNSTABLE, &e))
+            .and_then(|r| same_boot(&r));
+    };
+    let mut why = reason_of(reason::APP_UNSTABLE, e);
+    for o in report["observations"].as_array().into_iter().flatten() {
+        if !matches!(o["name"].as_str(), Some("restored_app" | "app_process")) {
+            continue;
+        }
+        for p in o["detail"]["problems"].as_array().into_iter().flatten() {
+            if let Some(p) = p.as_str().map(str::to_string)
+                && !why.problems.contains(&p)
+            {
+                why.problems.push(p);
+            }
+        }
+    }
+    Err(why)
+}
+
+/// How long a restored guest gets to accept this session's key. A restore on a
+/// loaded TCG host types a dozen lines at a slow console.
+const RESTORE_ACCESS: Duration = Duration::from_secs(300);
+
+/// Quit QEMU through QMP and kill it if that does not end it.
+fn quit_or_kill(child: &mut Child, paths: &Paths) {
+    if let Ok(mut q) = Qmp::connect(&paths.qmp, Duration::from_secs(2)) {
+        let _ = q.execute("quit", None);
+    }
+    let until = Instant::now() + Duration::from_secs(5);
+    while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+}
+
+/// Whether what QEMU said on its way out is about the state it was to load.
+fn load_or_launch(tail: &str) -> &'static str {
+    let about_state = ["loadvm", "vmstate", "vm state", "snapshot", "load of migration"];
+    if about_state.iter().any(|w| tail.to_lowercase().contains(w)) {
+        reason::LOAD_FAILED
+    } else {
+        reason::LAUNCH_FAILED
+    }
+}
+
+/// The end of the launcher's log, which is what QEMU said last.
+fn last_lines(path: &Path) -> String {
+    let text = fs::read(path)
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
+    let lines: Vec<&str> = text.lines().collect();
+    lines[lines.len().saturating_sub(6)..].join("\n")
 }
 
 /// What a record says, corrected by what is actually running.
@@ -1948,8 +3752,24 @@ pub fn observe(r: &Record, query_qmp: bool) -> Value {
         "supervisor_alive": sup,
         "qemu_alive": qemu,
         "qmp": qmp,
-        "instance_locked": InstanceLock::held(&r.instance_dir),
+        "instance_locked": instance_locked(r),
     })
+}
+
+/// Whether anything uses the session's instance now: a live session's record
+/// answers, and only when none does is the lock itself asked.
+fn instance_locked(r: &Record) -> bool {
+    let uses = |r: &Record| {
+        let s = effective_state(r);
+        !s.terminal() && s != SessionState::Reserved
+    };
+    uses(r)
+        || r.paths.dir.parent().is_some_and(|root| {
+            list_records(root)
+                .iter()
+                .any(|o| o.instance_dir == r.instance_dir && uses(o))
+        })
+        || InstanceLock::held(&r.instance_dir)
 }
 
 pub fn list_records(state_root: &Path) -> Vec<Record> {
@@ -1983,7 +3803,7 @@ pub struct StopReport {
     pub elapsed_ms: u128,
 }
 
-fn wait_gone(p: &ProcId, until: Instant) -> bool {
+pub(crate) fn wait_gone(p: &ProcId, until: Instant) -> bool {
     while Instant::now() < until {
         if !process::alive(p) {
             return true;
@@ -1991,6 +3811,24 @@ fn wait_gone(p: &ProcId, until: Instant) -> bool {
         std::thread::sleep(Duration::from_millis(100));
     }
     !process::alive(p)
+}
+
+/// Wait for whoever holds the instance on past the end its record tells of: the
+/// supervisor, which exits just after writing it, and a snapshot being made,
+/// which finds out at its next step and has the instance shared until then.
+/// Returns who still has it when the time is over, for a stop to report.
+fn wait_released(r: &Record, until: Instant) -> Vec<String> {
+    let until = until.max(Instant::now() + Duration::from_secs(2));
+    let maker = r.operation.as_ref().or(r.interrupted.as_ref());
+    let maker = maker.and_then(|o| o.by.as_ref()).map(|p| (p, "snapshot create"));
+    let supervisor = r.supervisor.as_ref().map(|p| (p, "supervisor"));
+    supervisor
+        .into_iter()
+        .chain(maker)
+        // One this very process makes ends when it gets to it.
+        .filter(|(p, _)| p.pid != std::process::id() as i32 && !wait_gone(p, until))
+        .map(|(p, who)| format!("the session's {who}, pid {}, still holds the instance", p.pid))
+        .collect()
 }
 
 fn alive_any(r: &Record) -> bool {
@@ -2014,6 +3852,7 @@ pub fn stop(repo: &Repo, id: &str, timeout: Duration, force: bool) -> Result<(Re
     let started = Instant::now();
     let deadline = started + timeout;
     let r = find(repo, id)?;
+    sweep_copies(&state_root(repo));
     let paths = r.paths.clone();
     let report = |steps: Vec<String>, already_stopped| StopReport {
         already_stopped,
@@ -2021,13 +3860,16 @@ pub fn stop(repo: &Repo, id: &str, timeout: Duration, force: bool) -> Result<(Re
         elapsed_ms: started.elapsed().as_millis(),
     };
     if effective_state(&r).terminal() {
+        // It may have ended a moment ago, with its supervisor still letting go.
+        let held = wait_released(&r, deadline);
+        sweep_copy(&paths.dir);
         let r = update(&paths, |r| {
             if !r.state.terminal() && !alive_any(r) {
                 r.state = SessionState::Lost;
                 r.event("found lost at stop");
             }
         })?;
-        return Ok((r, report(Vec::new(), true)));
+        return Ok((r, report(held, true)));
     }
     update(&paths, |r| {
         r.stop_requested_at.get_or_insert_with(now);
@@ -2050,11 +3892,21 @@ pub fn stop(repo: &Repo, id: &str, timeout: Duration, force: bool) -> Result<(Re
         match cur.qemu.clone().filter(process::alive) {
             Some(q) => {
                 if !force && !powerdown && cur.state != SessionState::Starting && now_i < graceful_until {
-                    powerdown = true;
-                    steps.push(match qmp_command(&paths, "system_powerdown", graceful_until) {
-                        Ok(_) => "system_powerdown".into(),
-                        Err(e) => format!("system_powerdown failed: {}", e.message),
-                    });
+                    // Tried again for as long as the guest has to power off: a
+                    // monitor another client holds for a moment, or for the
+                    // seconds a snapshot takes, is no reason to skip asking.
+                    match qmp_command(&paths, "system_powerdown", graceful_until) {
+                        Ok(_) => {
+                            powerdown = true;
+                            steps.push("system_powerdown".into());
+                        }
+                        Err(e) => {
+                            let said = format!("system_powerdown failed: {}", e.message);
+                            if steps.last() != Some(&said) {
+                                steps.push(said);
+                            }
+                        }
+                    }
                 } else if !quit && (force || cur.state == SessionState::Starting || now_i >= graceful_until) {
                     quit = true;
                     if powerdown {
@@ -2077,12 +3929,8 @@ pub fn stop(repo: &Repo, id: &str, timeout: Duration, force: bool) -> Result<(Re
                 }
             }
             None if cur.state.terminal() => {
-                // The supervisor holds the instance lock until it exits, just
-                // after writing this; wait for that, so a start straight after
-                // succeeds.
-                if let Some(sup) = &cur.supervisor {
-                    wait_gone(sup, deadline.max(Instant::now() + Duration::from_secs(2)));
-                }
+                // So that a start straight after succeeds.
+                steps.extend(wait_released(&cur, deadline));
                 return Ok((cur, report(steps, false)));
             }
             None if !cur.supervisor.as_ref().is_some_and(process::alive) => {
@@ -2115,6 +3963,8 @@ pub fn stop(repo: &Repo, id: &str, timeout: Duration, force: bool) -> Result<(Re
                 })?;
                 if cur.state.terminal() {
                     remove_runtime(&paths, id);
+                    sweep_copy(&paths.dir);
+                    steps.extend(wait_released(&cur, deadline));
                     return Ok((cur, report(steps, false)));
                 }
             }
@@ -2137,15 +3987,21 @@ pub fn stop(repo: &Repo, id: &str, timeout: Duration, force: bool) -> Result<(Re
     }
 }
 
-/// Mark sessions whose processes are all gone as lost and remove their sockets.
-/// With `remove`, delete finished sessions' records and logs too. Every change
+/// Mark sessions whose processes are all gone as lost and remove their sockets
+/// and any copy of a snapshot they left. With `remove`, delete finished
+/// sessions' records and logs too, all of them or the ones named. Every change
 /// is decided again under the record's lock, so a session that has just written
 /// its own exit keeps it.
-pub fn prune(repo: &Repo, remove: bool) -> Result<Value> {
-    let expired = sweep_reservations(&state_root(repo));
+pub fn prune(repo: &Repo, remove: bool, ids: &[String]) -> Result<Value> {
+    let state = state_root(repo);
+    for id in ids {
+        find(repo, id)?;
+    }
+    let expired = sweep_reservations(&state);
+    let copies = sweep_copies(&state);
     let mut lost = Vec::new();
-    let mut removed = Vec::new();
-    for r in list_records(&state_root(repo)) {
+    let mut finished = Vec::new();
+    for r in list_records(&state) {
         let mut marked = false;
         let r = if !r.state.terminal() && effective_state(&r) == SessionState::Lost {
             update(&r.paths, |r| {
@@ -2162,13 +4018,76 @@ pub fn prune(repo: &Repo, remove: bool) -> Result<Value> {
             remove_runtime(&r.paths, &r.id);
             lost.push(r.id.clone());
         }
-        if remove && r.state.terminal() && !alive_any(&r) {
-            remove_runtime(&r.paths, &r.id);
-            fs::remove_dir_all(&r.paths.dir).map_err(|e| Error::io("removing", &r.paths.dir, e))?;
-            removed.push(r.id.clone());
+        if !remove || !(ids.is_empty() || ids.contains(&r.id)) {
+            continue;
+        }
+        // A copy still there after the sweep has a holder, whatever the record
+        // says about processes.
+        if r.state.terminal() && !alive_any(&r) && !r.paths.disks().exists() {
+            finished.push(r);
+        } else if !ids.is_empty() {
+            // Named ones all go or none does.
+            return Err(Error::conflict(
+                "session_running",
+                format!("session {} has not finished; stop it first. Nothing was removed", r.id),
+            )
+            .with_details(json!({ "session": r.id, "state": effective_state(&r) })));
         }
     }
-    Ok(json!({ "lost": lost, "removed": removed, "expired_reservations": expired }))
+    let mut removed = Vec::new();
+    for r in finished {
+        remove_runtime(&r.paths, &r.id);
+        fs::remove_dir_all(&r.paths.dir).map_err(|e| Error::io("removing", &r.paths.dir, e))?;
+        removed.push(r.id.clone());
+    }
+    Ok(json!({
+        "lost": lost, "removed": removed, "expired_reservations": expired, "removed_copies": copies,
+    }))
+}
+
+/// Remove a finished session's copy of a snapshot. Its own lock decides, which
+/// QEMU holds for as long as it runs: the record can miss a QEMU whose
+/// supervisor died between starting and recording it, and the PIDs of another
+/// container always look dead. Nothing is written, so it works on a full disk.
+fn sweep_copy(session_dir: &Path) -> bool {
+    let dir = session_dir.join("disks");
+    let real = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| m.is_dir());
+    // Not through a link, and not what a layer or a snapshot of that name would
+    // be, should the state directory ever hold more than sessions.
+    if !real(session_dir)
+        || !real(&dir)
+        || [store::What::Layer, store::What::Snapshot]
+            .iter()
+            .any(|w| fs::symlink_metadata(dir.join(w.file())).is_ok())
+    {
+        return false;
+    }
+    // Locks are not certain to reach across hosts that share a checkout.
+    if read_record(session_dir).is_ok_and(|r| r.host["hostname"].as_str().is_some_and(|h| h != hostname())) {
+        return false;
+    }
+    // A copy has its lock before its name and loses it last, so one without is
+    // what a removal left, empty, or nothing QEngine made.
+    if !fs::symlink_metadata(dir.join(store::LOCK_FILE)).is_ok_and(|m| m.is_file()) {
+        return fs::remove_dir(&dir).is_ok();
+    }
+    store::lock_dir(&dir, true)
+        .and_then(|lock| store::delete_locked(&dir, lock))
+        .is_ok()
+}
+
+/// The same for every session under this state directory, going by what is on
+/// disk, so a record that cannot be read does not keep a copy for good.
+pub fn sweep_copies(state_root: &Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(state_root) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|e| e.ok())
+        .filter(|e| check_id(&e.file_name().to_string_lossy()).is_ok())
+        .filter(|e| sweep_copy(&e.path()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2199,6 +4118,9 @@ pub fn wait(repo: &Repo, id: &str, until: Until, timeout: Duration) -> Result<Re
             Until::Exited => eff.terminal(),
         };
         if done {
+            if until == Until::Exited {
+                wait_released(&r, started + timeout);
+            }
             return Ok(r);
         }
         if until != Until::Exited && eff.terminal() {
@@ -2207,7 +4129,7 @@ pub fn wait(repo: &Repo, id: &str, until: Until, timeout: Duration) -> Result<Re
                 "session_ended",
                 format!("session {id} ended ({eff:?}) while waiting"),
             )
-            .with_details(json!({ "record": r })));
+            .with_details(json!({ "failure": r.failure, "reason": last_reason(&r), "record": r })));
         }
         if started.elapsed() >= timeout {
             return Err(Error::timeout(
@@ -2229,7 +4151,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("qengine-lock-{}", std::process::id()));
         let dir = base.join("i");
         std::fs::create_dir_all(&dir).unwrap();
-        let lock = InstanceLock::acquire(&dir).unwrap();
+        let lock = InstanceLock::acquire(&dir, LockMode::Exclusive).unwrap();
         assert!(lock.is_current(&dir));
         std::fs::rename(&dir, base.join("old")).unwrap();
         std::fs::create_dir_all(&dir).unwrap();

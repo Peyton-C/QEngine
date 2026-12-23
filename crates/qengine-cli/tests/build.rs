@@ -401,3 +401,106 @@ fn an_unfinished_build_marks_the_instance_incomplete() {
         .collect();
     assert!(codes.contains(&"build_unfinished"), "{codes:?}");
 }
+
+/// The outcome is in the record a moment before the supervisor exits and lets
+/// go of the instance. wait and cancel used to return in between, so a start
+/// straight after `build --wait` could find the instance busy.
+#[test]
+fn an_ended_build_is_waited_for_until_its_supervisor_has_gone() {
+    let b = B::new();
+    let fw = b.firmware("fw.img", "ok");
+    let (code, v) = b.q(&["build", "api-linger", "--firmware", &fw, "--wait"]);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let record = b.root().join("build/builds").join(&id).join("build.json");
+    let linger = |secs: &str| {
+        let child = std::process::Command::new("sleep").arg(secs).spawn().unwrap();
+        let me = qengine_core::process::identify(child.id() as i32).unwrap();
+        let mut r: Value = serde_json::from_slice(&fs::read(&record).unwrap()).unwrap();
+        r["supervisor"] = serde_json::to_value(me).unwrap();
+        fs::write(&record, r.to_string()).unwrap();
+        child
+    };
+
+    for args in [vec!["build", "wait", &id], vec!["build", "cancel", &id]] {
+        let mut child = linger("1");
+        let (code, v) = b.q(&args);
+        assert_eq!(code, 0, "{v}");
+        assert!(
+            child.try_wait().unwrap().is_some(),
+            "{args:?} returned before the supervisor exited"
+        );
+    }
+
+    // One that stays is reported rather than passed over, and not pruned.
+    let mut child = linger("60");
+    let (_, v) = b.q(&["build", "wait", &id, "--timeout", "1"]);
+    assert_eq!(v["error"]["code"], "wait_timeout", "{v}");
+    let (_, v) = b.q(&["build", "prune", "--remove"]);
+    assert_eq!(v["result"]["removed"], serde_json::json!([]), "{v}");
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let (_, v) = b.q(&["build", "prune", "--remove"]);
+    assert_eq!(v["result"]["removed"], serde_json::json!([id]), "{v}");
+}
+
+/// Refused at once and before a build exists, and passed on when asked for.
+#[test]
+fn a_build_under_a_layer_needs_leave_to_remove_it() {
+    let b = B::new();
+    let fw = b.firmware("fw.img", "ok");
+    let (code, v) = b.q(&["build", "api-dep", "--firmware", &fw, "--wait"]);
+    assert_eq!(code, 0, "{v}");
+    fs::create_dir_all(b.root().join("build/layers/api-dep/work")).unwrap();
+    let (code, v) = b.q(&["build", "api-dep", "--firmware", &fw, "--force"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (4, Some("dependents_exist")),
+        "{v}"
+    );
+    let (_, v) = b.q(&["build", "list"]);
+    assert_eq!(v["result"]["builds"].as_array().unwrap().len(), 1, "{v}");
+    // One that keeps the images needs none.
+    let (code, v) = b.q(&["build", "api-dep", "--firmware", &fw, "--wait"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = b.q(&[
+        "build",
+        "api-dep",
+        "--firmware",
+        &fw,
+        "--force",
+        "--remove-dependents",
+        "--wait",
+    ]);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap();
+    let args = fs::read_to_string(b.root().join("build/builds").join(id).join("args")).unwrap();
+    assert!(args.lines().any(|a| a == "--remove-dependents"), "{args}");
+}
+
+/// The lock is let go by whoever removed the instance: a build that waited for
+/// it has the lock of a file that is gone, and says so.
+#[test]
+fn a_lock_won_on_a_removed_instance_is_no_lock() {
+    let b = B::new();
+    let script = r#"
+. scripts/build_scripts/build_job.sh
+mkdir gone; : > gone/.run.lock
+python3 -I -c '
+import fcntl, os, time
+f = open("gone/.run.lock"); fcntl.flock(f, fcntl.LOCK_EX); print("held", flush=True)
+time.sleep(0.15); os.rename("gone", "away")
+' > said & while ! [ -s said ]; do sleep 0.01; done
+exec 9<>gone/.run.lock
+rc=0; _build_flock 9 "$PWD/gone/.run.lock" || rc=$?
+wait; exit "$rc"
+"#;
+    let out = std::process::Command::new("/bin/bash")
+        .args(["-c", script])
+        .current_dir(b.root())
+        .env_clear()
+        .envs(b.s.root.base_env())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+}

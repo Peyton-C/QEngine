@@ -18,6 +18,19 @@ Environment:
   FAKE_QEMU_QMP_DELAY seconds before the QMP socket appears
   FAKE_QEMU_POWERDOWN "ignore" to ignore system_powerdown, as Engine OS does
   FAKE_QEMU_FAIL      exit 1 at once, as QEMU does on a bad option
+  FAKE_QEMU_VERSION   10.1.0 unless set, for fake-qemu and query-version
+  FAKE_QEMU_MACHINE   what the alias virt stands for, virt-10.1 unless set
+  FAKE_QEMU_SAVEVM    "error" to refuse savevm, "slow:N" to take N seconds,
+                      "die" to exit in the middle of it, "no-copy" to leave
+                      something where the overlay would be copied to
+  FAKE_QEMU_DELVM     a file with how many more delvms are refused, its state left
+  FAKE_QEMU_LOADVM    a file with how many more launches fail to load their state
+  FAKE_GUEST_REAL     run fake_guest.py as the guest, over the console and SSH:
+                      a state file as it reads them, merged over the usual one.
+                      What a snapshot holds of it goes in the overlay.
+                      "restored" is what differs in a guest resumed from one, or
+                      a list of that, one for each launch; a journal in there is
+                      added to the snapshot's
   FAKE_GUEST_BOOT     seconds before the console answers, per boot
   FAKE_GUEST_DEAF     bytes typed before the console answers that leave it deaf
                       for good, as a full UART does; the prompt then shows on
@@ -40,6 +53,7 @@ Sample does when its application starts; `reboot`,
 `poweroff` and their systemctl forms; anything else runs in a host shell.
 """
 
+import base64
 import json
 import os
 import re
@@ -50,7 +64,30 @@ import sys
 import threading
 import time
 
+HERE = os.path.dirname(os.path.realpath(__file__))
+sys.path.insert(0, HERE)
+import fake_qcow
+
 argv = sys.argv[1:]
+
+
+def as_qemu():
+    """Join python3, -I and this file into one argv[0], in the memory /proc shows
+    of this process. qengine holds a live QEMU's arguments to the planned ones."""
+    try:
+        with open("/proc/self/stat") as f:
+            start = int(f.read().rpartition(")")[2].split()[45])
+        with open("/proc/self/cmdline", "rb") as f:
+            line = f.read()
+        head = line[:-len(b"".join(a.encode() + b"\0" for a in argv))]
+        with open("/proc/self/mem", "r+b", buffering=0) as f:
+            f.seek(start)
+            f.write(head[:-1].replace(b"\0", b" "))
+    except OSError:
+        pass
+
+
+as_qemu()
 
 
 def option(name):
@@ -75,8 +112,33 @@ if os.environ.get("FAKE_QEMU_FAIL"):
     print("qemu-system-aarch64: fake failure", file=sys.stderr)
     sys.exit(1)
 
+version = os.environ.get("FAKE_QEMU_VERSION", "10.1.0")
+machine = os.environ.get("FAKE_QEMU_MACHINE", "virt-10.1")
+overlays = [f["file"] for f in map(fields, option("-drive")) if f.get("format") == "qcow2"]
+resume = (option("-loadvm") or [None])[0]
+vm = {"running": "-S" not in argv, "state": None}
+if resume:
+    # Every disk has to have it, and the first one the state.
+    fails = os.environ.get("FAKE_QEMU_LOADVM")
+    left = int(open(fails).read()) if fails and os.path.exists(fails) else 0
+    if left:
+        with open(fails, "w") as f:
+            f.write(str(left - 1))
+    found = [next((s for s in fake_qcow.read(o)["snapshots"] if s["name"] == resume), None) for o in overlays]
+    if left or not found or None in found:
+        print("qemu-system-aarch64: Error while loading VM state: fake failure", file=sys.stderr)
+        sys.exit(1)
+    vm["state"] = found[0]["state"]
+if overlays:
+    # What a guest leaves on its disk: every session that ran from it.
+    disk = fake_qcow.read(overlays[0])
+    disk["files"].setdefault("sessions", []).append(os.environ.get("QENGINE_SESSION"))
+    fake_qcow.write(overlays[0], disk)
+
 held = []
 lock = threading.RLock()
+# QEMU runs one monitor command at a time, whoever sent it.
+monitor = threading.Lock()
 stop = threading.Event()
 exit_code = [0]
 qmp_clients = []
@@ -409,6 +471,9 @@ def accept_loop(sock, handler):
 
 def listen_tcp(addr, port, handler=None):
     s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    # As QEMU does. Without it a closed connection keeps the port from the next
+    # test to use it for a minute.
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         s.bind((addr or "0.0.0.0", port))
     except OSError as e:
@@ -475,6 +540,139 @@ def serve_rfb(conn):
         conn.close()
 
 
+def die_with_parent():
+    """So a QEMU killed by a test takes its guest along. Linux alone has this."""
+    try:
+        import ctypes
+        ctypes.CDLL(None).prctl(1, signal.SIGKILL)
+    except (OSError, AttributeError):
+        pass
+
+
+class RealGuest:
+    """fake_guest.py in a directory of its own, paused and resumed with the VM."""
+
+    KEPT = ["state.json", "journal.jsonl", "clock"]
+
+    def __init__(self, port):
+        self.root = os.path.join(os.environ["TMPDIR"], "guest-%d" % os.getpid())
+        os.makedirs(self.root)
+        serial = next(f for f in map(fields, option("-chardev")) if f.get("logfile"))
+        diag = next((f["path"] for f in map(fields, option("-chardev")) if f.get("id") == "diag"), "-")
+        with open(os.environ["FAKE_GUEST_REAL"]) as f:
+            state = json.load(f)
+        if vm["state"]:
+            for name, data in vm["state"].items():
+                with open(os.path.join(self.root, name), "wb") as f:
+                    f.write(base64.b64decode(data))
+            with open(self.root + "/state.json") as f:
+                restored = state.get("restored", {})
+                if isinstance(restored, list):
+                    # One for each launch, the last for any more.
+                    state["restored"] = restored[1:] or restored
+                    with open(os.environ["FAKE_GUEST_REAL"], "w") as g:
+                        json.dump(state, g)
+                    restored = restored[0]
+                state = {**json.load(f), **restored}
+                if "journal" in state:
+                    with open(self.root + "/journal.jsonl", "a") as g:
+                        g.write("".join(json.dumps(e) + "\n" for e in state.pop("journal")))
+        else:
+            with open(self.root + "/journal.jsonl", "w") as f:
+                f.write("".join(json.dumps(e) + "\n" for e in state.pop("journal")))
+            with open(serial["logfile"], "a") as f:
+                f.write("localhost login: ")
+        with open(self.root + "/state.json", "w") as f:
+            json.dump(state, f)
+        if diag != "-":
+            open(diag, "a").close()
+        if os.path.exists(serial["path"]):
+            # As QEMU does, or an earlier attempt's would pass for this one's.
+            os.unlink(serial["path"])
+        self.p = subprocess.Popen([sys.executable, "-I", HERE + "/fake_guest.py", "serve", self.root, serial["path"],
+                                   serial["logfile"], str(port), diag], start_new_session=True, preexec_fn=die_with_parent)
+        if not vm["running"]:
+            # Up to its sockets first, which QEMU would have open while paused.
+            while not os.path.exists(serial["path"]):
+                time.sleep(0.02)
+            self.run(False)
+
+    def run(self, on):
+        os.killpg(self.p.pid, signal.SIGCONT if on else signal.SIGSTOP)
+
+    def save(self):
+        out = {}
+        for name in self.KEPT:
+            with open(os.path.join(self.root, name), "rb") as f:
+                out[name] = f.read()
+        state = json.loads(out["state.json"])
+        state["console"] = "shell"
+        with open(self.root + "/proc/uptime") as f:
+            state["uptime"] = float(f.read().split()[0])
+        keys = self.root + "/run/qengine/authorized_keys"
+        if os.path.exists(keys):
+            with open(keys) as f:
+                state["origin_key"] = f.read().strip()
+        out["state.json"] = json.dumps(state).encode()
+        return {k: base64.b64encode(v).decode() for k, v in out.items()}
+
+    def end(self):
+        os.killpg(self.p.pid, signal.SIGKILL)
+
+
+real = None
+
+
+def set_running(on):
+    if vm["running"] != on:
+        vm["running"] = on
+        if real:
+            real.run(on)
+        emit("RESUME" if on else "STOP", {})
+
+
+def savevm(tag):
+    """QEMU's own order: the state goes into the disks, then the call returns."""
+    how, _, arg = os.environ.get("FAKE_QEMU_SAVEVM", "").partition(":")
+    if how == "error":
+        return "Error: fake savevm failure"
+    if how == "die":
+        os._exit(1)
+    if how == "slow":
+        time.sleep(float(arg))
+    if how == "no-copy":
+        layer = os.path.dirname(overlays[0])
+        instance = os.path.basename(os.path.dirname(layer))
+        snapshots = os.path.join(layer, "../../../snapshots", instance)
+        for new in os.listdir(snapshots):
+            if new.startswith(".new-"):
+                os.makedirs(os.path.join(snapshots, new, "rootfs.qcow2/in-the-way"))
+    state = real.save() if real else {}
+    for i, o in enumerate(overlays):
+        disk = fake_qcow.read(o)
+        disk["snapshots"].append({"name": tag, "vm_state_size": 0 if i else 1 << 20, "state": state if i == 0 else None})
+        fake_qcow.write(o, disk)
+    return ""
+
+
+def delvm(tag):
+    refuse = os.environ.get("FAKE_QEMU_DELVM")
+    if refuse and int(open(refuse).read()) > 0:
+        left = int(open(refuse).read()) - 1
+        with open(refuse, "w") as f:
+            f.write(str(left))
+        return "Error: Could not delete snapshot: No space left on device"
+    found = False
+    for o in overlays:
+        disk = fake_qcow.read(o)
+        keep = [s for s in disk["snapshots"] if s["name"] != tag]
+        if len(keep) != len(disk["snapshots"]):
+            found = True
+            disk["snapshots"] = keep
+            fake_qcow.write(o, disk)
+    return "" if found else "Error: Snapshot '%s' not found" % tag
+
+
 for netdev in option("-netdev"):
     for part in netdev.split(","):
         if part.startswith("hostfwd="):
@@ -483,6 +681,9 @@ for netdev in option("-netdev"):
             addr, port = host.rsplit(":", 1)
             if proto == "tcp":
                 # Guest port 5900 is Legacy Engine's own VNC server.
+                if guest_side.endswith(":22") and os.environ.get("FAKE_GUEST_REAL"):
+                    real = RealGuest(int(port))
+                    continue
                 handler = serve_ssh if guest_side.endswith(":22") else serve_rfb if guest_side.endswith(":5900") else None
                 listen_tcp(addr, int(port), handler)
             else:
@@ -585,7 +786,7 @@ def serve_console(conn):
 
 for chardev in option("-chardev"):
     f = fields(chardev)
-    if f.get("id") == "diag":
+    if f.get("id") == "diag" or real:
         continue
     u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     u.bind(f["path"])
@@ -615,7 +816,7 @@ def serve(conn):
     def send(obj):
         with lock:
             conn.sendall((json.dumps(obj) + "\r\n").encode())
-    send({"QMP": {"version": {"qemu": {"major": 10, "minor": 1, "micro": 0}, "package": "fake"}, "capabilities": []}})
+    send({"QMP": {"version": {"qemu": dict(zip(("major", "minor", "micro"), map(int, version.split(".")))), "package": "fake"}, "capabilities": []}})
     for line in rf:
         try:
             cmd = json.loads(line)
@@ -629,7 +830,28 @@ def serve(conn):
             with lock:
                 qmp_clients.append(conn)
         elif name == "query-status":
-            send({"return": {"status": "running", "running": True}})
+            send({"return": {"status": "running" if vm["running"] else "paused", "running": vm["running"]}})
+        elif name == "query-version":
+            send({"return": {"qemu": dict(zip(("major", "minor", "micro"), map(int, version.split(".")))), "package": "fake"}})
+        elif name == "qom-get" and args.get("property") == "type":
+            send({"return": machine + "-machine"})
+        elif name in ("stop", "cont"):
+            with monitor:
+                set_running(name == "cont")
+            send({"return": {}})
+        elif name == "human-monitor-command":
+            word, _, tag = args["command-line"].partition(" ")
+            with monitor:
+                if word == "savevm":
+                    was = vm["running"]
+                    set_running(False)
+                    said = savevm(tag)
+                    set_running(was)
+                elif word == "info":
+                    said = " ".join(s["name"] for o in overlays for s in fake_qcow.read(o)["snapshots"])
+                else:
+                    said = delvm(tag) if word == "delvm" else "unknown command: '%s'" % word
+            send({"return": said and said + "\r\n"})
         elif name == "query-accelerators" and os.environ.get("FAKE_QEMU_ACCEL") != "none":
             send({"return": {"enabled": os.environ.get("FAKE_QEMU_ACCEL", "tcg"), "present": ["tcg", "hvf", "kvm"]}})
         elif name == "screendump":
@@ -656,6 +878,8 @@ def serve(conn):
 
 def qmp_server(path):
     time.sleep(float(os.environ.get("FAKE_QEMU_QMP_DELAY", "0")))
+    if os.path.exists(path):
+        os.unlink(path)
     s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     s.bind(path)
     s.listen(4)
@@ -667,6 +891,14 @@ for qmp in option("-qmp"):
     path = qmp[len("unix:"):].split(",")[0]
     threading.Thread(target=qmp_server, args=(path,), daemon=True).start()
 
-signal.signal(signal.SIGTERM, lambda *_: os._exit(143))
+
+
+def leave(code):
+    if real:
+        real.end()
+    os._exit(code)
+
+
+signal.signal(signal.SIGTERM, lambda *_: leave(143))
 stop.wait()
-os._exit(exit_code[0])
+leave(exit_code[0])

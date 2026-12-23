@@ -35,8 +35,31 @@ pub struct StartArgs {
     pub launch: LaunchArgs,
     /// Write nothing back to any disk (QEMU -snapshot); changes stay in the
     /// session's own directory and go with it.
-    #[arg(long)]
+    #[arg(long, conflicts_with_all = ["layer", "from", "write_base"])]
     pub ephemeral: bool,
+    /// Write to this layer of the instance and keep it, making it if there is
+    /// none. With --from, a new layer that starts as the snapshot.
+    #[arg(long, value_name = "LAYER")]
+    pub layer: Option<String>,
+    /// Resume a copy of this snapshot of the instance rather than boot. The
+    /// copy goes with the session unless --layer names one.
+    #[arg(long, value_name = "SNAPSHOT")]
+    pub from: Option<String>,
+    /// Before the session counts as running, prepare access and see the
+    /// snapshot's application last this many seconds.
+    #[arg(long, value_name = "SECONDS", requires = "from")]
+    pub observe: Option<u64>,
+    /// How often to try the restore when the application does not last
+    /// --observe, each time from a new copy. Every attempt is recorded.
+    #[arg(long, value_name = "N", requires = "from")]
+    pub attempts: Option<u32>,
+    /// Set the restored guest's clock from this host's once access is prepared.
+    #[arg(long, requires = "from")]
+    pub set_clock: bool,
+    /// Write the instance's own images although it has layers or snapshots,
+    /// which makes those unusable.
+    #[arg(long, conflicts_with_all = ["layer", "from"])]
+    pub write_base: bool,
     /// Launch settings for this run: default, or boot, which keeps the guest's
     /// sound card with no host audio device. Never changes what is in the guest.
     #[arg(long, value_name = "PROFILE")]
@@ -52,10 +75,11 @@ pub struct StartArgs {
     /// Fail unless QEMU runs with this accelerator: kvm, hvf or tcg.
     #[arg(long, value_name = "ACCEL")]
     pub require_accel: Option<String>,
-    /// Seconds this command waits for QEMU to come up. The session continues
-    /// past it.
-    #[arg(long, default_value_t = 90)]
-    pub timeout: u64,
+    /// Seconds this command waits for the session to run, 90 by default and
+    /// for a restore what its copy, attempts and window may take. The session
+    /// continues past it.
+    #[arg(long)]
+    pub timeout: Option<u64>,
     /// Seconds the supervisor allows before giving up on QEMU.
     #[arg(long, default_value_t = 120)]
     pub start_timeout: u64,
@@ -109,11 +133,16 @@ pub enum SessionCmd {
     List,
     /// Show one session's record, checked against the live processes and QMP.
     Inspect { session: String },
-    /// Mark sessions whose processes are gone as lost and remove their sockets.
+    /// Mark sessions whose processes are gone as lost and remove their sockets
+    /// and the copies of snapshots they left.
     Prune {
         /// Also delete finished sessions' records and logs.
         #[arg(long)]
         remove: bool,
+        /// With --remove, only these sessions. Refused unless all of them have
+        /// finished.
+        #[arg(value_name = "ID", requires = "remove")]
+        sessions: Vec<String>,
     },
 }
 
@@ -150,11 +179,6 @@ fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
         .map(|d| d.as_secs().max(1));
     let registry = Registry::load(Some(&repo.root))?;
     let host = RealHost::new(true);
-    let forwards = a
-        .forward
-        .iter()
-        .map(|f| session::forward_entry(f))
-        .collect::<Result<Vec<_>>>()?;
     let program = std::env::current_exe().map_err(|e| Error::internal("no_executable", e.to_string()))?;
     let r = session::start(StartRequest {
         repo: &repo,
@@ -173,14 +197,20 @@ fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
             },
             ephemeral: a.ephemeral,
             audio_backend: a.audio_backend.clone(),
-            forwards,
+            forwards: a.forward.clone(),
             require_accel: a.require_accel.clone(),
             start_timeout: a.start_timeout,
             lease,
             profile: a.profile.clone(),
+            layer: a.layer.clone(),
+            from: a.from.clone(),
+            observe: a.observe,
+            attempts: a.attempts,
+            set_clock: a.set_clock,
+            write_base: a.write_base,
         },
         program,
-        wait: Duration::from_secs(a.timeout),
+        wait: a.timeout.map(Duration::from_secs),
     })?;
     Ok(record_value(&r, false))
 }
@@ -255,6 +285,7 @@ pub fn session(ctx: &Ctx, c: SessionCmd) -> Outcome {
             result: ctx.repo().map(|repo| {
                 let state = session::state_root(&repo);
                 session::sweep_reservations(&state);
+                session::sweep_copies(&state);
                 let sessions: Vec<Value> = session::list_records(&state)
                     .iter()
                     .map(|r| record_value(r, false))
@@ -270,10 +301,10 @@ pub fn session(ctx: &Ctx, c: SessionCmd) -> Outcome {
                 .map(|r| record_value(&r, true)),
             id: Some(id),
         },
-        SessionCmd::Prune { remove } => Outcome {
+        SessionCmd::Prune { remove, sessions } => Outcome {
             operation: "session.prune",
             id: None,
-            result: ctx.repo().and_then(|repo| session::prune(&repo, remove)),
+            result: ctx.repo().and_then(|repo| session::prune(&repo, remove, &sessions)),
         },
     }
 }

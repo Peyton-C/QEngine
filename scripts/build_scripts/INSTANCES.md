@@ -24,6 +24,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 | `--dry-run` | Prints the resolved build plan and builds nothing |
 | `--size BYTES` | Sets rootfs capacity, normally 4 GiB |
 | `--force` | Rebuilds the rootfs while keeping writable disks |
+| `--remove-dependents` | Deletes the instance's layers and snapshots when the build replaces a disk under them |
 | `--binwalk` | Uses unverified extraction for this invocation |
 
 Use a new name for another device or firmware version. Builds of different instances can run at once; see [Isolation](../../docs/BUILDING.md#isolation).
@@ -38,7 +39,7 @@ scripts/qemu/run_instance.sh --name rmz2-5.0.4 --no-gl
 
 The launcher reads `instance.env` and starts QEMU. It prints the serial-console setup, SSH forwarding and applicable VNC addresses. Log in as `root` without a password on the serial console. The forwarded SSH port reaches guest port 22 when the guest runs an SSH server.
 
-Different names can produce the same port allocation. If a port is occupied, change `SSH_PORT`, `VNC_DISPLAY` or `ENGINE_VNC_PORT` in that instance's configuration. QEMU VNC listens on TCP port `5900 + VNC_DISPLAY`.
+Different names can produce the same port allocation. If a port is occupied, change `SSH_PORT`, `VNC_DISPLAY` or `ENGINE_VNC_PORT` in that instance's configuration. QEMU VNC listens on TCP port `5900 + VNC_DISPLAY`. For one run, pass `--ssh-port PORT`, `--vnc-display N` or `--engine-vnc-port PORT`, which win over the configuration.
 
 Legacy Engine serves its interface at the separate `Engine VNC` address. QEMU VNC shows its console. See the [legacy guide](../../docs/engine/LEGACY.md) for viewer requirements and input limits.
 
@@ -110,7 +111,7 @@ MEM=2048 QEMU_AUDIO=off scripts/qemu/run_instance.sh --name rmz2-5.0.4
 | `SERIAL` | Serial/monitor backend, default `mon:stdio` |
 | `KERNEL_EXTRA_ARGS` | Additional kernel command-line arguments |
 | `QEMU_EXTRA_ARGS` | Additional QEMU arguments, split on whitespace |
-| `LISTEN_ADDR`, `HOSTFWD`, `QMP_SOCKET`, `SERIAL_SOCKET`, `SERIAL_LOG`, `SNAPSHOT` | Loopback listeners, extra forwards, QMP and serial sockets and snapshot disks, as a `qengine` session sets them; see [CLI](../../docs/CLI.md#launcher-settings) |
+| `LISTEN_ADDR`, `HOSTFWD`, `QMP_SOCKET`, `SERIAL_SOCKET`, `SERIAL_LOG`, `SNAPSHOT`, `LAYER_DIR`, `LOADVM`, `START_PAUSED` | Loopback listeners, extra forwards, QMP and serial sockets, temporary disks, layers and saved states, as a `qengine` session sets them; see [CLI](../../docs/CLI.md#launcher-settings) |
 
 For a persistent override from this second table, use an exported assignment such as `export MEM=2048` in `instance.env`. Plain assignments for these keys are not forwarded by `run_instance.sh`. Recorded keys such as `SMP` take precedence over an incoming environment value.
 
@@ -123,6 +124,8 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 ```
 
 QEngine keeps the recorded product code, profile, MONTERO override, mods and overlay unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
+
+An instance with [layers or snapshots](../../docs/CLI.md#dependents) is not rebuilt until you pass `--remove-dependents`, since they cannot be used over another rootfs. They go only as the new disks go in, so a build that fails first keeps them.
 
 Every creation run rewrites `instance.env`, even when it reuses a completed rootfs. Save custom ports, display settings and other overrides before running it, then reapply them. Without `--force`, changed firmware or build options do not replace an existing completed rootfs. A build that fails or is cancelled leaves the instance as it was, unless it stopped while replacing files, which `.build` marks; rerun it.
 
@@ -138,14 +141,15 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 | `build/instances/<name>/build-info.json` | The build's manifest, the same as the guest's `/usr/share/qengine/build-info.json`; see [Identity](../../docs/BUILDING.md#identity) |
 | `build/instances/<name>/.rootfs.complete` | Successful rootfs-build marker |
 | `build/instances/<name>/.build` | ID of a build that stopped while replacing files |
+| `build/layers/<name>/`, `build/snapshots/<name>/` | The instance's [layers and snapshots](../../docs/CLI.md#layers), which hold firmware and whatever the guest stored |
 | `build/builds/<ID>/` | A build's record, log and, after a failure, its files |
 | `build/vmlinuz-generic-<arch>`, `build/initrd-generic-<arch>` | Kernel and initrd shared by architecture |
 
 Back up writable disks before resetting guest state. With the guest stopped, removing its data or SD image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
 
-`qengine instance remove NAME` deletes an instance with its disks, and refuses while a session, a build or `run_instance.sh` is using it. Build records and finished sessions that name it go with `build prune --remove` and `session prune --remove`.
+`qengine instance remove NAME` deletes an instance with its disks, and refuses while a session, a build or `run_instance.sh` is using it, or while it has layers or snapshots, unless you pass `--remove-dependents`. Build records and finished sessions that name it go with `build prune --remove` and `session prune --remove`.
 
 ## Stopping
-Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. A session started with [`qengine start`](../../docs/CLI.md#sessions) stops with `qengine stop`. Never run two guests against the same disks. The launcher takes an instance lock with `flock`, or through Python where there is no `flock` command, as on macOS; without either, QEMU's image locking is the remaining guard. `new_instance.sh` and `qengine` take the same lock. The launcher refuses an instance holding `.build`.
+Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. A session started with [`qengine start`](../../docs/CLI.md#sessions) stops with `qengine stop`. Never let two guests write the same disks. `run_instance.sh` runs an instance once; `qengine` runs it [several times at once](../../docs/CLI.md#sharing-an-instance), each session with its own writes and ports. `run_instance.sh` writes the instance's own images, so it warns when layers or snapshots would be left unusable. The launcher takes an instance lock with `flock`, or through Python where there is no `flock` command, as on macOS; without either, QEMU's image locking is the remaining guard. `new_instance.sh` and `qengine` take the same lock. The launcher refuses an instance holding `.build`.
 
 For feature support, use the [device tables](../../README.md). Target-specific instructions live in [arm64 Engine](BUILD_ARM64.md), [armv7 Engine](BUILD_ARMV7_ENGINE.md), [MPC](BUILD_MPC.md), [MPC Sample](BUILD_MPC_SAMPLE.md), [Alesis](BUILD_ALESIS.md) and [HeadRush](BUILD_HEADRUSH.md).

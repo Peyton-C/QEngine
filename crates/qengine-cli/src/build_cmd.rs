@@ -72,6 +72,10 @@ pub struct StartArgs {
     /// Rebuild the rootfs of an instance that has one; its data disk is kept.
     #[arg(long)]
     pub force: bool,
+    /// Delete the instance's layers and snapshots when the build replaces an
+    /// image under them. Without it such a build is refused.
+    #[arg(long)]
+    pub remove_dependents: bool,
     /// Print the resolved build plan and build nothing.
     #[arg(long, conflicts_with = "wait")]
     pub dry_run: bool,
@@ -147,6 +151,7 @@ fn start(ctx: &Ctx, a: StartArgs) -> Result<Value> {
         preload_owner: a.preload_owner,
         binwalk: a.binwalk,
         force: a.force,
+        remove_dependents: a.remove_dependents,
     };
     if a.dry_run {
         return build::plan(&repo, &instance, request);

@@ -8,8 +8,10 @@ when it cannot connect or the key is refused. fake_guest.py also says what its
 host key is, which is held to known_hosts when StrictHostKeyChecking says so.
 """
 import json
+import os
 import socket
 import sys
+import threading
 
 args = sys.argv[1:]
 key = port = None
@@ -44,12 +46,25 @@ except (OSError, TypeError):
 try:
     s = socket.create_connection(("127.0.0.1", port), timeout=10)
     s.sendall((json.dumps({"key": pub, "command": command}) + "\n").encode())
+    if "qengine-surface" in command:
+        # The one script that is spoken to.
+        def pass_on():
+            while True:
+                d = os.read(0, 4096)
+                if not d:
+                    break
+                s.sendall(d)
+            s.shutdown(socket.SHUT_WR)
+        threading.Thread(target=pass_on, daemon=True).start()
+        s.settimeout(None)
     data = b""
-    while True:
-        d = s.recv(65536)
-        if not d:
-            break
-        data += d
+    for line in s.makefile("rb"):
+        part = json.loads(line)
+        if "out" in part:
+            sys.stdout.write(part["out"])
+            sys.stdout.flush()
+        else:
+            data = line
 except OSError as e:
     sys.stderr.write("ssh: connect to host 127.0.0.1 port %s: %s\n" % (port, e))
     sys.exit(255)

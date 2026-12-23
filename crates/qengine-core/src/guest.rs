@@ -28,6 +28,7 @@
 use crate::error::{Error, Result, Status};
 use crate::identity;
 use crate::instance::{self, Repo};
+use crate::network::Mode;
 use crate::registry::{Application, Registry};
 use crate::restore::{Baseline, BaselineApp, Clock, ClockSet, ClockStep, Pcm, SnapshotMade, Thread};
 use crate::session::{self, Access, Boot, Nic, Record, SessionState};
@@ -98,12 +99,70 @@ fn reader_thread(
     })
 }
 
+/// A command that waits to be told to go on, so that the caller can do
+/// something at the last moment. It says it is there with `ready=1` as its first
+/// line, and is given a line in answer. Without one its standard input ends.
+pub struct Cue {
+    pub ready: std::sync::mpsc::Sender<()>,
+    pub go: std::sync::mpsc::Receiver<()>,
+}
+
+const READY: &[u8] = b"ready=1\n";
+
+/// A stream that passes the word on once its first line is there.
+struct Watched<R> {
+    from: R,
+    seen: Vec<u8>,
+    ready: Option<std::sync::mpsc::Sender<()>>,
+}
+
+impl<R: Read> Read for Watched<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.from.read(buf)?;
+        if self.ready.is_some() {
+            let more = READY.len() - self.seen.len();
+            self.seen.extend_from_slice(&buf[..n.min(more)]);
+            if self.seen.len() == READY.len()
+                && let Some(t) = self.ready.take()
+                && self.seen == READY
+            {
+                let _ = t.send(());
+            }
+        }
+        Ok(n)
+    }
+}
+
 /// Run a command to completion or until the deadline, when it is killed. Output
 /// beyond `cap` bytes per stream is read and dropped.
 pub fn run_bounded(cmd: &mut Command, deadline: Option<Instant>, cap: usize) -> std::io::Result<Bounded> {
-    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    bounded(cmd, deadline, cap, None)
+}
+
+fn bounded(cmd: &mut Command, deadline: Option<Instant>, cap: usize, cue: Option<Cue>) -> std::io::Result<Bounded> {
+    cmd.stdin(if cue.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
-    let out = reader_thread(child.stdout.take().expect("piped"), cap, false);
+    let stdout = child.stdout.take().expect("piped");
+    let out = match cue {
+        None => reader_thread(stdout, cap, false),
+        Some(Cue { ready, go }) => {
+            let mut stdin = child.stdin.take().expect("piped");
+            // Ends with the caller's half of the cue, whatever became of ssh.
+            std::thread::spawn(move || {
+                if go.recv().is_ok() {
+                    let _ = stdin.write_all(b"go\n");
+                }
+            });
+            let from = Watched {
+                from: stdout,
+                seen: Vec::new(),
+                ready: Some(ready),
+            };
+            reader_thread(from, cap, false)
+        }
+    };
     let err = reader_thread(child.stderr.take().expect("piped"), cap, true);
     let mut timed_out = false;
     let status = loop {
@@ -373,13 +432,24 @@ fn to_output(code: i32, stdout: Vec<u8>, stderr: Vec<u8>, truncated: bool, start
 /// Run a shell command in the guest and capture its output. Ok whatever the
 /// command's own status; Err only when the transport failed or time ran out.
 pub fn run(r: &Record, target: &SshTarget, cmd: &str, deadline: Instant, cap: usize) -> Result<GuestOutput> {
+    run_on_cue(r, target, cmd, deadline, cap, None)
+}
+
+pub fn run_on_cue(
+    r: &Record,
+    target: &SshTarget,
+    cmd: &str,
+    deadline: Instant,
+    cap: usize,
+    cue: Option<Cue>,
+) -> Result<GuestOutput> {
     let started = Instant::now();
     let w = wrap(cmd);
     let left = deadline
         .saturating_duration_since(Instant::now())
         .as_secs()
         .clamp(1, 30);
-    let b = run_bounded(&mut target.command(left, &w.remote), Some(deadline), cap)
+    let b = bounded(&mut target.command(left, &w.remote), Some(deadline), cap, cue)
         .map_err(|e| Error::transport("ssh_unavailable", format!("running ssh: {e}")))?;
     let (seen, rc, stderr) = unmark(&b.stderr, &w);
     if b.timed_out {
@@ -1387,10 +1457,14 @@ fn ssh_in(r: &Record, target: &SshTarget, attempt: Option<u32>, deadline: Instan
                 Ok(Some(n)) => {
                     let _ = session::update_attempt(&r.paths, attempt, |r| {
                         r.event(format!(
-                            "guest NIC {} configured over the serial console: {} via {}",
+                            "guest NIC {} configured over the serial console: {}{}",
                             n.interface.as_deref().unwrap_or("?"),
                             n.address,
-                            n.gateway
+                            if n.gateway.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" via {}", n.gateway)
+                            }
                         ))
                     });
                     nic = Some(n);
@@ -1586,7 +1660,17 @@ fn prepare_restored(r: &Record, req: &PrepareRequest, started: Instant, deadline
         }
         (None, None) => unreachable!("one of them was made"),
     };
-    let (boot, nic) = ssh_in(r, &target, attempt, deadline)?;
+    let (boot, mut nic) = ssh_in(r, &target, attempt, deadline)?;
+    let mut before = restore.nic.clone();
+    if restore.network_changed.is_some() {
+        // Where the guest's own network is off, as MPC Sample's, nothing asked
+        // for an address when the cable was put back, and what was configured
+        // by hand is the other network's.
+        before = None;
+        if nic.is_none() {
+            nic = retried(deadline, || readdress(r, &target, soon(deadline, 30)))?;
+        }
+    }
 
     let guest = retried(deadline, || identity::probe(r, &target, None, soon(deadline, 20)))?;
     let manifest = identity::manifest_check(
@@ -1629,13 +1713,7 @@ fn prepare_restored(r: &Record, req: &PrepareRequest, started: Instant, deadline
     let look = clock_look(r, &target, deadline)?;
     let resume = resume_uptime(r, &look);
     let configured_nic = nic.is_some();
-    let access = access_of(
-        &target,
-        method,
-        Some(boot.clone()),
-        &journal,
-        nic.or(restore.nic.clone()),
-    );
+    let access = access_of(&target, method, Some(boot.clone()), &journal, nic.or(before));
     let (a, b, origin) = (access.clone(), boot.clone(), restore.origin_session.clone());
     let saved = restore.baseline.as_ref().map(|b| b.boot_id.clone());
     let rec = session::update_attempt(&r.paths, attempt, |r| {
@@ -1912,44 +1990,84 @@ const NIC_GATEWAY: &str = "10.0.2.2";
 /// How long a default route seen while SSH fails counts as still there.
 const ROUTE_RECHECK: Duration = Duration::from_secs(30);
 
-/// Whether the guest has a default route, in one short line for a slow console.
-const ROUTE_CHECK: &str = "grep -Eq '^[^*[:space:]]+[[:space:]]+00000000[[:space:]]' /proc/net/route";
+/// The destination, as /proc/net/route prints it, of the route a working NIC
+/// has. By default that is the default route. QEMU's DHCP gives an isolated
+/// guest none, so there it is NIC_ADDRESS's own subnet, a route the kernel keeps
+/// for as long as the address is set and the interface up.
+fn nic_route(isolated: bool) -> &'static str {
+    if isolated { "0002000A" } else { "00000000" }
+}
 
-/// Configure the guest's interface over the console if it has no default route:
+/// Whether the guest has that route, in one short line for a slow console.
+fn route_check(isolated: bool) -> String {
+    format!(
+        "grep -Eq '^[^*[:space:]]+[[:space:]]+{}[[:space:]]' /proc/net/route",
+        nic_route(isolated)
+    )
+}
+
+/// Configure the guest's interface over the console if it has no nic_route:
 /// what was configured, or None when there was nothing to do. The console is
 /// held only for this, and never for the whole of `prepare`'s timeout.
 fn bring_up_nic(r: &Record, deadline: Instant) -> Result<Option<Nic>> {
+    let isolated = r.network.mode == Mode::Isolated;
     let mut console = Console::connect(&r.paths.serial)?;
     console.login(soon(deadline, 10))?;
-    match console.run(ROUTE_CHECK, soon(deadline, 20))?.0 {
+    match console.run(&route_check(isolated), soon(deadline, 20))?.0 {
         0 => Ok(None),
         1 => {
-            let (rc, out) = console.run(&nic_script(), soon(deadline, 60))?;
-            Ok(parse_nic(rc, &out))
+            let (rc, out) = console.run(&nic_script(isolated), soon(deadline, 60))?;
+            Ok(parse_nic(rc, &out, isolated))
         }
         rc => Err(Error::new(
             Status::GuestFailure,
             "route_unknown",
-            format!("looking for a default route returned {rc}"),
+            format!("looking for the guest's route returned {rc}"),
         )),
     }
+}
+
+/// Give a guest that is reached over SSH what its network has now: a default
+/// route, or isolated none by way of a gateway that is not there.
+fn readdress(r: &Record, t: &SshTarget, deadline: Instant) -> Result<Option<Nic>> {
+    let isolated = r.network.mode == Mode::Isolated;
+    let script = if isolated {
+        format!("ip route del default via {NIC_GATEWAY} 2>/dev/null; :")
+    } else {
+        nic_script(false)
+    };
+    let o = run(r, t, &script, deadline, 4096)?;
+    Ok(if isolated {
+        None
+    } else {
+        parse_nic(o.exit_code, &o.stdout, false)
+    })
 }
 
 /// The script's status when it configured the interface. The console can put a
 /// kernel message in the middle of what the script prints.
 const NIC_CONFIGURED: i32 = 10;
 
-/// Configure QEMU's interface when the guest has no default route: MPC Sample
+/// Configure QEMU's interface when the guest has no nic_route: MPC Sample
 /// has connman power wired networking off each time the application starts
 /// (1.4.0), which takes the interface down and its address with it. Only the
 /// kernel's interface state changes, nothing in the rootfs, on /data or in
 /// connman, whose own setting is kept on /data. Name resolution is left alone.
 /// A route still on its way, from a DHCP client that has just started, is
-/// given five seconds first.
-fn nic_script() -> String {
+/// given five seconds first. An isolated guest is given no default route: there
+/// is nothing behind it, and connections would hang where they now fail at once.
+fn nic_script(isolated: bool) -> String {
+    let (wanted, gateway) = (
+        nic_route(isolated),
+        if isolated {
+            String::new()
+        } else {
+            format!("ip route add default via {NIC_GATEWAY} dev \"$i\" 2>/dev/null; ")
+        },
+    );
     // One line, as everything typed at the console is.
     format!(
-        "r() {{ while read -r i d g x; do [ \"$i\" != '*' ] && [ \"$d\" = 00000000 ] && return 0; done < /proc/net/route; return 1; }}; \
+        "r() {{ while read -r i d g x; do [ \"$i\" != '*' ] && [ \"$d\" = {wanted} ] && return 0; done < /proc/net/route; return 1; }}; \
          n=0; while ! r && [ $n -lt 5 ]; do n=$((n+1)); sleep 1; done; \
          if r; then echo nic=route; exit 0; fi; \
          i=; for p in /sys/class/net/*; do \
@@ -1957,14 +2075,14 @@ fn nic_script() -> String {
          if [ -z \"$i\" ]; then echo nic=none; exit 11; fi; \
          ip link set \"$i\" up; \
          ip addr add {NIC_ADDRESS} dev \"$i\" 2>/dev/null; \
-         ip route add default via {NIC_GATEWAY} dev \"$i\" 2>/dev/null; \
+         {gateway}\
          if r; then echo \"nic=configured $i\"; exit {NIC_CONFIGURED}; fi; \
          echo nic=failed; exit 12"
     )
 }
 
 /// What the script did, when that was to configure the interface.
-fn parse_nic(rc: i32, out: &str) -> Option<Nic> {
+fn parse_nic(rc: i32, out: &str, isolated: bool) -> Option<Nic> {
     let said = out
         .lines()
         .find_map(|l| l.trim().strip_prefix("nic=configured "))
@@ -1973,7 +2091,7 @@ fn parse_nic(rc: i32, out: &str) -> Option<Nic> {
     (rc == NIC_CONFIGURED || said.is_some()).then(|| Nic {
         interface: said.map(str::to_string),
         address: NIC_ADDRESS.into(),
-        gateway: NIC_GATEWAY.into(),
+        gateway: if isolated { "" } else { NIC_GATEWAY }.into(),
     })
 }
 
@@ -2809,9 +2927,9 @@ mod tests {
     #[test]
     fn a_default_route_is_seen() {
         let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n";
-        let check = |rows: &str| {
+        let checked = |isolated: bool, rows: &str| {
             let mut c = Command::new("sh")
-                .args(["-c", &ROUTE_CHECK.replace(" /proc/net/route", "")])
+                .args(["-c", &route_check(isolated).replace(" /proc/net/route", "")])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
                 .spawn()
@@ -2820,6 +2938,7 @@ mod tests {
             c.stdin.take().unwrap().write_all(table.as_bytes()).unwrap();
             c.wait().unwrap().code()
         };
+        let check = |rows: &str| checked(false, rows);
         let default = "enp0s5\t00000000\t0202000A\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
         let subnet = "enp0s5\t0002000A\t00000000\t0001\t0\t0\t0\t00FFFFFF\t0\t0\t0\n";
         assert_eq!(check(&format!("{default}{subnet}")), Some(0));
@@ -2829,13 +2948,23 @@ mod tests {
             check("*\t00000000\t00000000\t0200\t0\t0\t0\t00000000\t0\t0\t0\n"),
             Some(1)
         );
-        assert!(ROUTE_CHECK.len() < PIECE);
+        // Isolated, the subnet's route is the one that counts.
+        assert_eq!(checked(true, subnet), Some(0));
+        assert_eq!(checked(true, default), Some(1));
+        assert_eq!(checked(true, ""), Some(1));
+        assert!(route_check(true).len() < PIECE);
     }
 
     /// The script itself, with `ip`, the route table and /sys/class/net of its
     /// own: it configures the virtio interface, and only without a route.
     #[test]
     fn the_nic_script_configures_only_without_a_route() {
+        for isolated in [false, true] {
+            nic_script_runs(isolated);
+        }
+    }
+
+    fn nic_script_runs(isolated: bool) {
         let dir = std::env::temp_dir().join(format!("qengine-nic-{}", nonce()));
         let (bin, net, route, log) = (dir.join("bin"), dir.join("net"), dir.join("route"), dir.join("log"));
         fs::create_dir_all(&bin).unwrap();
@@ -2848,16 +2977,24 @@ mod tests {
             fs::write(bin.join(name), format!("#!/bin/sh\n{body}\n")).unwrap();
             fs::set_permissions(bin.join(name), fs::Permissions::from_mode(0o755)).unwrap();
         };
-        let row = "enp0s5 00000000 0202000A 0003 0 0 0 00000000 0 0 0";
+        let (row, last) = if isolated {
+            (
+                "enp0s5 0002000A 00000000 0001 0 0 0 00FFFFFF 0 0 0",
+                "addr add 10.0.2.15/24 dev enp0s5",
+            )
+        } else {
+            (
+                "enp0s5 00000000 0202000A 0003 0 0 0 00000000 0 0 0",
+                "route add default via 10.0.2.2 dev enp0s5",
+            )
+        };
         let (r, l) = (route.display(), log.display());
-        // A default route appears only from the right command.
+        // The route appears only from the right command.
         stub(
             "ip",
-            &format!(
-                "echo \"$*\" >> {l}\n[ \"$*\" = 'route add default via 10.0.2.2 dev enp0s5' ] && echo '{row}' >> {r}\ntrue"
-            ),
+            &format!("echo \"$*\" >> {l}\n[ \"$*\" = '{last}' ] && echo '{row}' >> {r}\ntrue"),
         );
-        let script = nic_script()
+        let script = nic_script(isolated)
             .replace("/proc/net/route", route.to_str().unwrap())
             .replace("/sys/class/net", net.to_str().unwrap());
         let run = |sleep: &str, routes: &str| {
@@ -2877,9 +3014,14 @@ mod tests {
         };
         let (rc, out, did) = run("true", "");
         assert_eq!((rc, out.as_str()), (NIC_CONFIGURED, "nic=configured enp0s5\n"));
+        let gateway = if isolated {
+            ""
+        } else {
+            "route add default via 10.0.2.2 dev enp0s5\n"
+        };
         assert_eq!(
             did,
-            "link set enp0s5 up\naddr add 10.0.2.15/24 dev enp0s5\nroute add default via 10.0.2.2 dev enp0s5\n"
+            format!("link set enp0s5 up\naddr add 10.0.2.15/24 dev enp0s5\n{gateway}")
         );
         // A route already there, or arriving while it waits, is left alone.
         let route_only = (0, "nic=route\n".to_string(), String::new());
@@ -2894,26 +3036,30 @@ mod tests {
 
     #[test]
     fn nic_results() {
-        let script = nic_script();
+        assert!(nic_script(true).len() > 2 * PIECE);
+        let script = nic_script(false);
         // One line, and long enough that Console::run sends it as a file: run
         // on the line itself its exit would end the console's shell.
         assert!(!script.contains('\n') && script.len() > 2 * PIECE, "{script}");
         let ok = Command::new("sh").args(["-nc", &script]).status().unwrap();
         assert!(ok.success(), "{script}");
-        let nic = parse_nic(10, "nic=configured enp0s5\n").unwrap();
+        let nic = parse_nic(10, "nic=configured enp0s5\n", false).unwrap();
         assert_eq!(nic.interface.as_deref(), Some("enp0s5"));
         assert_eq!(
             (nic.address.as_str(), nic.gateway.as_str()),
             ("10.0.2.15/24", "10.0.2.2")
         );
+        assert_eq!(parse_nic(10, "nic=configured enp0s5\n", true).unwrap().gateway, "");
         // A kernel message in the middle of the line, or of the status.
         assert_eq!(
-            parse_nic(10, "nic=conf[  192.1] x\nigured enp0s5\n").unwrap().interface,
+            parse_nic(10, "nic=conf[  192.1] x\nigured enp0s5\n", false)
+                .unwrap()
+                .interface,
             None
         );
-        assert!(parse_nic(-1, "nic=configured enp0s5\n").is_some());
+        assert!(parse_nic(-1, "nic=configured enp0s5\n", false).is_some());
         for (rc, out) in [(0, "nic=route\n"), (11, "nic=none\n"), (12, "nic=failed\n"), (-1, "")] {
-            assert!(parse_nic(rc, out).is_none(), "{out}");
+            assert!(parse_nic(rc, out, false).is_none(), "{out}");
         }
     }
 

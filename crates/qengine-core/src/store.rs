@@ -18,6 +18,7 @@ use crate::host::{self, RealHost};
 use crate::identity;
 use crate::instance::{self, Repo};
 use crate::launch::{self, LaunchRequest};
+use crate::network;
 use crate::restore::Baseline;
 use crate::session::{self, Nic, Record, flock, new_id, private_dir, write_atomic};
 use serde::de::DeserializeOwned;
@@ -623,6 +624,11 @@ pub fn dependents(repo: &Repo, instance: &str, base: Option<&Base>) -> Result<De
 
 const SCHEMA_VERSION: u32 = 1;
 
+/// Of an entry whose guest is isolated or had host services. A qengine from
+/// before there was a choice would give it the default network, so it must not
+/// read it. Everything else stays at 1, for it to use.
+const NETWORK_SCHEMA_VERSION: u32 = 2;
+
 type Extra = BTreeMap<String, Value>;
 
 /// One overlay in an entry.
@@ -698,6 +704,10 @@ pub struct LayerFile {
     pub disks: Vec<StoredDisk>,
     pub last_session: Option<String>,
     pub last_started_at: Option<String>,
+    /// The mode of the last session on it, which the next one gets unless it
+    /// asks for another. None from before there were two, which is the default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<network::Mode>,
     /// Fields a later qengine wrote, kept on rewrite.
     #[serde(flatten)]
     pub extra: Extra,
@@ -717,6 +727,7 @@ impl Default for LayerFile {
             disks: Vec::new(),
             last_session: None,
             last_started_at: None,
+            network: None,
             extra: Extra::new(),
         }
     }
@@ -732,6 +743,9 @@ pub struct LaunchedWith {
     pub audio_backend: Option<String>,
     /// Launcher settings that came from the environment, MEM, CPU and the like.
     pub env: BTreeMap<String, String>,
+    /// None from before there was a choice, which is the default network.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network: Option<network::Recorded>,
     #[serde(flatten)]
     pub extra: Extra,
 }
@@ -834,11 +848,19 @@ fn read_metadata<T: DeserializeOwned>(what: What, dir: &Path, schema: &str) -> R
     if v["schema"] != schema {
         return Err(bad(format!("is not a {schema} file")));
     }
-    if v["schema_version"] != SCHEMA_VERSION {
+    let version = &v["schema_version"];
+    if *version != SCHEMA_VERSION && *version != NETWORK_SCHEMA_VERSION {
         return Err(bad(format!(
-            "has schema_version {}, and this qengine reads {SCHEMA_VERSION}",
-            v["schema_version"]
+            "has schema_version {version}, and this qengine reads {SCHEMA_VERSION} and {NETWORK_SCHEMA_VERSION}"
         )));
+    }
+    // Written for its network, so one that names none has lost it.
+    let network = match what {
+        What::Layer => &v["network"],
+        What::Snapshot => &v["origin"]["launched_with"]["network"],
+    };
+    if *version == NETWORK_SCHEMA_VERSION && network.is_null() {
+        return Err(bad("says that its network matters and not what it is".into()));
     }
     // These become paths in the entry's directory, and must stay there.
     for d in v["disks"].as_array().into_iter().flatten() {
@@ -848,6 +870,14 @@ fn read_metadata<T: DeserializeOwned>(what: What, dir: &Path, schema: &str) -> R
         }
     }
     serde_json::from_value(v).map_err(|e| bad(e.to_string()))
+}
+
+fn version(network_matters: bool) -> u32 {
+    if network_matters {
+        NETWORK_SCHEMA_VERSION
+    } else {
+        SCHEMA_VERSION
+    }
 }
 
 fn write_metadata<T: Serialize>(what: What, dir: &Path, file: &T) -> Result<()> {
@@ -888,7 +918,9 @@ impl LayerFile {
 
     /// Replace it atomically and flush it. The caller holds the layer.
     pub fn write(&self, dir: &Path) -> Result<()> {
-        write_metadata(What::Layer, dir, self)
+        let mut f = self.clone();
+        f.schema_version = version(self.network == Some(network::Mode::Isolated));
+        write_metadata(What::Layer, dir, &f)
     }
 }
 
@@ -898,7 +930,15 @@ impl SnapshotFile {
     }
 
     pub fn write(&self, dir: &Path) -> Result<()> {
-        write_metadata(What::Snapshot, dir, self)
+        let mut f = self.clone();
+        f.schema_version = version(
+            self.origin
+                .launched_with
+                .network
+                .as_ref()
+                .is_some_and(|n| !n.is_plain()),
+        );
+        write_metadata(What::Snapshot, dir, &f)
     }
 }
 
@@ -2346,6 +2386,8 @@ mod tests {
         let good: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         for (key, value) in [
             ("schema", json!("qengine.layer")),
+            ("schema_version", json!(3)),
+            // 2 is read, but says that the network matters, and this names none.
             ("schema_version", json!(2)),
             ("tag", json!(7)),
             (

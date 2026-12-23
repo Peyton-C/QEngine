@@ -26,11 +26,14 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 | `snapshot list [INSTANCE]`, `snapshot inspect INSTANCE SNAPSHOT` | Snapshots, and whether one would resume here with the launch given |
 | `snapshot remove INSTANCE SNAPSHOT` | Deletes a snapshot; sessions restored from it have their own copies |
 | `session list`, `session inspect ID` | Sessions on this host, checked against the live processes and QMP |
-| `wait ID --until STATE` | Waits for `running`, `qmp`, `exited`, `guest-access`, `service-active --unit U`, `app-running` or, for Engine alone, `engine-running`; a timeout ends only the wait |
+| `wait ID --until STATE` | Waits for `running`, `qmp`, `exited`, `guest-access`, `service-active --unit U`, `app-running`, [`screen-stable`](#stable-screen) or, for Engine alone, `engine-running`; a timeout ends only the wait |
 | `access prepare ID [--set-clock]`, `access probe ID` | Sets up SSH into the guest for this boot, and sets a restored guest's clock if asked, or reports what access it gives now |
 | `exec ID -- ARGV...` | Runs a command in the guest |
 | `health ID` | Observes the VM, guest access, the application, the build's identity and, where the build has it, the health probe over a window |
 | `screenshot ID PATH` | Saves the display as a PNG |
+| `input ID tap X Y`, `double-tap X Y`, `drag X1 Y1 X2 Y2` | Touches the display; see [Touch](#touch) |
+| `input ID controls`, `input ID control NAME ACTION [VALUE]` | Lists the panel's controls, or uses one; see [Panel controls](#panel-controls) |
+| `input ID midi press`, `midi cc`, `midi sysex` | Sends raw MIDI from the panel |
 | `collect ID --out DIR` | Copies the session's diagnostics into a directory |
 | `stop ID` | Powers the guest off, then quits QEMU if it does not; safe to repeat |
 | `session prune [--remove [ID...]]` | Marks sessions whose processes are gone as lost, removes expired reservations and disk copies left behind, and with `--remove` deletes finished sessions. With IDs it deletes those alone, and refuses with `session_running` when one has not finished |
@@ -82,6 +85,8 @@ Every session listener is private. The SSH forward, QEMU VNC and any `--forward`
 | `--display MODE`, `--gl`, `--no-gl` | As `run_instance.sh` |
 | `--audio-backend none` | Keeps the guest's sound card with no host audio device |
 | `--forward tcp:8086:80` | Forwards a host port to the guest; `tcp::80` takes any free one |
+| `--network isolated` | Cuts the guest off from the host and everything beyond it; see [Network](#network) |
+| `--host-service tcp:80:127.0.0.1:8000` | Lets the guest reach a service of the host, with `--allow-remote-host-service` for one that is not on loopback; see [Host services](#host-services) |
 | `--require-accel hvf` | Fails unless QEMU runs on that accelerator; it names the accelerator alone, so `tcg` is met by an `ACCEL` of `tcg,thread=multi` |
 | `--timeout SECONDS` | How long `start` waits, 90 by default and longer for a restore; the session continues past it |
 | `--session ID` | Starts under a reservation from `reserve` |
@@ -100,7 +105,7 @@ qengine stop "$session"
 qengine start mpc-g2 --layer setup
 ```
 
-The first start creates the layer. The next one boots the guest cold from what reached its disks. inMusic's firmware ignores the power button, so run `sync` or `poweroff` in the guest before stopping a layer you mean to keep.
+The first start creates the layer. The next one boots the guest cold from what reached its disks. inMusic's firmware ignores the power button, so run `sync` or `poweroff` in the guest before stopping a layer you mean to keep. A layer last run with `--network isolated` is isolated again unless you pass `--network default`.
 
 | Form | Writes go to | After the session |
 | --- | --- | --- |
@@ -147,7 +152,7 @@ qengine snapshot create "$session" ready
 qengine start mpc-g2 --from ready --observe 10 --attempts 3
 ```
 
-`snapshot create` needs a session on a layer or itself restored, or it fails with `layer_needed`. It pauses the guest while QEMU writes its memory and the disks are copied, then lets it run on, also when the create fails. `--timeout`, 300 seconds by default, bounds it, and past that nothing is published. Until it ends, every guest command and another create fail with `session_busy`. A guest that was paused already stays paused.
+`snapshot create` needs a session on a layer or itself restored, or it fails with `layer_needed`. It pauses the guest while QEMU writes its memory and the disks are copied, then lets it run on, also when the create fails. `--timeout`, 300 seconds by default, bounds it, and past that nothing is published. Until it ends, every guest command, input and another create fail with `session_busy`. A create during input fails with `input_busy`. A guest that was paused already stays paused.
 
 Run `access prepare` first and let the application settle: `app-running` and a passing `health` can come a minute or two before it draws its interface and opens its audio, so take a `screenshot`. The snapshot then records a baseline: the application's process, threads and open audio streams, which `--observe` and `health` hold a restored guest to. One made too early has no streams in `baseline.pcms`, so its restores are not checked for losing them, and may hold a thread that ends once loading does, so every restore of it fails with that thread gone. Without access it is made with no baseline, and `baseline_problem` says why.
 
@@ -171,14 +176,14 @@ A snapshot resumes only on the host and QEMU that made it. `start --from` compar
 
 | Has to match | May differ |
 | --- | --- |
-| The host, the QEMU binary, version and package, and the machine type and its options | Ports and forwards |
+| The host, the QEMU binary, version and package, and the machine type and its options | Ports, forwards and the [network](#network) |
 | The instance's build, product and disks | `--audio-backend` |
 | The kernel and initrd files, and the kernel command line | The lease and timeouts |
 | The accelerator, CPU, CPU count, memory and every guest device | |
 
-If you name no display, `--gl` or `--no-gl`, the restore takes the snapshot's. Nothing else is taken over: set `MEM`, `CPU` and the like as they were when it was made, which `details.launched_with` lists. Updating QEMU or refreshing the shared kernel with `get_kernel.sh` ends every snapshot made with the old one, while layers keep working.
+If you name no display, `--gl` or `--no-gl`, the restore takes the snapshot's, and an isolated snapshot is restored isolated. Nothing else is taken over: set `MEM`, `CPU` and the like as they were when it was made, which `details.launched_with` lists. Updating QEMU or refreshing the shared kernel with `get_kernel.sh` ends every snapshot made with the old one, while layers keep working.
 
-`snapshot inspect INSTANCE NAME` makes the same comparison with the launch its own `--display`, `--gl`, `--no-gl` and `--ignore-env` describe, so give it the options you would give `start`. It reports `usable`, `problems`, `mismatches`, and under `copy` the space a copy needs where session records are kept, with `insufficient_space` among the problems when it does not fit. `--require-usable` fails unless it would resume. `snapshot list` checks only the files and the base images, and says so with `checked: "cheap"`.
+`snapshot inspect INSTANCE NAME` makes the same comparison with the launch its own `--display`, `--gl`, `--no-gl`, `--network`, `--host-service`, `--no-host-service` and `--ignore-env` describe, so give it the options you would give `start`. It reports `usable`, `problems`, `mismatches`, and under `copy` the space a copy needs where session records are kept, with `insufficient_space` among the problems when it does not fit. `--require-usable` fails unless it would resume. `snapshot list` checks only the files and the base images, and says so with `checked: "cheap"`.
 
 ### Disk space
 Creating a snapshot writes the guest's memory, up to all of its RAM, into the layer for as long as the create takes, and keeps a copy of the layer with it. A restore copies the whole snapshot again. On a filesystem with reflinks, such as Btrfs or XFS, the copies share their blocks and take almost nothing until the guest writes. Without them each is a full copy. A create or restore that would not fit is refused with `insufficient_space`, with `needed_bytes`, `available_bytes` and `path`, and restores and creates that run together each count what the others still have to write.
@@ -257,6 +262,14 @@ These came with layers and snapshots:
 | `interrupted` | A snapshot that was not made and left its state in the session's disks: the session ended in the middle of it, or QEMU would not delete it. The next start of the layer, or the next `snapshot create`, clears that | None |
 | `snapshots` | The `name` and time of each snapshot made from it | None |
 
+These came with input and the network:
+
+| Field | Holds | When absent or null |
+| --- | --- | --- |
+| `network` | The `mode`, `default` or `isolated`, whether it was `inherited` from a snapshot or layer, the `guest_address` and the `host_services`, each with its `guest` address and port, the host's, `loopback` and `listening_at_start` | The default network, no services |
+| `input` | The input being sent now, with its owner's process, what it is and since when | None |
+| `input_release` | Whether the session's supervisor releases what a killed client held | False: input is refused |
+
 Tell a restore from a boot by `kind`, which stays `restore` for the whole session. While `resets` is 0 the guest still runs from the snapshot. Key what you store by `id` and `boots[].boot_id` together. `restore.rekeyed_at` is null until the guest has this session's keys, and `restore.verified_at` until its application has passed the baseline checks once.
 
 An entry of `restore.attempts` has `number`, `result`, one of `running`, `ok`, `failed` and `stopped`, `reason.code`, `copy_method`, `copy_bytes`, `copy_ms`, `load_ms` and `evidence`, the directory of its logs. `boots`, `applications`, `access` and `resets` at the top of the record are the last attempt's, and earlier attempts keep their own in their entries.
@@ -294,6 +307,34 @@ An entry of `restore.attempts` has `number`, `result`, one of `running`, `ok`, `
 | `invalid_memory` | `invalid_request` | `MEM` is not a size QEngine can read |
 | `cancelled`, `lease_expired` | `cancelled` | A restore ended before it ran |
 | `qemu_img_failed`, `machine_unknown` | `internal_error` | `qemu-img` failed on an overlay, or QEMU did not name its machine |
+
+These are the codes input, screen waits and the network add:
+
+| Code | Status | When |
+| --- | --- | --- |
+| `input_busy` | `conflict` | Another client is sending input, named in the details |
+| `input_unsupervised` | `conflict` | An older QEngine started the session, so nothing would release a press whose client died |
+| `guest_paused` | `conflict` | The guest is paused, or was when the time was up |
+| `invalid_sysex` | `invalid_request` | The bytes are not one SysEx from `F0` to `F7` |
+| `udp_host_service` | `unsupported` | Host services are TCP only |
+| `point_outside_display`, `invalid_region` | `invalid_request` | A coordinate or region is not on the display, whose size is in the details, or `--ignore` leaves nothing to watch. `screen-stable` waits for a region that fits the size the display is started with, since a guest can be at 640x480 until its application draws, and fails with `screen_unstable` when the display is not that size at the end |
+| `display_inactive` | `conflict` | The guest has not turned that display on, so there is nothing to touch: its application has not drawn yet, or it is one of JP22's second and third, which stay off until [forced on](BUILDING.md#display) |
+| `display_required`, `invalid_head` | `invalid_request` | The guest has several displays and `--head` names none, or one it does not have |
+| `head_unsupported` | `unsupported` | `--head` above 0 on a display that serves one head |
+| `no_frames` | `unsupported` | `--observe` or `screen-stable` on a display QEngine cannot read, such as `sdl-gl` |
+| `not_observed` | `timeout` | The input was sent and the region did not change; the details are the whole result |
+| `input_timeout`, `input_cancelled` | `timeout`, `cancelled` | The input ran out of time, or its client was interrupted or the session stopped. A monitor or VNC server that did not answer meanwhile is `qmp_timeout` or `screenshot_timeout`, with the same details |
+| `no_control_surface`, `unknown_control`, `unsupported_action` | `unsupported` | The product has no panel here, no control of that name, with the names it has in the details, or not that action on it |
+| `surface_not_listening` | `guest_failure` | Nothing in the guest reads the panel's commands, so nothing was sent |
+| `control_refused` | `guest_failure` | The panel could not deliver the control |
+| `panel_would_stop` | `invalid_request` | The note that stops `ACVA3`'s panel, without `--allow-panel-stop` |
+| `screen_unstable`, `screen_dark` | `timeout` | The screen kept changing, or was still and never lit enough |
+| `invalid_host_service`, `duplicate_host_service` | `invalid_request` | `--host-service` is malformed or names something QEngine does not forward to, or a guest port is given twice |
+| `host_service_not_loopback` | `invalid_request` | The service is not on 127.0.0.0/8, without `--allow-remote-host-service` |
+| `host_service_required` | `conflict` | The snapshot had host services, on the guest ports in the details, and the restore says nothing about them |
+| `host_service_unavailable` | `unsupported` | The session's runtime directory has a path QEMU's options cannot carry |
+| `udp_forward_isolated` | `invalid_request` | A `udp` forward with `--network isolated` |
+| `isolation_unconfirmed` | `guest_failure` | The QEMU that started does not have the isolated network alone, or not the host services asked for, or it cannot be told, so it was stopped. A `QEMU_BIN` wrapper has to `exec` QEMU |
 
 The `problems` of a layer or snapshot use the codes above and `layer_restoring`, `overlay_missing` and `overlay_changed`. The `reasons` and `notes` of `snapshot_support` are `virgl`, `virtio_sound`, `kvm`, `family_untested`, `product_untested`, `product_untested_hvf`, `accel_untested`, `unplanned_arguments`, `mpc_under_load`, `mpc_gen1_restores` and `same_host`.
 
@@ -341,11 +382,50 @@ A failed build keeps its workspace for a look. `build prune --remove` deletes it
 
 Where the guest already runs its own sshd, as Legacy firmware does, `access prepare` stops it for the boot first. Long commands go to the console in short pieces, because an armv7 guest under TCG drops the end of a long line. A reboot clears `/run`, so run `access prepare` again after one. The session keeps every boot it has seen by boot_id.
 
-Where SSH does not get in and the guest has no default route, `access prepare` configures its wired interface over the console with QEMU's own guest address. It changes the running kernel alone, nothing on disk, and records the interface under `access.nic`. MPC Sample needs this: connman turns wired networking off each time the application starts. Access prepared before the application starts, or before it restarts, is lost, so run `access prepare` again.
+Where SSH does not get in and the guest has no default route, or isolated no address on QEMU's network, `access prepare` configures its wired interface over the console with QEMU's own guest address. It changes the running kernel alone, nothing on disk, and records the interface under `access.nic`. MPC Sample needs this: connman turns wired networking off each time the application starts. Access prepared before the application starts, or before it restarts, is lost, so run `access prepare` again.
 
 After a restore, SSH answers with the origin session's keys. `access prepare` replaces them before it reports access, so run it there too, unless `--observe` already has. See [Restoring](#restoring).
 
 `exec` runs its arguments in the guest, quoted for its shell. Without `--json` the guest's stdout and stderr pass straight through. With it they come back in the result. A guest command that exits non-zero is `guest_failure` with `guest_exit_nonzero` and its status, output and signal in the details; failing to reach the guest is `transport_failure`. The two never mix, even for a command that exits 255. `--timeout` abandons the command, which may keep running in the guest.
+
+## Network
+A guest is on QEMU's user network. It reaches whatever the host does, and the host's own loopback services at `10.0.2.2`. `start --network isolated` takes all of that away:
+
+| With `--network isolated` | |
+| --- | --- |
+| Still works | SSH, `exec` and everything over it, `--forward tcp:...`, Legacy Engine's VNC, the screen, input, the console and diagnostics |
+| Still answered, by QEMU itself | Ping to `10.0.2.2`, DHCP, which gives an address and neither gateway nor DNS, and TFTP, which has no files to give. None of it leaves QEMU |
+| Gone | The host, its loopback included, except the [host services](#host-services) you name, the LAN, the internet, name lookups and IPv6 |
+| Refused | `--forward udp:...`, since the guest's answers would be dropped |
+
+The guest runs nothing until its QEMU is seen to have that network and no other. Every rootfs has inMusic's telemetry hosts blocked with either network; isolation comes on top of that.
+
+### Host services
+`--host-service tcp:GUEST_PORT:HOST_ADDR:HOST_PORT`, repeatable, lets the guest connect to one TCP service of the host, on either network. The guest finds it at `10.0.2.100` and the guest port:
+
+```sh
+session=$(qengine reserve mpc-g2)
+qengine start --session "$session" --network isolated --host-service tcp:8080:127.0.0.1:8000
+qengine access prepare "$session"
+qengine exec "$session" -- wget -q -T 10 -O - http://10.0.2.100:8080/
+```
+
+`HOST_ADDR` is an IPv4 address, not a name. One outside 127.0.0.0/8 needs `--allow-remote-host-service`. Anything in the guest can use the service, so give it one that holds nothing the guest should not have.
+
+A service that is not running does not stop the start: `network.host_services` in the record has `listening_at_start`, and it can be started later. Until then the guest's connection opens and closes at once, so connecting alone does not show that the service is there. A session has at most 64 connections to its services at a time, and one whose service takes nothing of what the guest sent for ten minutes is closed.
+
+### Layers and restores
+Isolation carries over. Services never do, since the port on the host may be something else by then.
+
+| Start | Network |
+| --- | --- |
+| `--from` or `--layer`, last isolated | Isolated, with `network.inherited`, unless you pass `--network default` |
+| `--from` or `--layer`, last on the default network | The default one, unless you pass `--network isolated` |
+| `--from` with the other network than the snapshot's | The one you pass. The guest's cable is pulled for two seconds as it resumes, so that it asks for a new address |
+| `--from` a snapshot that had services | Refused with `host_service_required` until you pass `--host-service` for each of its guest ports, to any host port, or `--no-host-service` |
+| `--layer` that had services | None, unless you pass them again |
+
+Connections to a service that were open when the snapshot was made are gone in the restored guest. An older `qengine` refuses a snapshot that is isolated or has services, and an isolated layer. Do not use one to snapshot an isolated session: it does not write down that it was, and once the session's record is gone the snapshot is restored with a network.
 
 ## Health
 `health --observe 10 --require-stable-app` samples the application's unit every second for ten seconds. It passes only if every sample saw the unit active and running, no restarts and the same application process in the unit's cgroup, by PID and start time, in the same boot. A launcher shell or helper in that cgroup never counts as the application. A lost sample fails the check. In a restored guest, no restarts means none since the snapshot, or since the first sample where it has no baseline, and `restored_app` has to pass as well until it has passed once; after that a test may restart the application.
@@ -405,6 +485,111 @@ Quit reasons come from what the 5.3.0 launcher logs once Engine has exited, "Eng
 
 The launcher's reasons are Engine's alone. For any other family the history is what systemd logged about the unit, with the process under `app_pid`, and `coverage` says so.
 
+## Input
+`input` touches a session's display and works its panel. One client sends at a time: a second gets `input_busy`, and so does `snapshot create`. QEngine sends nothing to a paused guest and fails with `guest_paused`.
+
+Every press is released by the command that made it, also when it fails, times out or is interrupted. If the command is killed, the session's supervisor releases instead, and if the guest was paused in the middle, once it runs again. The details of a failure say whether something was `pressed` and `released`, with `release_by: "supervisor"` where that was left to it. A `control_refused` with `released: false` means that the application stopped taking the panel's messages after the press, so restart it before you go on. No command leaves a control held, so there is no shift with another button. A client stopped with SIGSTOP keeps a Legacy guest's touch down until it goes on or ends. Do not send input to a session from two versions of `qengine`, since an older one does not look for the other's.
+
+### Touch
+```sh
+qengine input "$session" tap 640 640 --observe screen
+qengine input "$session" drag 200 400 900 400 --duration 800
+```
+
+Coordinates are integers in the display's own pixels, from 0,0 at the top left, as in a screenshot. A point outside is refused before anything is sent. On a guest with several displays `--head N` is required, and so it is for `--observe` on a control and for `screen-stable`.
+
+| Option | Default | Range |
+| --- | --- | --- |
+| `--hold MS`, how long a press lasts, and in a `drag` how long before it moves | 80 | 1 to 10000 |
+| `--gap MS`, between the two of a `double-tap` | 80 | 1 to 2000 |
+| `--duration MS`, the movement of a `drag` | 500 | 20 to 30000 |
+| `--observe screen`, `--observe X,Y,W,H` | Not observed | |
+| `--observe-timeout SECONDS` | 10 | |
+| `--timeout SECONDS` | 30 | |
+
+| Session | Touch goes through | `--observe` and `screen-stable` |
+| --- | --- | --- |
+| `vnc`, `none`, `sdl`, `cocoa` | QEMU's tablet | Yes |
+| `egl-vnc` | QEMU's tablet | Yes, over QEMU's VNC, first head only |
+| `sdl-gl` | QEMU's tablet | No, `no_frames`. Start with `--display vnc` or, for virgl, `egl-vnc` |
+| Legacy Engine | Engine's own VNC server | Yes, over the same connection |
+
+Legacy Engine's VNC server serves one client at a time, so close your viewer before sending input or waiting for the screen, and expect none to get in while a wait lasts.
+
+### Results
+Every input returns `sent`, `accepted` and `observed`, each `true`, `false` or `null`. `null` means QEngine cannot know, with the reason in `accepted_why` or `observed_why`, and is not an error.
+
+| Field | `true` means | It does not mean |
+| --- | --- | --- |
+| `sent` | QEMU, Legacy Engine's VNC server or the panel's shim took every event | That the application got it |
+| `accepted` | The panel's shim knew the control and handed it, release included, to a port the application has open. Always `null` for touch | That the application acted on it |
+| `observed` | With `--observe`, the region changed after the input. `null` without it, and with `changing_before` where the region was changing already | That the input was the cause |
+
+With `--observe`, a region that does not change in time is the error `not_observed`, with the whole result as its details. The input was sent all the same, so look before sending it again. Name a region that only your input changes: something that blinks slowly can pass for an answer. To know what a tap did, take a screenshot or ask the guest.
+
+### Panel controls
+`input ID controls` lists what the product has a name for, each with its actions and, under `checked`, the firmware versions it was seen to act on for this product, `null` where it never was. Controls and MIDI go through the panel's shim in the guest, so run `access prepare` first.
+
+| Products | Named controls |
+| --- | --- |
+| Engine with two decks | `press` on `play-left`, `play-right`, `cue-left`, `cue-right`, `load-left` and `load-right` |
+| `JP07`, `JP08`, `JP13`, `JP14` | `press` on `play` and `cue`. These load from the browser |
+| `RMZ2`, `JP08`, `JP14` | Also `press` on `motor-left` and `motor-right`, or `motor` |
+| MPC | `press` on `pad-1` to `pad-16`, `turn` on `dial`, `turn` and `touch` on `q1` to `q4` |
+| `ACVA3` | Also `press` on its [buttons](../shims/mpcsurface/README.md#commands) |
+| `ADA2`, `ADA2S` | `press` on `pad-1` to `pad-64` and the [buttons](../shims/mpcsurface/README.md#commands), `turn` on `dial`, `turn` and `touch` on `q1` to `q8` |
+| `AC50` | `press` on `pad-1` to `pad-16` and the [buttons](../shims/mpcsurface/README.md#mpc-sample), `turn` on `dial`, `set` on `k1`, `k2`, `k3`, `volume` and `fader` |
+| `HV03` | `press` on `ft1`, `ft2`, `preset`, `key`, `autotune`, `harmony`, `fx`, `select` and `phantom`, `turn` on `encoder-1` to `encoder-3`, `set` on `volume` |
+| Legacy Engine, HeadRush on armv7, Alesis drum modules | None, `no_control_surface` |
+
+```sh
+qengine input "$session" control play-left press
+qengine input "$session" control pad-1 press 120
+qengine input "$session" control dial turn -3
+```
+
+| Action | `VALUE` |
+| --- | --- |
+| `press` | None, or a pad's velocity, 1 to 127, 100 by default |
+| `turn` | Steps, -100 to 100 and not 0, negative for anticlockwise |
+| `touch` | None |
+| `set` | The position, 0 to 127, or 0 to 100 for `HV03`'s `volume` |
+
+`--hold` is refused on Engine, whose panel times its own press. `HV03` always returns `accepted: null` with `shim_cannot_say`. So does an instance whose shims are too old to answer, until it is rebuilt.
+
+### Raw MIDI
+A control without a name can be sent as the panel's own MIDI. Channels count from 0 on every product, and the result says `raw: true`.
+
+```sh
+qengine input "$session" midi press 0 82
+qengine input "$session" midi cc 0 100 1
+qengine input "$session" midi sysex F0 7E 7F 06 01 F7
+```
+
+Notes and values are 0 to 127. A SysEx begins with `F0`, ends with `F7` and has at most 256 bytes. `HV03` takes `midi cc` alone. On `ACVA3`, note 88 on channel 0 makes MPC stop listening to its panel until `acvs.service` restarts, so `midi press 0 88` needs `--allow-panel-stop`.
+
+## Stable screen
+`wait ID --until screen-stable` returns once the display has not changed for a while. `app-running` comes before an application has drawn its interface, so wait for the screen before the first tap, and again after one that opens a page.
+
+```sh
+qengine wait "$session" --until screen-stable --period 5s --min-lit 0.02 --ignore 1100,0,180,40 --timeout 120
+```
+
+| Option | Effect |
+| --- | --- |
+| `--period 2s` | How long the screen has to be still, 0.1 to 600 seconds, 2 by default; `500ms` works too. Something that blinks more slowly than this passes for still |
+| `--interval MS` | Between two frames, 50 to 10000, 500 by default. A change that comes and goes between two is missed. Each frame costs a Legacy guest, whose Engine draws and sends it itself: about 17% more CPU under TCG at 500 on SC5000 1.0.1, so give `2000` there |
+| `--region X,Y,W,H` | Watches this part alone |
+| `--ignore X,Y,W,H` | Leaves this part out, repeatable. A clock, a meter or a blinking cursor never stops, so without this the wait times out |
+| `--min-lit FRACTION` | Also needs this share of the watched pixels lit, 0 to 1 |
+| `--head N` | The display, on a guest with several |
+
+A black screen or a console is as still as a finished page. The result has `lit_fraction`, and `dark` below 0.02. Engine's own pages are mostly black, so take the `--min-lit` you need from a `screenshot` of the page you wait for: its `nonblack_fraction` is the same measure.
+
+So is a splash screen, and Engine's is brighter than the first page after it. To wait for a page, watch a part of it that is dark until then, such as the button you will tap: `--region 1050,48,170,56 --min-lit 0.9` is `Next` on `JP24` 5.4.0.
+
+The result also has `still_ms`, `waited_ms`, `frames`, the display's size, the region watched and `changes`. `changing` lists up to eight areas that kept changing, most often first. A wait that times out fails with `screen_unstable` and the same details, so `changing` is where to look for what to ignore, or with `screen_dark` when the screen was still but not lit enough. Time the guest spends paused does not count as still.
+
 ## Python
 `python/` holds a client that runs `qengine` with argument arrays and `--json`, maps statuses and error codes to exceptions, and offers a session context manager that collects and stops even when the body raises. Pass `stop_force=True` where the disks do not matter, since a stop otherwise waits for a power-off inMusic's firmware never makes. `start --from` is `from_snapshot`, `Session.snapshot` makes a snapshot, and `RestoreFailed.reason` holds the last attempt's reason. `python/examples/first_slice.py` boots an instance of any family with an application recorded, checks it is stable and takes a screenshot:
 
@@ -416,6 +601,18 @@ uv run --project python python python/examples/first_slice.py api-boot-jp24 --ac
 
 ```sh
 uv run --project python python python/examples/snapshots.py acvg-3.11.0 --accel tcg --out build/snapshots.1
+```
+
+`Session.tap`, `double_tap`, `drag`, `control`, `midi_press`, `midi_cc` and `midi_sysex` send input and return its result as it is, so check `accepted` and `observed` for `None` as well as `False`. `wait_screen_stable` waits for the screen. `InputBusy`, `NotObserved`, `UnknownControl`, `ScreenUnstable` and `ScreenDark` are the errors with a class of their own. `python/examples/first_run.py` taps through an application's first pages, with a screenshot before and after each tap. This one presses NEXT on the welcome page of the MPC Live III on 3.11.0:
+
+```sh
+uv run --project python python python/examples/first_run.py acvg-3.11.0 --out build/first-run.1 --tap 640,640
+```
+
+`python/examples/host_service.py` starts an isolated guest with one host service, fetches a file from it and shows that another loopback port of the host is out of reach:
+
+```sh
+uv run --project python python python/examples/host_service.py acvg-3.11.0 --out build/host-service.1
 ```
 
 ## Launcher settings
@@ -434,8 +631,11 @@ uv run --project python python python/examples/snapshots.py acvg-3.11.0 --accel 
 | `START_PAUSED=1` | Starts the guest paused, until QMP `cont` |
 | `DIAG_LOG` | A virtio-serial port named `org.qengine.diag`, whose output QEMU appends to this file |
 | `MONTERO_SESSION` | Passed to the guest's service manager as `systemd.setenv=MONTERO_SESSION=...`, so Engine and the health collector start with it; letters, digits, `.`, `_` and `-`, at most 32 |
+| `GUEST_NETWORK=isolated` | Cuts the guest off as `--network isolated` does |
+| `HOST_SERVICES` | Host services, space separated, as `8080:127.0.0.1:8000`: the guest's port, then the host's IPv4 address and port |
+| `HOST_SERVICE_HELPER` | Path of the `qengine` binary, which `HOST_SERVICES` needs; letters, digits, `.`, `_`, `-` and `/` only |
 
-Paths must be absolute, without commas or whitespace.
+Paths must be absolute, without commas or whitespace. Set the last three in the environment, by hand only: an `instance.env` that assigns them is ignored, and a session takes them from its own options.
 
 ## Tests
-`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, the application's unit, a journal and a display, so nothing boots. Layer and snapshot tests give it a stand-in `qemu-img` and image format, and a guest that runs qengine's scripts in a real shell behind its console and SSH. Build tests run a stand-in `new_instance.sh` with the real `build_job.sh` and `cancel_build.sh` against a fake `docker` that runs containers as host processes and keeps a loop-device table, so nothing is built. Identity tests run the real `new_instance.sh` with a stand-in extractor and builder, for the manifest's publication, and the collector's ordering and generation rules through its `replay` mode, built with the host's `cc`. Outside the layer and restore tests the stand-in recognises qengine's probes by their shape, so only a real boot checks those scripts, and nothing but a real one checks QEMU saving and loading a guest. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.
+`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, the application's unit, a journal, a display and what input it is sent, so nothing boots. Layer and snapshot tests give it a stand-in `qemu-img` and image format, and a guest that runs qengine's scripts in a real shell behind its console and SSH. Build tests run a stand-in `new_instance.sh` with the real `build_job.sh` and `cancel_build.sh` against a fake `docker` that runs containers as host processes and keeps a loop-device table, so nothing is built. Identity tests run the real `new_instance.sh` with a stand-in extractor and builder, for the manifest's publication, and the collector's ordering and generation rules through its `replay` mode, built with the host's `cc`. Outside the layer and restore tests the stand-in recognises qengine's probes by their shape, so only a real boot checks those scripts, and nothing but a real one checks QEMU saving and loading a guest. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.

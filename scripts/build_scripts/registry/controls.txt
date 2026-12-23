@@ -1,0 +1,75 @@
+# Named controls of the panels QEngine's shims stand in for, read by the qengine
+# CLI for `qengine input ID control` and `controls`. Fields separated by '|':
+#
+#   products|surface|names|actions|checked
+#
+# products are codes from products.txt, comma separated. surface is the shim that
+# is the panel: midisurface for Engine, mpcsurface for MPC, Force and MPC Sample,
+# vx5surface for HeadRush VX5. names are what the CLI calls the controls, and the
+# shim's own names except where a deck or an encoder number is folded in, as
+# play-left and encoder-1. pad-1..16 is pad-1 to pad-16. actions are press, turn,
+# set and touch. A control may have a row for each action.
+#
+# checked lists where the row's controls were seen to do what they are named for,
+# each as a product code and a firmware version, or is - where no source says so.
+# The sources are shims/mpcsurface/README.md, the comments in the shims and runs
+# of `qengine input` with the screen watched, and only what they say of a control
+# counts, for the product they name:
+#   - ACVA3's button names are what MPC 3.10.0 did on its screen or lamps, since
+#     there was no panel to compare with.
+#   - Pads were tried on each Gen 1 and Gen 2 MPC panel on 3.10.0. The Force's
+#     are not said to have been.
+#   - midisurface.c says that play, cue and the motor toggle act on RMZ2, but
+#     names neither the deck nor the firmware, so those rows have -.
+#   - ACVG 3.11.0, AC50 1.4.0, HV03 1.3.1, JP24 5.4.0 and JC11S 5.4.0 are from
+#     those runs, where the screen did what the name says. On JP24 and JC11S
+#     load-left and load-right did nothing with a track selected, as JC11 5.3.0 ignores them.
+# - is no claim that a control does not work.
+#
+# A test holds this file to the tables in the three shims, so a control added
+# there needs its row here.
+#
+# Lines starting with # and blank lines are ignored.
+
+# Engine, midisurface.c: DEVICE_CONTROLS and MOTOR_TOGGLES. The players with one
+# deck load from the browser and have no load button.
+JC11,JC11S,JC16,JP11,JP11S,JP20,JP21,JP22,JP24,NH08,NH08S,NH10,RMZ2|midisurface|play-left|press|JC11S 5.4.0,JP24 5.4.0
+JC11,JC11S,JC16,JP11,JP11S,JP20,JP21,JP22,JP24,NH08,NH08S,NH10,RMZ2|midisurface|play-right,cue-left,cue-right,load-left,load-right|press|-
+JP07,JP13,JP14|midisurface|play,cue|press|-
+JP08|midisurface|play,motor|press|JP08 5.3.0
+JP08|midisurface|cue|press|-
+JP14|midisurface|motor|press|-
+RMZ2|midisurface|motor-left,motor-right|press|-
+
+# MPC, mpcsurface.c: pads, the dial and four Q-Links on every panel, and
+# ACVA3_BUTTONS. The other panels' buttons have no known names.
+ACV5,ACV5S,ACV8,ACVA,ACVA2,ACVA3,ACVB,ACVC,ACVG,ACVM,ACVM2,ACVR,ACVR2|mpcsurface|pad-1..16|press|ACV5 3.10.0,ACV5S 3.10.0,ACV8 3.10.0,ACVA 3.10.0,ACVA2 3.10.0,ACVA3 3.10.0,ACVB 3.10.0,ACVC 3.10.0,ACVG 3.10.0,ACVG 3.11.0,ACVM 3.10.0,ACVM2 3.10.0,ACVR 3.10.0,ACVR2 3.10.0
+ACV5,ACV5S,ACV8,ACVA,ACVA2,ACVA3,ACVB,ACVC,ACVG,ACVM,ACVM2,ACVR,ACVR2|mpcsurface|dial|turn|ACVG 3.11.0
+ACV5,ACV5S,ACV8,ACVA,ACVA2,ACVA3,ACVB,ACVC,ACVG,ACVM,ACVM2,ACVR,ACVR2|mpcsurface|q1..4|turn,touch|ACVG 3.11.0
+ACVA3|mpcsurface|play,stop,rec,overdub,play-start,locate,menu,main,shift,undo,copy,erase,note-repeat,full-level,16-level,tc,automation,plus,minus,dial|press|ACVA3 3.10.0
+ACVA3|mpcsurface|bank-a,bank-b,bank-c,bank-d,sample-edit,pad-mixer,track-mixer,program-edit,song,arrange,grid,next-seq,track-mute,pad-color,pad-perform,xyfx|press|ACVA3 3.10.0
+ACVA3|mpcsurface|qlink-project,qlink-track,qlink-pad-scene,qlink-pad-param,qlink-screen|press|ACVA3 3.10.0
+
+# Force, mpcsurface.c: FORCE_BUTTONS, most of them IamForce's and not tried here.
+ADA2,ADA2S|mpcsurface|pad-1..64|press|-
+ADA2,ADA2S|mpcsurface|dial|turn|-
+ADA2,ADA2S|mpcsurface|q1..8|turn,touch|-
+ADA2,ADA2S|mpcsurface|menu,matrix,note,mixer,play,stop|press|ADA2S 3.10.0
+ADA2,ADA2S|mpcsurface|rec,stop-all,launch,step-seq,clip,master,knobs,navigate,arp,shift,select,undo,copy,delete,edit,load,save,plus,minus,tap-tempo,dial|press|-
+ADA2,ADA2S|mpcsurface|up,down,left,right,launch-1..8,column-1..8,mute-1..8|press|-
+ADA2,ADA2S|mpcsurface|mute,solo,rec-arm,clip-stop,assign-a,assign-b|press|-
+
+# MPC Sample, mpcsurface.c: AC50_BUTTONS and its absolute knobs.
+AC50|mpcsurface|pad-1..16|press|AC50 1.3.0,AC50 1.4.0
+AC50|mpcsurface|dial|turn|AC50 1.3.0
+AC50|mpcsurface|screen-1..3,seq,play,sample-select|press|AC50 1.3.0,AC50 1.4.0
+AC50|mpcsurface|sample,pad-fx,knob-fx,note-repeat,sample-rec,stop,dial|press|AC50 1.4.0
+AC50|mpcsurface|shift,pad-bank,erase,chop,mute,loop,16-levels,tap-tempo,minus,plus,seq-rec|press|-
+AC50|mpcsurface|volume|set|AC50 1.3.0
+AC50|mpcsurface|k1..3,fader|set|-
+
+# HeadRush VX5, vx5surface.c. select is encoder 1's push.
+HV03|vx5surface|ft1,ft2,preset,key|press|HV03 1.3.1
+HV03|vx5surface|autotune,harmony,fx,select,phantom|press|-
+HV03|vx5surface|encoder-1..3|turn|HV03 1.3.1
+HV03|vx5surface|volume|set|-

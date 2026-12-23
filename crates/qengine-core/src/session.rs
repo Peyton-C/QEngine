@@ -19,8 +19,10 @@
 use crate::compat_record;
 use crate::error::{Error, Result, Status};
 use crate::host::Host;
+use crate::hostservice;
 use crate::instance::{self, Repo};
 use crate::launch::{self, LaunchRequest, Virgl};
+use crate::network::{self, Before, Mode, Network, Resolved};
 use crate::process::{self, ProcId};
 use crate::qmp::Qmp;
 use crate::registry::Registry;
@@ -99,6 +101,18 @@ pub struct StartOptions {
     /// Write the base images although layers or snapshots depend on them.
     #[serde(default)]
     pub write_base: bool,
+    /// What the guest may reach. None is the default network, or for a restore
+    /// or a layer what it had before.
+    #[serde(default)]
+    pub network: Option<Mode>,
+    /// --host-service, as given.
+    #[serde(default)]
+    pub host_services: Vec<String>,
+    /// Restore a snapshot that had host services without them.
+    #[serde(default)]
+    pub no_host_services: bool,
+    #[serde(default)]
+    pub allow_remote_host_service: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -312,6 +326,16 @@ pub struct Record {
     pub snapshot_support: Value,
     #[serde(default)]
     pub restore: Option<Restore>,
+    /// What the guest may reach. The default network in a record from before it.
+    #[serde(default)]
+    pub network: Network,
+    /// Who is sending input now.
+    #[serde(default)]
+    pub input: Option<crate::input::InputClaim>,
+    /// Whether this session's supervisor releases what a killed input client
+    /// left held. False in a record from before it could.
+    #[serde(default)]
+    pub input_release: bool,
     /// Fields a later qengine wrote. Kept, so an update by this one does not
     /// erase them.
     #[serde(flatten)]
@@ -934,10 +958,41 @@ fn session_env(paths: &Paths, id: &str, channel: &str, o: &StartOptions) -> BTre
     for key in ["LAYER_DIR", "LOADVM", "START_PAUSED"] {
         env.insert(key.into(), String::new());
     }
+    // Emptied too until the network is known; see network::env.
+    env.extend(network::env(&Network::default(), None));
     if !o.forwards.is_empty() {
         env.insert("HOSTFWD".into(), o.forwards.join(" "));
     }
     env
+}
+
+/// The network a start gets and the launcher's settings for it.
+fn network_for(o: &StartOptions, before: Before, paths: &Paths) -> Result<(Resolved, BTreeMap<String, String>)> {
+    let r = network::resolve(o, before)?;
+    let helper = match r.network.host_services.is_empty() {
+        true => None,
+        false => Some(hostservice::helper_path(paths)?),
+    };
+    let env = network::env(&r.network, helper.as_deref());
+    Ok((r, env))
+}
+
+/// The network a snapshot's session had. An older qengine that made one of a
+/// session of this version's did not write it down, but the session's own record
+/// has it for as long as that is there.
+fn origin_network(repo: &Repo, f: &store::SnapshotFile) -> Option<network::Recorded> {
+    f.origin.launched_with.network.clone().or_else(|| {
+        let r = read_record(&state_root(repo).join(&f.origin.session)).ok()?;
+        Some(network::Recorded::from(&r.network)).filter(|n| !n.is_plain())
+    })
+}
+
+/// The mode of the last session on a layer, for one that is there.
+fn layer_mode(dir: &Path) -> Result<Before<'static>> {
+    Ok(match dir.exists() {
+        true => Before::Layer(store::LayerFile::read(dir)?.network),
+        false => Before::None,
+    })
 }
 
 /// The launch a session with these options and this environment asks for.
@@ -987,7 +1042,19 @@ pub fn snapshot_against(
     }
     let id = new_id()?;
     let paths = Paths::new(&state_root(repo), &runtime_root(), &id);
-    let env = session_env(&paths, &id, &file.channel, &options);
+    let mut env = session_env(&paths, &id, &file.channel, &options);
+    // What start would say of the network, by the same rules.
+    let (net, net_problem) = match network_for(&options, Before::Snapshot(origin_network(repo, &file).as_ref()), &paths)
+    {
+        Ok((r, e)) => {
+            env.extend(e);
+            (json!(r.network), None)
+        }
+        Err(e) => (
+            Value::Null,
+            Some(json!({ "code": e.code, "message": e.message, "details": e.details })),
+        ),
+    };
     let report = match instance::inspect(
         repo,
         registry,
@@ -1000,7 +1067,9 @@ pub fn snapshot_against(
         Err(e) => return Err(e),
     };
     let build_id = report.build.build_info["build_id"].as_str();
-    let compared_with = json!({ "display": options.display, "gl": options.gl, "mode": report.launch.display.mode });
+    let compared_with = json!({
+        "display": options.display, "gl": options.gl, "mode": report.launch.display.mode, "network": net,
+    });
     let mut also = Vec::new();
     also.extend(report.problems.iter().chain(&report.launch.problems));
     if report.snapshot_support.snapshots == launch::Support::Unsupported {
@@ -1029,10 +1098,10 @@ pub fn snapshot_against(
             v
         }
     };
-    if !also.is_empty() {
+    if !also.is_empty() || net_problem.is_some() {
         v["usable"] = json!(false);
         if let Some(p) = v["problems"].as_array_mut() {
-            p.extend(also.iter().map(|n| json!(n)));
+            p.extend(also.iter().map(|n| json!(n)).chain(net_problem));
         }
     }
     Ok(v)
@@ -1288,6 +1357,9 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         snapshots: Vec::new(),
         snapshot_support: Value::Null,
         restore: None,
+        network: Default::default(),
+        input: None,
+        input_release: false,
         extra: BTreeMap::new(),
     };
     record.event("reserved");
@@ -1577,6 +1649,26 @@ impl Drop for Held<'_> {
     }
 }
 
+/// The directories of a session that has no record yet, removed again unless it
+/// gets one.
+struct MadeDirs<'a> {
+    paths: &'a Paths,
+    id: &'a str,
+    keep: bool,
+}
+
+impl Drop for MadeDirs<'_> {
+    fn drop(&mut self) {
+        if self.keep {
+            return;
+        }
+        let _ = fs::remove_dir_all(&self.paths.tmp);
+        remove_runtime(self.paths, self.id);
+        // Only an empty one: a reserved session's holds its record.
+        let _ = fs::remove_dir(&self.paths.dir);
+    }
+}
+
 pub fn start(mut req: StartRequest) -> Result<Record> {
     crate::profile::apply_runtime(&mut req.options)?;
     check_options(&req.options)?;
@@ -1631,6 +1723,20 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     let specs = req.options.forwards.clone();
     req.options.forwards = specs.iter().map(|f| forward_entry(f)).collect::<Result<_>>()?;
     let mut env = session_env(&paths, &id, &channel, &req.options);
+    let layer_dir = req
+        .options
+        .layer
+        .as_ref()
+        .map(|n| store::entry_dir(req.repo, store::What::Layer, &instance_name, n))
+        .transpose()?;
+    let origin = early.as_ref().and_then(|f| origin_network(req.repo, f));
+    let before = match (&early, &layer_dir) {
+        (Some(_), _) => Before::Snapshot(origin.as_ref()),
+        (None, Some(d)) => layer_mode(d)?,
+        (None, None) => Before::None,
+    };
+    let (mut net, net_env) = network_for(&req.options, before, &paths)?;
+    env.extend(net_env);
 
     // Resolve first. Nothing is created or locked for a launch that cannot work.
     let caller_env: BTreeMap<String, String> = std::env::vars().collect();
@@ -1728,6 +1834,10 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         None => None,
     };
 
+    // Before the lock other starts wait for, since a look can take a second. A
+    // service may well be started later, so none that is missing is refused.
+    let listening: Vec<bool> = net.network.host_services.iter().map(hostservice::probe).collect();
+
     let starting = StartLock::acquire()?;
     // Another start may have taken the reservation up since, and holds this
     // lock until its record says so. From here on the session's directories are
@@ -1789,12 +1899,6 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
 
     // The disks: where they will be, then everything that can refuse them, and
     // only then anything on disk.
-    let layer_dir = req
-        .options
-        .layer
-        .as_ref()
-        .map(|n| store::entry_dir(req.repo, store::What::Layer, &instance_name, n))
-        .transpose()?;
     let mut held: Option<Held> = None;
     let mut layer_created = false;
     let mut space = Space::default();
@@ -1804,6 +1908,11 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         if dir.exists() {
             let l = store::lock_entry(req.repo, store::What::Layer, &instance_name, name, true)?;
             reopen_layer(&state, dir, name, &report, build_id.as_deref())?;
+            // Again now that it is held: another session may have been on it
+            // since, isolated.
+            let net_env;
+            (net, net_env) = network_for(&req.options, layer_mode(dir)?, &paths)?;
+            env.extend(net_env);
             held = Some(Held {
                 repo: req.repo,
                 instance: &instance_name,
@@ -1823,6 +1932,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                 origin: store::LayerOrigin::new_layer(),
                 base,
                 disks,
+                network: Some(net.network.mode),
                 ..Default::default()
             }
             .write(&new.dir)?;
@@ -1847,6 +1957,11 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     }
     if let Some(f) = &from {
         env.insert("LOADVM".into(), f.file.tag.clone());
+        env.insert("START_PAUSED".into(), "1".into());
+    }
+    // An isolated guest runs nothing before the supervisor has seen that the
+    // QEMU which came up is isolated.
+    if net.network.mode == Mode::Isolated {
         env.insert("START_PAUSED".into(), "1".into());
     }
     if !req.options.forwards.is_empty() {
@@ -1925,6 +2040,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                         ..d.clone()
                     })
                     .collect(),
+                network: Some(net.network.mode),
                 ..Default::default()
             }
             .write(&new.dir)?;
@@ -1944,7 +2060,27 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     private_dir(&paths.dir)?;
     private_dir(paths.runtime.parent().unwrap_or(Path::new("/tmp")))?;
     private_dir(&paths.runtime)?;
+    // What is made here goes again if this fails before a record says so.
+    let mut made_dirs = MadeDirs {
+        paths: &paths,
+        id: &id,
+        keep: false,
+    };
     private_dir(&paths.tmp)?;
+    if !net.network.host_services.is_empty() {
+        hostservice::install(&req.program, &paths)?;
+    }
+    // Isolation goes in the layer before the session that has it exists, so
+    // that nothing that fails from here on leaves a layer to be opened again
+    // with a network. The default mode follows once a guest runs with it, by
+    // `layer_mode_follows`.
+    if let (Some(d), Mode::Isolated) = (&layer_dir, net.network.mode) {
+        let mut l = store::LayerFile::read(d)?;
+        if l.network != Some(Mode::Isolated) {
+            l.network = Some(Mode::Isolated);
+            l.write(d)?;
+        }
+    }
     if from.is_some() && layer_dir.is_none() {
         held = Some(Held {
             repo: req.repo,
@@ -2011,8 +2147,12 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         baseline_problem: f.file.baseline_problem.clone(),
         prompt_seen: f.file.console.prompt_seen,
         nic: f.file.nic.clone(),
+        network_changed: net.changed_from,
         ..Default::default()
     });
+    for (s, up) in net.network.host_services.iter_mut().zip(&listening) {
+        s.listening_at_start = Some(*up);
+    }
     let mut record = Record {
         record_version: RECORD_VERSION,
         id: id.clone(),
@@ -2085,6 +2225,9 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         snapshots: Vec::new(),
         snapshot_support: json!(report.snapshot_support),
         restore,
+        network: net.network.clone(),
+        input: None,
+        input_release: true,
         extra: BTreeMap::new(),
     };
     record.event(format!(
@@ -2102,6 +2245,15 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     }
     if let Some(l) = &record.lease {
         record.event(format!("lease {} s, until {}", l.seconds, l.expires_at));
+    }
+    match (net.changed_from, net.network.inherited) {
+        (Some(was), _) => record.event(format!(
+            "network {}, asked for in place of {}",
+            net.network.mode.name(),
+            was.name()
+        )),
+        (None, true) => record.event("network isolated, as it was before"),
+        (None, false) => {}
     }
     if reserved.is_some() {
         // Take the reservation up under its record lock: a stop that got there
@@ -2156,6 +2308,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     }
     // From here the record says which ports and space this session has, and its
     // supervisor owns the disks.
+    made_dirs.keep = true;
     if let Some(h) = &mut held {
         h.made = None;
     }
@@ -2216,6 +2369,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         Err(e) => {
             abandon_disks(req.repo, &record, disk_lock);
             let _ = fs::remove_dir_all(&paths.runtime);
+            let _ = fs::remove_dir_all(&paths.tmp);
             update(&paths, |r| {
                 r.state = SessionState::Failed;
                 r.failure = Some(Failure {
@@ -2350,7 +2504,48 @@ fn accel_of(q: &mut Qmp, pid: i32) -> Option<String> {
     }
 }
 
-fn qmp_up(paths: &Paths, pid: i32) -> Option<(String, Option<String>, Option<String>)> {
+/// From the options and the plan alike: neither alone is to lose it.
+fn is_isolated(r: &Record) -> bool {
+    r.network.mode == Mode::Isolated || r.launch["network"]["mode"] == Mode::Isolated.name()
+}
+
+/// For an isolated session, whether the QEMU that runs has the network that was
+/// planned and no other, and for one with host services, whether it has those.
+/// `peer` is the process that serves its QMP.
+fn isolation(r: &Record, pid: i32, peer: Option<i32>) -> std::result::Result<(), String> {
+    let isolated = is_isolated(r);
+    if !isolated && r.network.host_services.is_empty() {
+        return Ok(());
+    }
+    // A wrapper that starts QEMU rather than become it shows the planned
+    // arguments as its own.
+    match peer {
+        Some(p) if p == pid => {}
+        Some(p) => {
+            return Err(format!(
+                "process {p} serves QMP and not the launcher's own {pid}, so its network is not known; a wrapper has to exec QEMU"
+            ));
+        }
+        None => return Err("which process serves QMP cannot be told, so its network is not known".into()),
+    }
+    let argv: Vec<String> = serde_json::from_value(r.launch["qemu_argv"].clone()).unwrap_or_default();
+    let live = process::argv(pid).ok_or("QEMU's command line cannot be read, so its network is not known")?;
+    match isolated {
+        true => network::confirm(&argv, &live),
+        false => network::confirm_services(&argv, &live),
+    }
+}
+
+/// A QEMU that answers, over the connection it did so on: its peer is who is
+/// asked about below, and nobody else gets in between.
+struct Up {
+    qmp: Qmp,
+    status: String,
+    accel: Option<String>,
+    version: Option<String>,
+}
+
+fn qmp_up(paths: &Paths, pid: i32) -> Option<Up> {
     if !paths.qmp.exists() {
         return None;
     }
@@ -2365,15 +2560,16 @@ fn qmp_up(paths: &Paths, pid: i32) -> Option<(String, Option<String>, Option<Str
             v.get("micro").unwrap_or(&json!(0))
         )
     });
-    Some((
-        status
+    Some(Up {
+        qmp: q,
+        status: status
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("unknown")
             .to_string(),
         accel,
         version,
-    ))
+    })
 }
 
 /// Quit QEMU for an expired lease: power-off first, though Engine OS ignores
@@ -2434,6 +2630,8 @@ fn on_qmp_event(paths: &Paths, ev: &Value) {
                 r.event(format!("QMP RESET ({reason})"));
             });
         }
+        // Input whose time stood still while the guest did gets it back.
+        Some("RESUME") => crate::input::on_resume(paths),
         Some(e @ ("POWERDOWN" | "GUEST_PANICKED" | "GUEST_CRASHLOADED")) => {
             let e = e.to_string();
             let _ = update(paths, |r| r.event(format!("QMP {e}")));
@@ -2713,6 +2911,7 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
             r.event("cancelled before launch");
         })?;
         remove_runtime(&paths, id);
+        let _ = fs::remove_dir_all(&paths.tmp);
         return Ok(());
     }
     let end = match &snapshot {
@@ -2925,7 +3124,7 @@ impl Supervisor<'_> {
                     r.failure = Some(Failure {
                         code: match why.code.as_str() {
                             reason::APP_UNSTABLE => "restore_unstable",
-                            c @ (reason::CANCELLED | reason::LEASE_EXPIRED) => c,
+                            c @ (reason::CANCELLED | reason::LEASE_EXPIRED | reason::ISOLATION_UNCONFIRMED) => c,
                             _ => "restore_failed",
                         }
                         .into(),
@@ -3035,7 +3234,7 @@ impl Supervisor<'_> {
     /// Let a loaded guest go on: drop the state from its copy, which gives the
     /// space back, and run it.
     fn resume(&mut self, started: Instant) -> std::result::Result<(), Reason> {
-        let go = || -> Result<()> {
+        let go = || -> Result<(String, u64)> {
             let mut q = Qmp::connect(&self.paths.qmp, Duration::from_secs(5))?;
             q.set_timeout(Duration::from_secs(60));
             if let Some(tag) = self.current.session_env.get("LOADVM") {
@@ -3045,6 +3244,29 @@ impl Supervisor<'_> {
                 }
             }
             q.execute("cont", None)?;
+            // Now, and not after what follows, or what the guest does meanwhile
+            // would pass for the origin's.
+            let unix_ms = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64;
+            let at = now();
+            if self
+                .current
+                .restore
+                .as_ref()
+                .is_some_and(|v| v.network_changed.is_some())
+            {
+                // The guest still has the address and the routes QEMU's DHCP
+                // gave it on the other network, and nothing in it would ask
+                // again for hours: isolated, those have no gateway and no name
+                // server. Its cable pulled and put back, connman asks at once
+                // (Engine OS 5.4.0, MPC 3.11.0). With the guest running, or it
+                // would only ever see the cable in.
+                q.execute("set_link", Some(json!({ "name": "net0", "up": false })))?;
+                std::thread::sleep(Duration::from_secs(2));
+                q.execute("set_link", Some(json!({ "name": "net0", "up": true })))?;
+            }
             let s = q.execute("query-status", None)?;
             if s["running"] != true {
                 return Err(Error::new(
@@ -3053,14 +3275,9 @@ impl Supervisor<'_> {
                     format!("the guest did not resume: {}", s["status"]),
                 ));
             }
-            Ok(())
+            Ok((at, unix_ms))
         };
-        go().map_err(|e| reason_of(reason::LOAD_FAILED, &e))?;
-        let unix_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
-        let at = now();
+        let (at, unix_ms) = go().map_err(|e| reason_of(reason::LOAD_FAILED, &e))?;
         let load_ms = started.elapsed().as_millis() as u64;
         let _ = self.update(|r| {
             let Some(v) = &mut r.restore else { return };
@@ -3124,6 +3341,26 @@ impl Supervisor<'_> {
             let _ = say(store::LayerState::Restoring);
         }
         done
+    }
+
+    /// The layer's mode becomes the default once a guest runs on it with that,
+    /// and not before: a start that fails leaves an isolated layer isolated.
+    fn layer_mode_follows(&self) {
+        let layer = self.current.disks.as_ref().filter(|d| d.mode == DiskMode::Layer);
+        let Some(dir) = layer.and_then(|d| d.directory.as_ref()) else {
+            return;
+        };
+        let mode = self.current.network.mode;
+        let written = store::LayerFile::read(dir).and_then(|mut l| {
+            if l.network == Some(mode) {
+                return Ok(());
+            }
+            l.network = Some(mode);
+            l.write(dir)
+        });
+        if let Err(e) = written {
+            log(&self.paths, &format!("recording the layer's network: {}", e.message));
+        }
     }
 
     fn commit_running(&mut self) -> std::result::Result<(), Reason> {
@@ -3259,6 +3496,7 @@ impl Supervisor<'_> {
         let mut events: Option<Qmp> = None;
         let mut events_retry = Instant::now();
         let mut follower = Follower::new();
+        let mut releaser = crate::input::Releaser::default();
         let mut clock = attempt.map(|_| crate::collect::ClockTail::new(&paths.diag_log));
         let mut clock_next = Instant::now();
         let mut checks: Option<std::thread::JoinHandle<std::result::Result<(), Reason>>> = None;
@@ -3303,9 +3541,19 @@ impl Supervisor<'_> {
                 unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
                 stop_sent = true;
             }
-            if !up && let Some((status, accel, version)) = qmp_up(&paths, pid) {
+            if !up
+                && let Some(Up {
+                    mut qmp,
+                    status,
+                    accel,
+                    version,
+                }) = qmp_up(&paths, pid)
+            {
                 up = true;
                 let exe_now = process::identify(pid);
+                // Before anything says that the session runs.
+                let peer = qmp.peer();
+                let mut unconfirmed = isolation(&self.current, pid, peer).err();
                 let mismatch = self
                     .current
                     .options
@@ -3313,6 +3561,23 @@ impl Supervisor<'_> {
                     .as_ref()
                     .filter(|want| accel.as_deref() != Some(want.as_str()))
                     .cloned();
+                // It was started paused, and a restore resumes by itself.
+                if attempt.is_none()
+                    && unconfirmed.is_none()
+                    && mismatch.is_none()
+                    && is_isolated(&self.current)
+                    && let Err(e) = qmp.execute("cont", None)
+                {
+                    unconfirmed = Some(format!("the isolated guest did not begin to run: {}", e.message));
+                }
+                // Before the record says running, which is what `start` waits for.
+                if attempt.is_none()
+                    && unconfirmed.is_none()
+                    && mismatch.is_none()
+                    && self.current.stop_requested_at.is_none()
+                {
+                    self.layer_mode_follows();
+                }
                 // A required accelerator that is missing is a failure from the first
                 // moment the record says anything about QEMU being up.
                 let _ = self.update(|r| {
@@ -3321,7 +3586,12 @@ impl Supervisor<'_> {
                     }
                     r.accel_actual = accel.clone();
                     r.qemu_version = version.clone();
-                    if let Some(want) = &mismatch {
+                    if let Some(why) = &unconfirmed {
+                        r.failure = Some(Failure {
+                            code: reason::ISOLATION_UNCONFIRMED.into(),
+                            message: why.clone(),
+                        });
+                    } else if let Some(want) = &mismatch {
                         r.failure = Some(Failure {
                             code: "accel_unavailable".into(),
                             message: format!(
@@ -3339,6 +3609,27 @@ impl Supervisor<'_> {
                     ));
                 });
                 log(&paths, &format!("QMP up ({status}), accel {accel:?}"));
+                if let Some(why) = unconfirmed {
+                    // At once: its guest may have a network it must not have.
+                    // The one a wrapper started would outlive the wrapper.
+                    if let Some(p) = peer.filter(|p| *p != pid) {
+                        // SAFETY: it answered on this session's own socket, and
+                        // that connection is still open.
+                        unsafe { libc::kill(p, libc::SIGKILL) };
+                    }
+                    let _ = child.kill();
+                    log(&paths, &why);
+                    if attempt.is_some() {
+                        failed = Some(Reason {
+                            code: reason::ISOLATION_UNCONFIRMED.into(),
+                            message: why,
+                            problems: Vec::new(),
+                        });
+                    }
+                    continue;
+                }
+                // The monitor serves one client at a time.
+                drop(qmp);
                 if mismatch.is_some() {
                     quit_or_kill(&mut child, &paths);
                     continue;
@@ -3417,6 +3708,10 @@ impl Supervisor<'_> {
                     && (op.abandoned || op.by.as_ref().is_none_or(|p| !process::alive(p)))
                 {
                     crate::snapshot::undo(&paths, &op);
+                }
+                releaser.tick(&paths, &self.current, events.as_mut());
+                if events.as_ref().is_some_and(Qmp::is_lost) {
+                    events = None;
                 }
                 // Follow QMP events on the second monitor, so the first stays free
                 // for stop, inspect and screenshots, and the guest journal once
@@ -3540,6 +3835,8 @@ impl Supervisor<'_> {
                 SessionState::Exited
             };
             r.interrupted = r.operation.take().or(r.interrupted.take());
+            // Nothing is held in a guest that is gone.
+            r.input = None;
             r.event(match status {
                 Some(s) => format!("QEMU exited: {s}"),
                 None => "ended before QEMU was started".into(),

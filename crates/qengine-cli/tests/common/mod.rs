@@ -58,7 +58,13 @@ impl Root {
         let support = repo.join("crates/qengine-cli/tests/support");
         fs::copy(support.join("fake-qemu"), bin.join("qemu-system-aarch64")).unwrap();
         fs::copy(support.join("dumpe2fs"), bin.join("dumpe2fs")).unwrap();
-        for f in ["fake_qmp.py", "fake_qcow.py", "fake_guest.py", "qemu-img"] {
+        for f in [
+            "fake_qmp.py",
+            "fake_input.py",
+            "fake_qcow.py",
+            "fake_guest.py",
+            "qemu-img",
+        ] {
             fs::copy(support.join(f), bin.join(f)).unwrap();
         }
         fs::copy(support.join("ssh"), bin.join("ssh")).unwrap();

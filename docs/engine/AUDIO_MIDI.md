@@ -54,7 +54,7 @@ echo 'play left' > /run/midisurface.fifo
 echo 'cue left' > /run/midisurface.fifo
 ```
 
-Prime 4 (`JC11`) 5.3.0 ignores `load` while `play` works; load a track by touch there, double-tapping it and then tapping a deck. Run these in the guest with the surface service active. The Pi uses `/srv/engine/run/midisurface.fifo` from the host. See the [Pi guide](../../scripts/pi/README.md) for forwarding a real controller.
+Prime 4 (`JC11`) 5.3.0, Prime 4+ (`JC11S`) 5.4.0 and Prime 4 G2 (`JP24`) 5.4.0 ignore `load` while `play` works; load a track by touch there, double-tapping it and then tapping a deck. Run these in the guest with the surface service active. The Pi uses `/srv/engine/run/midisurface.fifo` from the host. See the [Pi guide](../../scripts/pi/README.md) for forwarding a real controller.
 
 | Override | Effect |
 | --- | --- |

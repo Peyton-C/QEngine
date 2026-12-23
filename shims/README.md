@@ -17,7 +17,7 @@ Serves the devicetree and hardware sysfs files expected by Engine and other inMu
 A fake KMS device for apps that drive the display themselves, preloaded into MPC so it can run as a window under a Wayland compositor. `kmspresent`, beside it, runs on the host: it shows the app's frames as a window and gives the app a touchscreen from the window's input. Used by `chroot-mpc.sh` with `PLATFORM=wayland`.
 
 ## midisurface
-An emulated MIDI surface to control Engine. `--reply` answers a SysEx query of the app's own, which is how it stands in for the HeadRush 2.x footswitch board.
+An emulated MIDI surface to control Engine, driven through its standard input, `/run/midisurface.fifo` in a build. `--reply` answers a SysEx query of the app's own, which is how it stands in for the HeadRush 2.x footswitch board.
 
 ## maliwindow
 Renders the statically linked Mali backend of Looper X, Looperboard and Evil 2.7 through Mesa into QEMU's framebuffer, turned 90 or 270 degrees from portrait to landscape.
@@ -42,6 +42,9 @@ Serves the native Qt 5.5 offscreen display over VNC and supplies raster placehol
 
 ## quitshim
 Makes SIGTERM quit Engine cleanly, where Qt would exit on the spot. Used wherever Engine is stopped by a service manager: the VM builds, arm64 and armv7, and the Pi.
+
+## surfaceack.h
+Not a shim, but the part `midisurface` and `mpcsurface` share: a command that begins with `@TOKEN` is answered in the fifo's `.ack` file, such as `/run/mpcsurface.fifo.ack`, with `TOKEN ok` once it was handed to a port the application has open, or `TOKEN error REASON`. `qengine input` uses it to report `accepted`.
 
 ## teeshim
 Bypass the TEE check added in Engine 5.1.0+.

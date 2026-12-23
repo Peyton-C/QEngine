@@ -4,7 +4,9 @@ use crate::{Ctx, LaunchArgs, Outcome};
 use clap::{Args, Subcommand, ValueEnum};
 use qengine_core::health::{self, GuestUntil};
 use qengine_core::host::RealHost;
+use qengine_core::network::Mode;
 use qengine_core::registry::Registry;
+use qengine_core::screen::{self, Region, StableRequest};
 use qengine_core::session::{self, StartOptions, StartRequest, Until};
 use qengine_core::{Error, Result};
 use serde_json::{Value, json};
@@ -17,6 +19,44 @@ pub struct ReserveArgs {
     /// How long the reservation lasts unused, as 90s, 15m or 1h.
     #[arg(long, default_value = "10m", value_name = "DURATION")]
     pub ttl: String,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum NetworkArg {
+    /// QEMU's user network: the guest reaches whatever this host does.
+    Default,
+    /// Only the forwards into the guest and its host services.
+    Isolated,
+}
+
+#[derive(Args, Clone, Default)]
+pub struct NetworkArgs {
+    /// What the guest may reach. By default everything this host does, or for a
+    /// snapshot or a layer that ran isolated, isolated again.
+    #[arg(long, value_enum, value_name = "MODE")]
+    pub network: Option<NetworkArg>,
+    /// Let the guest connect to a service of this host, at 10.0.2.100 and
+    /// GUEST_PORT, whatever its network: tcp:GUEST_PORT:HOST_ADDR:HOST_PORT.
+    #[arg(long, value_name = "SPEC")]
+    pub host_service: Vec<String>,
+    /// Resume a snapshot that had host services without them.
+    #[arg(long, conflicts_with = "host_service")]
+    pub no_host_service: bool,
+    /// Allow a host service at an address outside 127.0.0.0/8.
+    #[arg(long, requires = "host_service")]
+    pub allow_remote_host_service: bool,
+}
+
+impl NetworkArgs {
+    pub fn apply(&self, o: &mut StartOptions) {
+        o.network = self.network.map(|n| match n {
+            NetworkArg::Default => Mode::Default,
+            NetworkArg::Isolated => Mode::Isolated,
+        });
+        o.host_services = self.host_service.clone();
+        o.no_host_services = self.no_host_service;
+        o.allow_remote_host_service = self.allow_remote_host_service;
+    }
 }
 
 #[derive(Args)]
@@ -72,6 +112,8 @@ pub struct StartArgs {
     /// 127.0.0.1 unless given; an empty host port takes a free one: tcp::80.
     #[arg(long, value_name = "SPEC")]
     pub forward: Vec<String>,
+    #[command(flatten)]
+    pub network: NetworkArgs,
     /// Fail unless QEMU runs with this accelerator: kvm, hvf or tcg.
     #[arg(long, value_name = "ACCEL")]
     pub require_accel: Option<String>,
@@ -112,6 +154,8 @@ pub enum UntilArg {
     AppRunning,
     /// The same on Engine alone; other families are refused.
     EngineRunning,
+    /// The screen has not changed for --period.
+    ScreenStable,
 }
 
 #[derive(Args)]
@@ -125,6 +169,68 @@ pub struct WaitArgs {
     pub unit: Option<String>,
     #[arg(long, default_value_t = 60)]
     pub timeout: u64,
+    #[command(flatten)]
+    pub screen: ScreenArgs,
+}
+
+/// For screen-stable alone. Options, so that one given with another state is
+/// refused rather than ignored.
+#[derive(Args)]
+pub struct ScreenArgs {
+    /// With screen-stable, how long the screen has to stand still, as 2s (the
+    /// default) or 500ms.
+    #[arg(long, value_name = "DURATION")]
+    pub period: Option<String>,
+    /// With screen-stable, milliseconds between frames, 500 by default.
+    #[arg(long, value_name = "MS")]
+    pub interval: Option<u64>,
+    /// With screen-stable, watch only this part of the display.
+    #[arg(long, value_name = "X,Y,W,H")]
+    pub region: Option<String>,
+    /// With screen-stable, leave this part out, a clock or a meter. May be
+    /// given more than once.
+    #[arg(long, value_name = "X,Y,W,H")]
+    pub ignore: Vec<String>,
+    /// With screen-stable, the least share of pixels that are not black, 0 to
+    /// 1, or a screen that is dark counts as stable too.
+    #[arg(long, value_name = "FRACTION")]
+    pub min_lit: Option<f64>,
+    /// With screen-stable, the display to watch, from 0. Needed when the device
+    /// has more than one.
+    #[arg(long, value_name = "N")]
+    pub head: Option<u32>,
+}
+
+impl ScreenArgs {
+    fn given(&self) -> bool {
+        self.period.is_some()
+            || self.interval.is_some()
+            || self.region.is_some()
+            || !self.ignore.is_empty()
+            || self.min_lit.is_some()
+            || self.head.is_some()
+    }
+
+    fn request(&self, timeout: Duration) -> Result<StableRequest> {
+        // parse_duration goes no lower than a second.
+        let period = match self.period.as_deref() {
+            None => Duration::from_secs(2),
+            Some(p) => match p.strip_suffix("ms").map(str::parse) {
+                Some(Ok(ms)) => Duration::from_millis(ms),
+                _ => session::parse_duration(p)?,
+            },
+        };
+        Ok(StableRequest {
+            period,
+            interval: Duration::from_millis(self.interval.unwrap_or(500)),
+            region: self.region.as_deref().map(Region::parse).transpose()?,
+            ignore: self.ignore.iter().map(|i| Region::parse(i)).collect::<Result<_>>()?,
+            min_lit: self.min_lit,
+            head: self.head,
+            timeout,
+            cancel: Some(qengine_core::input::catch_signals()),
+        })
+    }
 }
 
 #[derive(Subcommand)]
@@ -180,35 +286,38 @@ fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
     let registry = Registry::load(Some(&repo.root))?;
     let host = RealHost::new(true);
     let program = std::env::current_exe().map_err(|e| Error::internal("no_executable", e.to_string()))?;
+    let mut options = StartOptions {
+        display: a.launch.display.clone(),
+        gl: if a.launch.gl {
+            Some(true)
+        } else if a.launch.no_gl {
+            Some(false)
+        } else {
+            None
+        },
+        ephemeral: a.ephemeral,
+        audio_backend: a.audio_backend.clone(),
+        forwards: a.forward.clone(),
+        require_accel: a.require_accel.clone(),
+        start_timeout: a.start_timeout,
+        lease,
+        profile: a.profile.clone(),
+        layer: a.layer.clone(),
+        from: a.from.clone(),
+        observe: a.observe,
+        attempts: a.attempts,
+        set_clock: a.set_clock,
+        write_base: a.write_base,
+        ..Default::default()
+    };
+    a.network.apply(&mut options);
     let r = session::start(StartRequest {
         repo: &repo,
         registry: &registry,
         host: &host,
         instance: a.instance.as_deref(),
         session: a.session.clone(),
-        options: StartOptions {
-            display: a.launch.display.clone(),
-            gl: if a.launch.gl {
-                Some(true)
-            } else if a.launch.no_gl {
-                Some(false)
-            } else {
-                None
-            },
-            ephemeral: a.ephemeral,
-            audio_backend: a.audio_backend.clone(),
-            forwards: a.forward.clone(),
-            require_accel: a.require_accel.clone(),
-            start_timeout: a.start_timeout,
-            lease,
-            profile: a.profile.clone(),
-            layer: a.layer.clone(),
-            from: a.from.clone(),
-            observe: a.observe,
-            attempts: a.attempts,
-            set_clock: a.set_clock,
-            write_base: a.write_base,
-        },
+        options,
         program,
         wait: a.timeout.map(Duration::from_secs),
     })?;
@@ -249,8 +358,28 @@ pub fn stop(ctx: &Ctx, a: StopArgs) -> Outcome {
     }
 }
 
+fn wait_screen(ctx: &Ctx, a: &WaitArgs, timeout: Duration) -> Result<Value> {
+    if !matches!(a.until, UntilArg::ScreenStable) {
+        return Err(Error::invalid(
+            "invalid_arguments",
+            "--period, --interval, --region, --ignore, --min-lit and --head go with --until screen-stable",
+        ));
+    }
+    if a.unit.is_some() {
+        return Err(Error::invalid("invalid_arguments", "screen-stable takes no --unit"));
+    }
+    screen::wait_stable(&ctx.repo()?, &a.session, &a.screen.request(timeout)?)
+}
+
 pub fn wait(ctx: &Ctx, a: WaitArgs) -> Outcome {
     let timeout = Duration::from_secs(a.timeout);
+    if matches!(a.until, UntilArg::ScreenStable) || a.screen.given() {
+        return Outcome {
+            operation: "session.wait",
+            result: wait_screen(ctx, &a, timeout),
+            id: Some(a.session),
+        };
+    }
     let unit = a.unit.clone().unwrap_or_default();
     let guest = match a.until {
         UntilArg::Running => Err(Until::Running),
@@ -260,6 +389,7 @@ pub fn wait(ctx: &Ctx, a: WaitArgs) -> Outcome {
         UntilArg::ServiceActive => Ok(GuestUntil::ServiceActive(unit)),
         UntilArg::AppRunning => Ok(GuestUntil::AppRunning(a.unit.clone())),
         UntilArg::EngineRunning => Ok(GuestUntil::EngineRunning(a.unit.clone())),
+        UntilArg::ScreenStable => unreachable!("handled above"),
     };
     let result = ctx.repo().and_then(|repo| match guest {
         Err(until) => session::wait(&repo, &a.session, until, timeout).map(|r| record_value(&r, false)),

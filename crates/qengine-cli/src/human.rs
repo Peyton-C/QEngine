@@ -79,6 +79,15 @@ pub fn print(env: &Envelope) {
                 eprintln!("  line {}:{}: {}", s(&e["line"]), s(&e["column"]), s(&e["message"]));
             }
         }
+        // What was sent before it failed may be what the warning is about.
+        if let Some(Value::Array(warnings)) = err.details.as_ref().and_then(|d| d.get("warnings")) {
+            for w in warnings {
+                eprintln!(
+                    "warning   {}",
+                    w.as_str().map_or_else(|| s(&w["message"]), str::to_string)
+                );
+            }
+        }
         return;
     }
     let Some(r) = &env.result else { return };
@@ -181,6 +190,62 @@ pub fn print(env: &Envelope) {
             notes("warning", &r["warnings"]);
         }
         "instance.inspect" => instance(r),
+        "session.wait" if r.get("stable").is_some() => println!(
+            "stable    {} ms, {}x{} via {}, {} frames, {} changes, {:.0}% lit{}, waited {} ms",
+            s(&r["still_ms"]),
+            s(&r["width"]),
+            s(&r["height"]),
+            s(&r["source"]),
+            s(&r["frames"]),
+            s(&r["changes"]),
+            r["lit_fraction"].as_f64().unwrap_or(0.0) * 100.0,
+            if r["dark"] == true { " (dark)" } else { "" },
+            s(&r["waited_ms"])
+        ),
+        "input.controls" => {
+            println!("panel     {} over {}", s(&r["product"]), s(&r["surface"]));
+            for c in r["controls"].as_array().into_iter().flatten() {
+                let on: Vec<String> = c["checked"].as_array().into_iter().flatten().map(s).collect();
+                println!(
+                    "{:<16} {:<6} {}",
+                    s(&c["name"]),
+                    s(&c["action"]),
+                    if on.is_empty() {
+                        "never checked".to_string()
+                    } else {
+                        format!("checked on {}", on.join(", "))
+                    }
+                );
+            }
+        }
+        op if op.starts_with("input.") => {
+            // What is not known is said to be, with why.
+            let known = |key: &str| match r[key].as_bool() {
+                Some(true) => "yes".to_string(),
+                Some(false) => "no".to_string(),
+                None => format!("not known ({})", s(&r[format!("{key}_why").as_str()])),
+            };
+            if let Some(line) = r["line"].as_str() {
+                println!("line      {line}, to {}", s(&r["surface"]));
+            } else {
+                println!(
+                    "touch     {},{} to {},{} on {}x{} over {}",
+                    s(&r["from"]["x"]),
+                    s(&r["from"]["y"]),
+                    s(&r["to"]["x"]),
+                    s(&r["to"]["y"]),
+                    s(&r["width"]),
+                    s(&r["height"]),
+                    s(&r["transport"])
+                );
+            }
+            println!("sent      {}", known("sent"));
+            println!("accepted  {}", known("accepted"));
+            println!("observed  {}", known("observed"));
+            for w in r["warnings"].as_array().into_iter().flatten() {
+                println!("warning   {}", s(w));
+            }
+        }
         "session.wait" if r.get("id").is_none() => {
             if let Some(b) = r["boot_id"].as_str() {
                 println!("boot      {b}");
@@ -565,6 +630,8 @@ fn instance(r: &Value) {
             }
         );
     }
+    println!("network   {}", s(&l["network"]["mode"]));
+    host_services(&l["network"]);
     plan(&r["build"]["plan"]);
     build_info(&r["build"]["build_info"]);
     let a = &l["audio"];
@@ -598,6 +665,22 @@ fn instance(r: &Value) {
     notes("problem", &l["problems"]);
 }
 
+fn host_services(network: &Value) {
+    for h in network["host_services"].as_array().into_iter().flatten() {
+        println!(
+            "service   {} in the guest is {}:{}{}",
+            s(&h["guest"]),
+            s(&h["host_address"]),
+            s(&h["host_port"]),
+            if h["listening_at_start"] == false {
+                ", where nothing listened at the start"
+            } else {
+                ""
+            }
+        );
+    }
+}
+
 fn session(r: &Value) {
     println!("session   {} ({})", s(&r["id"]), s(&r["observed"]["effective_state"]));
     let m = &r["summary"];
@@ -619,6 +702,16 @@ fn session(r: &Value) {
         let made = if d["layer_created"] == true { ", made by it" } else { "" };
         println!("layer     {layer}{made}");
     }
+    let network = &r["network"];
+    if network["mode"] == "isolated" {
+        let from = if network["inherited"] == true {
+            ", as before"
+        } else {
+            ""
+        };
+        println!("network   isolated{from}");
+    }
+    host_services(network);
     if let Some(v) = r["restore"].as_object() {
         println!(
             "restored  from {} of session {}, {}",

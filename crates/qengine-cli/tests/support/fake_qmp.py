@@ -25,6 +25,9 @@ Environment:
                       something where the overlay would be copied to
   FAKE_QEMU_DELVM     a file with how many more delvms are refused, its state left
   FAKE_QEMU_LOADVM    a file with how many more launches fail to load their state
+  FAKE_QEMU_GUESTFWD  a directory to serve the guestfwd rules through: a file
+                      named for each guest port, holding the loopback port to
+                      connect to as the guest would
   FAKE_GUEST_REAL     run fake_guest.py as the guest, over the console and SSH:
                       a state file as it reads them, merged over the usual one.
                       What a snapshot holds of it goes in the overlay.
@@ -44,6 +47,8 @@ Environment:
                       while nobody is connected to the console, as when a full
                       console socket stops QEMU)
   FAKE_GUEST_NO_DIAG  the guest has no diagnostics port
+  FAKE_INPUT          a directory for the screen, the input that arrives and the
+                      panel's fifos; see fake_input.py
   FAKE_GUEST_SSH_OPEN the guest's own sshd accepts any key from the start
 
 Guest commands besides the probes: `fake-engine-quit REASON` makes the launcher
@@ -57,6 +62,7 @@ import base64
 import json
 import os
 import re
+import shlex
 import signal
 import socket
 import subprocess
@@ -66,6 +72,7 @@ import time
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 sys.path.insert(0, HERE)
+import fake_input
 import fake_qcow
 
 argv = sys.argv[1:]
@@ -447,8 +454,14 @@ def serve_ssh(conn):
         m = WRAPPED.match(req["command"])
         if m:
             start, cmd, end = m.group(1), m.group(2), m.group(3)
-            with lock:
-                out, err, rc = guest.run(cmd)
+            # Not with the lock held: it waits for its shim.
+            ran = fake_input.surface(cmd, rf, conn)
+            if ran is False:
+                return
+            if not ran:
+                with lock:
+                    ran = guest.run(cmd)
+            out, err, rc = ran
             err = "%s\n%s\n%s %d\n" % (start, err, end, rc)
         else:
             with lock:
@@ -491,6 +504,8 @@ FRAME = [(0x10, 0x20, 0x30), (0xff, 0xff, 0xff), (0xc0, 0x10, 0x10), (0x00, 0x00
 
 def serve_rfb(conn):
     """RFB 3.8, no authentication, a 4x2 frame in raw encoding."""
+    if fake_input.DIR:
+        return fake_input.serve_rfb(conn)
     try:
         def recv(n):
             b = b""
@@ -690,6 +705,26 @@ for netdev in option("-netdev"):
                 u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
                 u.bind((addr or "0.0.0.0", int(port)))
                 held.append(u)
+
+
+def serve_guestfwd(command):
+    """A connection of the guest's to a -cmd rule. As under libslirp the helper
+    has one TCP socket for fds 0 to 2, nothing else of QEMU's, and a session of
+    its own. Here that socket's other end is the test's."""
+    def run(conn):
+        p = subprocess.Popen(shlex.split(command), stdin=conn, stdout=conn, stderr=conn, start_new_session=True)
+        conn.close()
+        p.wait()
+    return run
+
+
+for netdev in option("-netdev") if os.environ.get("FAKE_QEMU_GUESTFWD") else []:
+    for rule in re.findall(r",guestfwd=tcp:10\.0\.2\.100:(\d+)-cmd:([^,]+)", netdev):
+        listen_tcp("127.0.0.1", 0, serve_guestfwd(rule[1]))
+        at = os.path.join(os.environ["FAKE_QEMU_GUESTFWD"], rule[0])
+        with open(at + ".new", "w") as f:
+            f.write(str(held[-1].getsockname()[1]))
+        os.rename(at + ".new", at)
 for vnc in option("-vnc"):
     addr, display = vnc.rsplit(":", 1)
     listen_tcp(addr, 5900 + int(display), serve_rfb)
@@ -856,8 +891,16 @@ def serve(conn):
             send({"return": {"enabled": os.environ.get("FAKE_QEMU_ACCEL", "tcg"), "present": ["tcg", "hvf", "kvm"]}})
         elif name == "screendump":
             with open(args["filename"], "wb") as f:
-                f.write(b"P6\n4 2\n255\n" + b"".join(bytes(px) for px in FRAME))
+                f.write(fake_input.ppm() if fake_input.DIR else
+                        b"P6\n4 2\n255\n" + b"".join(bytes(px) for px in FRAME))
             send({"return": {}})
+        elif name == "set_link":
+            send({"return": {}})
+            emit("FAKE_LINK", {"name": args["name"], "up": args["up"], "running": vm["running"]})
+        elif name == "input-send-event" and fake_input.DIR:
+            answer = fake_input.send_event(args, vm["running"], lambda: set_running(False))
+            if answer:
+                send(answer)
         elif name == "system_powerdown":
             send({"return": {}})
             emit("POWERDOWN", {})
@@ -884,6 +927,12 @@ def qmp_server(path):
     s.bind(path)
     s.listen(4)
     held.append(s)
+    while fake_input.DIR and path.endswith("/qmp.sock"):
+        # One after the other, as QEMU does.
+        try:
+            serve(s.accept()[0])
+        except OSError:
+            pass
     accept_loop(s, serve)
 
 

@@ -23,6 +23,13 @@ A snapshot skips the boot and the setup for every session after the first:
         s.snapshot("ready")
     with q.session("api-boot-jp24", out="build/run.1", from_snapshot="ready", observe=10, attempts=3) as s:
         s.exec(["true"])
+
+Input is sent by coordinate or by the name of a panel control, and a screen
+can be waited for:
+
+        s.wait_screen_stable(min_lit=0.02)
+        s.tap(640, 640, observe="screen")
+        s.control("play", "press")
 """
 
 from __future__ import annotations
@@ -39,6 +46,12 @@ API_VERSION = 1
 # Hashing kernels and QEMU comes before that timeout runs and undoing a create
 # after it, and both are slow on a host whose cores are busy with TCG guests.
 SLOW_MARGIN = 60
+
+# Seconds the client allows input and a screen wait beyond everything they were
+# asked to take. qengine lets go of what it pressed on its way out and waits for
+# the guest to have that; killed before then, it leaves the press to the
+# session's supervisor.
+INPUT_MARGIN = 30
 
 
 class QEngineError(Exception):
@@ -128,6 +141,27 @@ class SnapshotNotFound(InvalidRequest):
     pass
 
 
+class InputBusy(Conflict):
+    """Another client is sending input to the session; details name it."""
+
+
+class UnknownControl(Unsupported):
+    """The product has no control of that name; details list those it has."""
+
+
+class NotObserved(Timeout):
+    """The input was sent and the watched region did not change in time. details
+    hold the whole result, with sent and accepted."""
+
+
+class ScreenUnstable(Timeout):
+    """The screen kept changing; details["changing"] says where."""
+
+
+class ScreenDark(Timeout):
+    """The screen was still, but never lit as much as min_lit asks."""
+
+
 class RestoreFailed(GuestFailure):
     """No attempt at resuming the snapshot worked. The session's record holds
     every attempt with its reason."""
@@ -163,6 +197,11 @@ BY_CODE = {
     "instance_busy": InstanceBusy,
     "layer_not_found": LayerNotFound,
     "snapshot_not_found": SnapshotNotFound,
+    "input_busy": InputBusy,
+    "unknown_control": UnknownControl,
+    "not_observed": NotObserved,
+    "screen_unstable": ScreenUnstable,
+    "screen_dark": ScreenDark,
     "restore_failed": RestoreFailed,
     "restore_unstable": RestoreUnstable,
 }
@@ -221,7 +260,11 @@ class QEngine:
         arguments become start's flags: lease="15m", require_accel="hvf",
         ephemeral=True, audio_backend="none", layer="setup", write_base=True,
         and for a restore from_snapshot="ready", observe=10, attempts=3,
-        set_clock=True.
+        set_clock=True. network="isolated" cuts the guest off, and
+        host_service="tcp:8080:127.0.0.1:9000", or a list of those, lets it
+        reach a service of the host, with allow_remote_host_service=True for one
+        that is not on loopback. no_host_service=True restores a snapshot that
+        had services without them.
 
         stop_force quits QEMU at once on the way out. inMusic's firmware
         ignores the power button, so a stop without it waits out most of
@@ -274,6 +317,16 @@ def flags(options: dict) -> list:
         else:
             out += [flag, str(v)]
     return out
+
+
+def area(value: Any) -> str:
+    """A region as qengine takes it: "screen", or X,Y,W,H from four numbers."""
+    return value if isinstance(value, str) else ",".join(str(v) for v in value)
+
+
+def milliseconds(value: Any) -> str:
+    """A duration in seconds, as a number, or one already written for qengine."""
+    return value if isinstance(value, str) else f"{round(value * 1000)}ms"
 
 
 class Session:
@@ -343,6 +396,85 @@ class Session:
             args += ["--unit", unit]
         return self.q.run(*args)
 
+    def wait_screen_stable(self, period: Any = None, interval: Optional[int] = None, region: Any = None,
+                           ignore: Sequence = (), min_lit: Optional[float] = None, head: Optional[int] = None,
+                           timeout: int = 60) -> dict:
+        """Wait until the screen has not changed for period, in seconds or as
+        "500ms". interval is the milliseconds between two frames. region and
+        each of ignore are (x, y, w, h): leave out a clock or a meter that never
+        stops. A black screen is still too, so give min_lit, the share of
+        pixels that has to be lit, while an application may not have drawn yet."""
+        options = {"period": None if period is None else milliseconds(period), "interval": interval,
+                   "region": None if region is None else area(region), "ignore": [area(i) for i in ignore],
+                   "min_lit": min_lit, "head": head, "timeout": timeout}
+        return self.q.run("wait", self.id, "--until", "screen-stable", *flags(options), timeout=timeout + INPUT_MARGIN)
+
+    def _input(self, *args: Any, length: int = 0, observe: Any = None, observe_timeout: Optional[int] = None,
+               timeout: Optional[int] = None, **options: Any) -> dict:
+        """Send input. length is what the gesture itself takes, in milliseconds.
+        The deadline here adds it, the observation and qengine's own timeout up,
+        whichever of them that timeout covers."""
+        options = {**options, "observe": None if observe is None else area(observe),
+                   "observe_timeout": observe_timeout, "timeout": timeout}
+        deadline = (30 if timeout is None else timeout) + length / 1000 + INPUT_MARGIN
+        if observe is not None:
+            deadline += 10 if observe_timeout is None else observe_timeout
+        return self.q.run("input", self.id, *args, *flags(options), timeout=deadline)
+
+    # Every input returns qengine's result as it is. sent, accepted and observed
+    # are each True, False or None, and None means that qengine cannot know: sent
+    # says that the input left the host, never that the application acted on it.
+    # With observe, "screen" or (x, y, w, h), a region that did not change raises
+    # NotObserved.
+
+    def tap(self, x: int, y: int, head: Optional[int] = None, hold: Optional[int] = None, observe: Any = None,
+            observe_timeout: Optional[int] = None, timeout: int = 30) -> dict:
+        """Touch the display at x, y in its own pixels, for hold milliseconds."""
+        return self._input("tap", x, y, head=head, hold=hold, length=hold or 0, observe=observe,
+                           observe_timeout=observe_timeout, timeout=timeout)
+
+    def double_tap(self, x: int, y: int, head: Optional[int] = None, hold: Optional[int] = None,
+                   gap: Optional[int] = None, observe: Any = None, observe_timeout: Optional[int] = None,
+                   timeout: int = 30) -> dict:
+        return self._input("double-tap", x, y, head=head, hold=hold, gap=gap, length=2 * (hold or 0) + (gap or 0),
+                           observe=observe, observe_timeout=observe_timeout, timeout=timeout)
+
+    def drag(self, x1: int, y1: int, x2: int, y2: int, head: Optional[int] = None, hold: Optional[int] = None,
+             duration: Optional[int] = None, observe: Any = None, observe_timeout: Optional[int] = None,
+             timeout: int = 30) -> dict:
+        """Press at x1, y1, hold, move to x2, y2 over duration, and let go. Both
+        are in milliseconds."""
+        return self._input("drag", x1, y1, x2, y2, head=head, hold=hold, duration=duration,
+                           length=(hold or 0) + (duration or 0), observe=observe, observe_timeout=observe_timeout,
+                           timeout=timeout)
+
+    def controls(self) -> dict:
+        """The panel controls qengine has names for on this product."""
+        return self.q.run("input", self.id, "controls")
+
+    def control(self, name: str, action: str, value: Optional[int] = None, hold: Optional[int] = None,
+                observe: Any = None, head: Optional[int] = None, observe_timeout: Optional[int] = None, timeout: int = 30) -> dict:
+        """Use a named control: "press", "turn" by value steps, "set" to value
+        or "touch". A pad takes its velocity as value. head is the display to
+        observe, where there is more than one."""
+        return self._input("control", name, action, *([] if value is None else [value]), hold=hold, length=hold or 0,
+                           observe=observe, head=head, observe_timeout=observe_timeout, timeout=timeout)
+
+    def midi_press(self, channel: int, note: int, hold: Optional[int] = None, allow_panel_stop: bool = False,
+                   observe: Any = None, head: Optional[int] = None, observe_timeout: Optional[int] = None) -> dict:
+        """A raw note on and off from the panel. Channels count from 0."""
+        return self._input("midi", "press", channel, note, hold=hold, allow_panel_stop=allow_panel_stop,
+                           length=hold or 0, observe=observe, head=head, observe_timeout=observe_timeout)
+
+    def midi_cc(self, channel: int, cc: int, value: int, observe: Any = None, head: Optional[int] = None,
+                observe_timeout: Optional[int] = None) -> dict:
+        return self._input("midi", "cc", channel, cc, value, observe=observe, head=head, observe_timeout=observe_timeout)
+
+    def midi_sysex(self, data: Any, observe: Any = None, head: Optional[int] = None, observe_timeout: Optional[int] = None) -> dict:
+        """data is the whole message, F0 to F7, as bytes or as hex in a string."""
+        parts = data.split() if isinstance(data, str) else [f"{b:02X}" for b in data]
+        return self._input("midi", "sysex", *parts, observe=observe, head=head, observe_timeout=observe_timeout)
+
     def exec(self, argv: Sequence[str], check: bool = True, timeout: int = 0) -> dict:
         """Run argv in the guest. With check=False a non-zero exit returns its
         result instead of raising GuestCommandFailed."""
@@ -377,8 +509,9 @@ class Session:
         """Snapshot this session; see QEngine.snapshot_create."""
         return self.q.snapshot_create(self.id, name, timeout)
 
-    def screenshot(self, path: str, method: str = "auto") -> dict:
-        return self.q.run("screenshot", self.id, path, "--method", method)
+    def screenshot(self, path: str, method: str = "auto", head: Optional[int] = None) -> dict:
+        """head picks a display of a guest with more than one, with method "qmp"."""
+        return self.q.run("screenshot", self.id, path, "--method", method, *flags({"head": head}))
 
     def collect(self, out: Path, timeout: int = 60) -> dict:
         return self.q.run("collect", self.id, "--out", out, "--timeout", timeout, timeout=timeout + 15)

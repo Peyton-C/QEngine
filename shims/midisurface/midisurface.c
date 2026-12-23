@@ -77,6 +77,9 @@
  *   ports                    list sequencer clients/ports and our own id
  *   quit
  *
+ * A line that begins with @TOKEN is answered in the fifo's .ack file; see
+ * surfaceack.h.
+ *
  * Events are sent to whatever has subscribed to our output port (Engine
  * subscribes when it binds the device), so no explicit routing is needed in
  * the normal case.
@@ -89,6 +92,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include "../surfaceack.h"
 
 
 /* Universal MIDI device inquiry, as Engine's KnownDevices IdRequest sends it. */
@@ -574,27 +578,40 @@ static long long now_ms(void) {
     return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
 }
 
-static void send_event(snd_seq_event_t *ev) {
+static int send_event(snd_seq_event_t *ev) {
+    /* With nobody subscribed the sequencer takes it and drops it, so that is
+     * looked at first: one that subscribes just after did not get it. */
+    int open = 1;
+    snd_seq_port_info_t *info;
+    snd_seq_port_info_alloca(&info);
+    if (snd_seq_get_port_info(seq, my_port, info) < 0)
+        refuse("the sequencer did not say who has the panel open");
+    else if ((open = snd_seq_port_info_get_read_use(info)) == 0)
+        refuse("the application has not opened the panel");
     snd_seq_ev_set_source(ev, my_port);
     snd_seq_ev_set_subs(ev);   /* deliver to all subscribers */
     snd_seq_ev_set_direct(ev);
     int err = snd_seq_event_output_direct(seq, ev);
-    if (err < 0)
+    if (err < 0) {
         fprintf(stderr, "send failed: %s\n", snd_strerror(err));
+        refuse("the sequencer did not take it");
+        return LOST;
+    }
+    return open ? TAKEN : NOBODY;
 }
 
-static void note_on(int ch, int note, int vel) {
+static int note_on(int ch, int note, int vel) {
     snd_seq_event_t ev;
     snd_seq_ev_clear(&ev);
     snd_seq_ev_set_noteon(&ev, ch, note, vel);
-    send_event(&ev);
+    return send_event(&ev);
 }
 
-static void note_off(int ch, int note) {
+static int note_off(int ch, int note) {
     snd_seq_event_t ev;
     snd_seq_ev_clear(&ev);
     snd_seq_ev_set_noteoff(&ev, ch, note, 0);
-    send_event(&ev);
+    return send_event(&ev);
 }
 
 static void control_change(int ch, int param, int val) {
@@ -604,13 +621,31 @@ static void control_change(int ch, int param, int val) {
     send_event(&ev);
 }
 
+/* Let go of what a press left down, `down` being what became of it. A release
+ * that the sequencer has no room for is tried again, or it would stay down. */
+static void let_go(int down, int ch, int note) {
+    const char *before = trouble;
+    int became;
+    for (int i = 0; (became = note_off(ch, note)) == LOST; i++) {
+        if (down == NOBODY) return;
+        if (i == RELEASE_TRIES) {
+            lost_release();
+            return;
+        }
+        usleep(20 * 1000);
+    }
+    /* With nobody there any more the button is up, and the caller still hears
+     * that not all of it arrived. */
+    if (became == TAKEN) trouble = before;
+}
+
 /* A button tap: press, hold briefly, release. Engine distinguishes taps from
  * holds for several controls (cue-hold, shift, sync-hold => instant double),
  * so the hold duration is caller-controllable. */
 static void press(int ch, int note, int ms) {
-    note_on(ch, note, 0x7F);
+    int down = note_on(ch, note, 0x7F);
     usleep((useconds_t)ms * 1000);
-    note_off(ch, note);
+    let_go(down, ch, note);
 }
 
 /* RMZ2 has motorized platters, and its deck assignment ends in
@@ -647,11 +682,11 @@ static void toggle_motor(const struct motor_toggle *m, int deck_channel) {
         press(deck_channel, m->note, 80);
         return;
     }
-    note_on(deck_channel, m->shift_note, 0x7F);
+    int shift = note_on(deck_channel, m->shift_note, 0x7F);
     usleep(150 * 1000);
     press(deck_channel, m->note, 80);
     usleep(150 * 1000);
-    note_off(deck_channel, m->shift_note);
+    let_go(shift, deck_channel, m->shift_note);
 }
 
 /* --reply PREFIX=REPLY: answer any SysEx that starts with PREFIX with REPLY,
@@ -977,6 +1012,8 @@ static int connect_forward_source(const char *match, int kernel_only) {
     return -1;
 }
 
+#define USAGE "malformed command"
+
 int main(int argc, char **argv) {
     const char *client_name = NULL;   /* argv[1], else named after the product */
 
@@ -1116,6 +1153,17 @@ int main(int argc, char **argv) {
     struct pollfd *pfds = calloc(seq_npfd + 1, sizeof(*pfds));
     if (!pfds) return 1;
 
+    /* The fifo's own path, whoever opened it for this process. */
+    char fifo[200];
+    ssize_t len = readlink("/proc/self/fd/0", fifo, sizeof fifo - 1);
+    if (len > 5 && fifo[0] == '/' && strncmp(fifo + len - 5, ".fifo", 5) == 0) {
+        fifo[len] = '\0';
+        ack_open(fifo);
+    }
+    /* A second line read ahead with the first would wait in the buffer, where
+     * poll does not see it, until a third came. */
+    setvbuf(stdin, NULL, _IONBF, 0);
+
     char line[1024];
     for (;;) {
         pfds[0].fd = STDIN_FILENO;
@@ -1150,10 +1198,15 @@ int main(int argc, char **argv) {
             continue;
         }
 
-        char cmd[64] = {0};
+        char cmd[64] = {0}, token[33];
         int n = 0;
-        if (sscanf(line, "%63s%n", cmd, &n) != 1) continue;
-        char *rest = line + n;
+        char *asked = ack_begin(line, token);
+        if (sscanf(asked, "%63s%n", cmd, &n) != 1) {
+            refuse("no command");
+            ack_end(token);
+            continue;
+        }
+        char *rest = asked + n;
 
         if (strcmp(cmd, "quit") == 0 || strcmp(cmd, "exit") == 0) break;
 
@@ -1163,19 +1216,26 @@ int main(int argc, char **argv) {
             int ch, note, ms = 80;
             if (sscanf(rest, "%i %i %i", &ch, &note, &ms) >= 2)
                 press(ch, note, ms);
-            else
+            else {
                 fprintf(stderr, "usage: press <ch> <note> [ms]\n");
+                refuse(USAGE);
+            }
         } else if (strcmp(cmd, "on") == 0) {
             int ch, note, vel = 0x7F;
             if (sscanf(rest, "%i %i %i", &ch, &note, &vel) >= 2)
                 note_on(ch, note, vel);
+            else
+                refuse(USAGE);
         } else if (strcmp(cmd, "off") == 0) {
             int ch, note;
             if (sscanf(rest, "%i %i", &ch, &note) == 2) note_off(ch, note);
+            else refuse(USAGE);
         } else if (strcmp(cmd, "cc") == 0) {
             int ch, param, val;
             if (sscanf(rest, "%i %i %i", &ch, &param, &val) == 3)
                 control_change(ch, param, val);
+            else
+                refuse(USAGE);
         } else if (strcmp(cmd, "play") == 0 || strcmp(cmd, "cue") == 0 ||
                    strcmp(cmd, "load") == 0) {
             char which[32] = {0};
@@ -1186,15 +1246,19 @@ int main(int argc, char **argv) {
                 fprintf(stderr,
                         "no deck vocabulary known for product code '%s'; use "
                         "press <ch> <note>\n", product_code());
-            } else if (dk) {
+                refuse("no deck names for this product");
+            } else if (!dk) {
+                refuse("no such deck");
+            } else {
                 int note = (strcmp(cmd, "play") == 0)  ? dc->play_note
                            : (strcmp(cmd, "cue") == 0) ? dc->cue_note
                                                        : dk->load_note;
-                if (note < 0)
+                if (note < 0) {
                     fprintf(stderr,
                             "%s has no load button -- it loads from the browser\n",
                             dc->code);
-                else {
+                    refuse("no load button");
+                } else {
                     press(dk->channel, (unsigned char)note, 80);
                     printf("sent %s -> %s ch 0x%02X note 0x%02X\n",
                            cmd, dk->name, dk->channel, note);
@@ -1210,7 +1274,10 @@ int main(int argc, char **argv) {
                 const char *pc = product_code();
                 fprintf(stderr, "'%s' has no motorized decks; use press/on/off to "
                                 "send raw notes\n", *pc ? pc : "<unset>");
-            } else if (dk) {
+                refuse("no motorized decks");
+            } else if (!dk) {
+                refuse("no such deck");
+            } else {
                 int ch = dk->channel;
                 toggle_motor(m, ch);
                 printf("toggled motorized-platter mode on deck ch 0x%02X\n", ch);
@@ -1225,9 +1292,12 @@ int main(int argc, char **argv) {
                 tok = strtok(NULL, " \t\r\n");
             }
             if (len) send_sysex(buf, len);
+            else refuse(USAGE);
         } else {
             fprintf(stderr, "unknown command: %s\n", cmd);
+            refuse("unknown command");
         }
+        ack_end(token);
     }
 
     snd_seq_close(seq);

@@ -21,6 +21,8 @@ echo 'button play' > /run/mpcsurface.fifo
 | `cc <ch> <cc> <value>` | Raw control change |
 | `sysex <hex bytes>` | Raw SysEx |
 
+Begin a line with `@TOKEN`, up to 32 characters, to have it answered in `/run/mpcsurface.fifo.ack`: `TOKEN ok` once MPC's open port has taken it, or `TOKEN error REASON`.
+
 Buttons have names on `ACVA3`, `ADA2`, `ADA2S` and `AC50`. On other panels, use raw messages with that panel's note numbers. A Force starts in clip-launch mode; send `button note` before playing pads without loaded clips. Force pad 1 is at the top left; MPC pad 1 is at the bottom left.
 
 | `ACVA3` buttons | |

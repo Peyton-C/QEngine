@@ -7,6 +7,7 @@
 mod build_cmd;
 mod guest_cmd;
 mod human;
+mod input_cmd;
 mod layer_cmd;
 mod session_cmd;
 
@@ -77,6 +78,8 @@ enum Command {
     Health(guest_cmd::HealthArgs),
     /// Save the session's display as a PNG.
     Screenshot(guest_cmd::ScreenshotArgs),
+    /// Touch a session's screen or work its panel's controls.
+    Input(input_cmd::InputArgs),
     /// Copy a session's diagnostics into a directory.
     Collect(guest_cmd::CollectArgs),
     /// Build an instance with new_instance.sh as a detached job, or list,
@@ -335,6 +338,7 @@ fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
         Command::Exec(a) => guest_cmd::exec(ctx, a, json),
         Command::Health(a) => guest_cmd::health(ctx, a),
         Command::Screenshot(a) => guest_cmd::screenshot(ctx, a),
+        Command::Input(a) => input_cmd::input(ctx, a),
         Command::Collect(a) => guest_cmd::collect(ctx, a),
         Command::Build(a) => build_cmd::run(ctx, a),
         Command::BuildSupervise(a) => build_cmd::supervise(ctx, a),
@@ -368,6 +372,12 @@ fn product_value(r: &Registry, p: &qengine_core::registry::Product) -> Value {
 }
 
 fn main() {
+    // A host service's helper writes to the guest whatever it prints, so it is
+    // off before anything here can.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if raw.get(1).is_some_and(|a| a == qengine_core::network::HELPER_COMMAND) {
+        std::process::exit(qengine_core::hostservice::main(&raw));
+    }
     let args: Vec<String> = std::env::args().collect();
     let json_requested = args.iter().skip(1).take_while(|a| *a != "--").any(|a| a == "--json");
     let cli = match Cli::try_parse_from(&args) {

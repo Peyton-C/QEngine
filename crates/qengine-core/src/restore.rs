@@ -211,6 +211,7 @@ pub mod reason {
     pub const LEASE_EXPIRED: &str = "lease_expired";
     pub const CLOCK_NOT_SET: &str = "clock_not_set";
     pub const ACCEL_UNAVAILABLE: &str = "accel_unavailable";
+    pub const ISOLATION_UNCONFIRMED: &str = "isolation_unconfirmed";
 
     /// Whether another attempt could end differently.
     pub fn retried(code: &str) -> bool {
@@ -272,6 +273,8 @@ pub struct Restore {
     pub prompt_seen: bool,
     /// The origin's hand-configured interface, which the guest still has.
     pub nic: Option<Nic>,
+    /// The origin's network mode, when this session was asked for another.
+    pub network_changed: Option<crate::network::Mode>,
     /// When the origin's keys stopped working. Until then its access is not
     /// this session's.
     pub rekeyed_at: Option<String>,

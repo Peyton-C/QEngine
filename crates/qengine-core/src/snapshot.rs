@@ -14,6 +14,7 @@
 use crate::compat_record::{self, Compat};
 use crate::error::{Error, Result, Status};
 use crate::instance::Repo;
+use crate::network::{Network, Recorded};
 use crate::process;
 use crate::qmp::Qmp;
 use crate::restore::{Baseline, DiskMode, Operation, SnapshotMade};
@@ -128,7 +129,8 @@ fn claimable(r: &Record) -> Result<()> {
             format!("session {} has lost its supervisor; stop it", r.id),
         ));
     }
-    Ok(())
+    // A finger on the screen would be in the snapshot, with nobody to lift it.
+    crate::input::claimable(r)
 }
 
 /// Everything that can refuse a snapshot without the guest noticing.
@@ -481,6 +483,7 @@ impl Maker {
                     profile: r.options.profile.clone(),
                     audio_backend: r.options.audio_backend.clone(),
                     env: environment(&r.launch),
+                    network: network_of(&r.launch)?,
                     ..Default::default()
                 },
                 ..Default::default()
@@ -663,6 +666,17 @@ fn environment(launch: &Value) -> std::collections::BTreeMap<String, String> {
         .filter(|(_, v)| v["source"] == "environment")
         .filter_map(|(k, v)| Some((k.clone(), v["value"].as_str()?.to_string())))
         .collect()
+}
+
+/// The network the session's plan had, whose command line was held to QEMU's.
+/// None from before there was one to choose, which is the default.
+fn network_of(launch: &Value) -> Result<Option<Recorded>> {
+    if launch["network"].is_null() {
+        return Ok(None);
+    }
+    let n: Network = serde_json::from_value(launch["network"].clone())
+        .map_err(|e| Error::internal("record_unreadable", format!("the session's network: {e}")))?;
+    Ok(Some(Recorded::from(&n)))
 }
 
 /// Delete a saved state from the overlays, and return what QEMU says if it is

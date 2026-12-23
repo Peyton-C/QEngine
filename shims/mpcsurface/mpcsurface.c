@@ -60,6 +60,9 @@
  *   cc    <ch> <cc> <val>    raw control change
  *   sysex <hex bytes...>     raw SysEx
  *
+ * A line that begins with @TOKEN is answered in the fifo's .ack file; see
+ * surfaceack.h.
+ *
  * Button names are known only for the products in BUTTONS, where each was
  * pressed and seen to do what its name says, except most of the Force's, which
  * come from IamForce (see FORCE_BUTTONS). The raw commands reach anything
@@ -92,6 +95,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sound/asound.h>
+#include "../surfaceack.h"
 
 /* To MPC's stderr, which is the journal under systemd, or to the file
  * MPCSURFACE_LOG names. MPC's stderr reaches the journal late and in bursts,
@@ -605,7 +609,8 @@ static size_t frame(unsigned int mode, const unsigned char *buf, size_t len,
     return o;
 }
 
-static void send_bytes(int port, const unsigned char *buf, size_t len) {
+static int send_bytes(int port, const unsigned char *buf, size_t len) {
+    int taken = NOBODY, lost = 0;
     pthread_mutex_lock(&lock);
     for (int i = 0; i < MAX_CONNS; i++) {
         /* Not to a descriptor MPC only writes to: nothing would drain it, and
@@ -618,18 +623,44 @@ static void send_bytes(int port, const unsigned char *buf, size_t len) {
             out_len = frame(conns[i].mode, buf, len, framed, sizeof framed);
             out = framed;
         }
-        if (send(conns[i].fd, out, out_len, MSG_NOSIGNAL) < 0)
-            LOG("send to MPC failed: %s", strerror(errno));
-        else if (verbose && quiet(buf, len) < verbose)
+        /* Part of it is as good as none, and leaves MPC half a message. */
+        ssize_t sent = send(conns[i].fd, out, out_len, MSG_NOSIGNAL);
+        if (sent != (ssize_t)out_len) {
+            LOG("send to MPC failed: %s", sent < 0 ? strerror(errno) : "no room");
+            refuse("the application did not take it");
+            lost = 1;
+            continue;
+        }
+        taken = TAKEN;
+        if (verbose && quiet(buf, len) < verbose)
             log_bytes("MPC <-", port, buf, len);
     }
     pthread_mutex_unlock(&lock);
+    if (lost) return LOST;
+    if (!taken) refuse("the application has not opened the panel");
+    return taken;
 }
 
-static void send3(int port, int status, int d1, int d2) {
+static int send3(int port, int status, int d1, int d2) {
     unsigned char m[3] = {(unsigned char)status, (unsigned char)(d1 & 0x7F),
                           (unsigned char)(d2 & 0x7F)};
-    send_bytes(port, m, 3);
+    return send_bytes(port, m, 3);
+}
+
+/* Let go of what a press left down, `down` being what became of it. An
+ * application that is behind has a full socket, and one that got the press and
+ * not the release would hold it for good. */
+static void let_go(int down, int status, int note) {
+    const char *before = trouble;
+    for (int i = 0; send3(PANEL_PORT, status, note, 0) != TAKEN; i++) {
+        if (down == NOBODY) return;
+        if (i == RELEASE_TRIES) {
+            lost_release();
+            return;
+        }
+        usleep(20 * 1000);
+    }
+    trouble = before;
 }
 
 /* The panel's serial number, fifteen letters and digits. MPC reads it out of
@@ -805,6 +836,7 @@ static void *surface_thread(void *unused) {
     /* Ours to make: nothing else has to run before MPC for the panel to work.
      * Opened read-write so a writer going away is not an end of file. */
     unlink(fifo);
+    ack_open(fifo);
     int cmd_fd = -1;
     if (mkfifo(fifo, 0600) < 0 || (cmd_fd = open(fifo, O_RDWR | O_NONBLOCK | O_CLOEXEC)) < 0)
         LOG("no command fifo at %s: %s", fifo, strerror(errno));
@@ -849,7 +881,9 @@ static void *surface_thread(void *unused) {
                 char *start = line, *nl;
                 while ((nl = strchr(start, '\n'))) {
                     *nl = '\0';
-                    command(start);
+                    char token[33];
+                    command(ack_begin(start, token));
+                    ack_end(token);
                     start = nl + 1;
                 }
                 line_len = strlen(start);
@@ -963,11 +997,13 @@ static int button_note(const char *name) {
     const struct button *b = buttons();
     if (!b) {
         LOG("no button names known for %s; use press <ch> <note>", product->code);
+        refuse("no such button");
         return -1;
     }
     for (; b->name; b++)
         if (strcasecmp(b->name, name) == 0) return b->note;
     LOG("no button '%s' on %s; list shows the ones it has", name, product->code);
+    refuse("no such button");
     return -1;
 }
 
@@ -1004,6 +1040,7 @@ static int encoder(const char *name, int *qlink) {
     if (strcasecmp(name, "dial") == 0) return CC_DIAL;
     if (product->uart) {
         LOG("MPC Sample has only the dial; its knobs take set");
+        refuse("no such encoder");
         return -1;
     }
     if ((name[0] == 'q' || name[0] == 'Q') && name[1] >= '1' && name[1] < '1' + qlinks() &&
@@ -1012,6 +1049,7 @@ static int encoder(const char *name, int *qlink) {
         return CC_QLINK + *qlink;
     }
     LOG("no encoder '%s'; there are dial and q1 to q%d", name, qlinks());
+    refuse("no such encoder");
     return -1;
 }
 
@@ -1021,58 +1059,77 @@ static int pot(const char *name) {
     for (int i = 0; i < POTS; i++)
         if (strcasecmp(name, NAMES[i]) == 0) return i;
     LOG("no pot '%s'; there are k1 k2 k3 volume fader", name);
+    refuse("no such knob");
     return -1;
 }
 
 /* A button lets go with a note off, as the Sample's panel sends, and a USB
  * panel with a note on of velocity 0, as MPC's always has. */
 static void tap(int status_channel, int note, int velocity, int ms) {
-    send3(PANEL_PORT, 0x90 | status_channel, note, velocity);
+    int down = send3(PANEL_PORT, 0x90 | status_channel, note, velocity);
     usleep((useconds_t)ms * 1000);
-    if (product->uart) send3(PANEL_PORT, 0x80 | status_channel, note, 0);
-    else send3(PANEL_PORT, 0x90 | status_channel, note, 0);
+    let_go(down, (product->uart ? 0x80 : 0x90) | status_channel, note);
 }
+
+/* Said only where nothing before it said more. */
+#define USAGE "malformed command"
 
 static void command(char *line) {
     char cmd[32] = "", name[32] = "";
     int n = 0;
-    if (sscanf(line, "%31s%n", cmd, &n) != 1) return;
+    if (sscanf(line, "%31s%n", cmd, &n) != 1) {
+        refuse("no command");
+        return;
+    }
     char *rest = line + n;
     if (verbose) LOG("command: %s", line);
 
     if (strcmp(cmd, "button") == 0 || strcmp(cmd, "hold") == 0 ||
         strcmp(cmd, "release") == 0) {
         int ms = 80, note;
-        if (sscanf(rest, "%31s %i", name, &ms) < 1 || (note = button_note(name)) < 0) return;
+        if (sscanf(rest, "%31s %i", name, &ms) < 1 || (note = button_note(name)) < 0) {
+            refuse(USAGE);
+            return;
+        }
         if (cmd[0] == 'b') tap(0, note, 0x7F, ms);
         else if (cmd[0] == 'h') send3(PANEL_PORT, 0x90, note, 0x7F);
         else send3(PANEL_PORT, product->uart ? 0x80 : 0x90, note, 0);
     } else if (strcmp(cmd, "pad") == 0) {
         int pad, velocity = 100, ms = 80;
-        if (sscanf(rest, "%i %i %i", &pad, &velocity, &ms) < 1) return;
+        if (sscanf(rest, "%i %i %i", &pad, &velocity, &ms) < 1) {
+            refuse(USAGE);
+            return;
+        }
         if (pad < 1 || pad > product->pads || velocity < 1 || velocity > 127) {
             LOG("usage: pad <1-%d> [velocity 1-127] [ms]", product->pads);
+            refuse(USAGE);
             return;
         }
         tap(9, product->pads == 64 ? FORCE_PAD_NOTE + pad - 1 : PAD_NOTES[pad - 1],
             velocity, ms);
     } else if (strcmp(cmd, "turn") == 0) {
         int steps, qlink, cc;
-        if (sscanf(rest, "%31s %i", name, &steps) != 2 || (cc = encoder(name, &qlink)) < 0)
+        if (sscanf(rest, "%31s %i", name, &steps) != 2 || (cc = encoder(name, &qlink)) < 0) {
+            refuse(USAGE);
             return;
+        }
         /* One detent a message. A Q-Link is touched for as long as it is
          * turned, as a real one cannot be turned without. */
-        if (qlink >= 0) send3(PANEL_PORT, 0x90, qlink_touch(qlink), 0x7F);
+        int down = qlink >= 0 ? send3(PANEL_PORT, 0x90, qlink_touch(qlink), 0x7F) : NOBODY;
         for (int i = 0; i < abs(steps); i++) {
             send3(PANEL_PORT, 0xB0, cc, steps > 0 ? 1 : 0x7F);
             usleep(5000);
         }
-        if (qlink >= 0) send3(PANEL_PORT, 0x90, qlink_touch(qlink), 0);
+        if (qlink >= 0) let_go(down, 0x90, qlink_touch(qlink));
     } else if (strcmp(cmd, "touch") == 0) {
         int ms = 500, qlink;
-        if (sscanf(rest, "%31s %i", name, &ms) < 1 || encoder(name, &qlink) < 0) return;
+        if (sscanf(rest, "%31s %i", name, &ms) < 1 || encoder(name, &qlink) < 0) {
+            refuse(USAGE);
+            return;
+        }
         if (qlink < 0) {
             LOG("the dial has no touch sensor");
+            refuse("no touch sensor");
             return;
         }
         tap(0, qlink_touch(qlink), 0x7F, ms);
@@ -1080,11 +1137,16 @@ static void command(char *line) {
         int value, which;
         if (!product->uart) {
             LOG("set is for MPC Sample's knobs; this panel's turn");
+            refuse("no such knob");
             return;
         }
-        if (sscanf(rest, "%31s %i", name, &value) != 2 || (which = pot(name)) < 0) return;
+        if (sscanf(rest, "%31s %i", name, &value) != 2 || (which = pot(name)) < 0) {
+            refuse(USAGE);
+            return;
+        }
         if (value < 0 || value > 127) {
             LOG("usage: set <k1|k2|k3|volume|fader> <0-127>");
+            refuse(USAGE);
             return;
         }
         pots[which] = (unsigned char)value;
@@ -1097,20 +1159,26 @@ static void command(char *line) {
         LOG("%s buttons:%s", product->code, *names ? names : " none named, use press");
     } else if (strcmp(cmd, "press") == 0) {
         int ch, note, ms = 80;
-        if (sscanf(rest, "%i %i %i", &ch, &note, &ms) < 2) return;
+        if (sscanf(rest, "%i %i %i", &ch, &note, &ms) < 2) {
+            refuse(USAGE);
+            return;
+        }
         tap(ch & 15, note, 0x7F, ms);
     } else if (strcmp(cmd, "on") == 0) {
         int ch, note, vel = 0x7F;
         if (sscanf(rest, "%i %i %i", &ch, &note, &vel) >= 2)
             send3(PANEL_PORT, 0x90 | (ch & 15), note, vel);
+        else refuse(USAGE);
     } else if (strcmp(cmd, "off") == 0) {
         int ch, note;
         if (sscanf(rest, "%i %i", &ch, &note) == 2)
             send3(PANEL_PORT, 0x80 | (ch & 15), note, 0);
+        else refuse(USAGE);
     } else if (strcmp(cmd, "cc") == 0) {
         int ch, cc, val;
         if (sscanf(rest, "%i %i %i", &ch, &cc, &val) == 3)
             send3(PANEL_PORT, 0xB0 | (ch & 15), cc, val);
+        else refuse(USAGE);
     } else if (strcmp(cmd, "sysex") == 0) {
         unsigned char buf[512];
         size_t len = 0;
@@ -1118,7 +1186,9 @@ static void command(char *line) {
              tok = strtok(NULL, " \t\r"))
             buf[len++] = (unsigned char)strtol(tok, NULL, 16);
         if (len) send_bytes(PANEL_PORT, buf, len);
+        else refuse(USAGE);
     } else {
         LOG("unknown command: %s", cmd);
+        refuse("unknown command");
     }
 }

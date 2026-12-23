@@ -8,6 +8,8 @@
 use crate::error::{Error, Result};
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+use std::os::fd::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -23,6 +25,36 @@ pub struct Qmp {
     lost: bool,
     pub greeting: Value,
     pub events: Vec<Value>,
+}
+
+/// The process behind the other end of a unix socket.
+#[cfg(target_os = "linux")]
+fn peer_of(s: &UnixStream) -> Option<i32> {
+    // SAFETY: a ucred is plain numbers, and its length is passed along.
+    unsafe {
+        let mut c: libc::ucred = std::mem::zeroed();
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let p = (&mut c as *mut libc::ucred).cast();
+        (libc::getsockopt(s.as_raw_fd(), libc::SOL_SOCKET, libc::SO_PEERCRED, p, &mut len) == 0 && c.pid > 0)
+            .then_some(c.pid)
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn peer_of(s: &UnixStream) -> Option<i32> {
+    // SAFETY: a pid_t, and its length is passed along.
+    unsafe {
+        let mut pid: libc::pid_t = 0;
+        let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+        let p = (&mut pid as *mut libc::pid_t).cast();
+        (libc::getsockopt(s.as_raw_fd(), libc::SOL_LOCAL, libc::LOCAL_PEERPID, p, &mut len) == 0 && pid > 0)
+            .then_some(pid)
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peer_of(_: &UnixStream) -> Option<i32> {
+    None
 }
 
 fn transport(msg: impl Into<String>) -> Error {
@@ -89,6 +121,12 @@ fn connect_by(path: &Path, deadline: Instant) -> Result<UnixStream> {
 }
 
 impl Qmp {
+    /// The process that serves this monitor, which is QEMU itself, whatever
+    /// started it.
+    pub fn peer(&self) -> Option<i32> {
+        peer_of(&self.writer)
+    }
+
     pub fn connect(path: &Path, timeout: Duration) -> Result<Qmp> {
         let stream = connect_by(path, Instant::now() + timeout)?;
         stream.set_read_timeout(Some(timeout)).ok();
@@ -109,6 +147,12 @@ impl Qmp {
         }
         q.execute("qmp_capabilities", None)?;
         Ok(q)
+    }
+
+    /// Whether an earlier command went unanswered, after which this connection
+    /// runs no more of them.
+    pub fn is_lost(&self) -> bool {
+        self.lost
     }
 
     /// How long later commands may take.

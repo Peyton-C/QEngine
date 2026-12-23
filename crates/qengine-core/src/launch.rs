@@ -20,6 +20,7 @@
 use crate::envfile::EnvFile;
 use crate::ext4;
 use crate::host::Host;
+use crate::network::{self, Mode as NetworkMode, Network};
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -79,7 +80,10 @@ pub const LAUNCH_KEYS: &[&str] = &[
     "DISPLAY_MODE",
     "ENGINE_VNC_PORT",
     "GPU_MAX_OUTPUTS",
+    "GUEST_NETWORK",
     "HOSTFWD",
+    "HOST_SERVICES",
+    "HOST_SERVICE_HELPER",
     "INITRD_IMG",
     "KERNEL_EXTRA_ARGS",
     "KERNEL_IMG",
@@ -112,7 +116,10 @@ pub const LAUNCH_KEYS: &[&str] = &[
 /// sourced after the environment is inherited, so its value would win.
 pub const SESSION_KEYS: &[&str] = &[
     "DIAG_LOG",
+    "GUEST_NETWORK",
     "HOSTFWD",
+    "HOST_SERVICES",
+    "HOST_SERVICE_HELPER",
     "LAYER_DIR",
     "LISTEN_ADDR",
     "LOADVM",
@@ -400,6 +407,9 @@ pub struct LaunchPlan {
     pub root_uuid: Option<String>,
     pub forwards: Vec<Forward>,
     pub listeners: Vec<Listener>,
+    /// What the guest may reach. Of a value the launcher refuses nothing is
+    /// here, only a problem.
+    pub network: Network,
     pub audio: AudioPlan,
     pub serial: Sourced<String>,
     pub snapshot: bool,
@@ -1230,9 +1240,49 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     };
 
     // Network.
+    let mut network = Network::default();
+    let guest_network = raw("GUEST_NETWORK");
+    match guest_network.as_str() {
+        "" => {}
+        "isolated" => network.mode = NetworkMode::Isolated,
+        other => problems.push(note(
+            "invalid_guest_network",
+            format!("GUEST_NETWORK must be isolated or unset, got '{other}'"),
+        )),
+    }
+    let mut guestfwd = String::new();
+    match network::parse_env_services(&raw("HOST_SERVICES")) {
+        Ok(services) => {
+            let helper = raw("HOST_SERVICE_HELPER");
+            if !services.is_empty() && !network::helper_path_ok(&helper) {
+                problems.push(note(
+                    "invalid_host_service",
+                    format!(
+                        "HOST_SERVICES needs HOST_SERVICE_HELPER, an absolute path of letters, digits, '/', '.', '_' and '-', got '{helper}'"
+                    ),
+                ));
+            }
+            for s in &services {
+                guestfwd.push_str(&format!(
+                    ",guestfwd=tcp:{}-cmd:{helper} {} {} {}",
+                    s.guest,
+                    network::HELPER_COMMAND,
+                    s.host_address,
+                    s.host_port
+                ));
+            }
+            network.host_services = services;
+        }
+        Err(message) => problems.push(note("invalid_host_service", message)),
+    }
+    let isolated = network.mode == NetworkMode::Isolated;
     let mut forwards = Vec::new();
     let mut listeners = Vec::new();
-    let mut netdev = format!("user,id=net0,hostfwd=tcp:{listen}:{}-:22", ssh_port.value);
+    let mut netdev = format!(
+        "user,id=net0{},hostfwd=tcp:{listen}:{}-:22",
+        if isolated { network::RESTRICT } else { "" },
+        ssh_port.value
+    );
     match port(&ssh_port.value) {
         Some(p) => forwards.push(Forward {
             id: "ssh".into(),
@@ -1252,7 +1302,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     if let Some(evp) = &engine_vnc {
         match port(&evp.value) {
             Some(p) => {
-                netdev.push_str(&format!(",hostfwd=tcp:127.0.0.1:{p}-:5900"));
+                netdev.push_str(&format!(",hostfwd=tcp:127.0.0.1:{}-:5900", evp.value));
                 forwards.push(Forward {
                     id: "engine-vnc".into(),
                     protocol: "tcp".into(),
@@ -1275,6 +1325,10 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     if let Some(h) = input("HOSTFWD") {
         for (i, entry) in h.value.split_ascii_whitespace().enumerate() {
             match parse_hostfwd(entry) {
+                Some(f) if isolated && f.protocol == "udp" => problems.push(note(
+                    "udp_forward_isolated",
+                    format!("HOSTFWD entry '{entry}' is udp, which an isolated guest cannot answer"),
+                )),
                 Some(mut f) => {
                     netdev.push_str(&format!(",hostfwd={entry}"));
                     f.id = format!("fwd{}", i + 1);
@@ -1287,6 +1341,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
             }
         }
     }
+    netdev.push_str(&guestfwd);
     for f in &forwards {
         let kind = match f.id.as_str() {
             "ssh" => "ssh",
@@ -1696,6 +1751,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         root_uuid,
         forwards,
         listeners,
+        network,
         audio,
         serial,
         snapshot,

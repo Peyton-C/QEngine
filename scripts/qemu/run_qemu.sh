@@ -32,6 +32,12 @@
 #                  ROOTFS_IMG still names the raw one, whose root UUID is read
 #   LOADVM         tag of the VM state in those overlays to resume, for -loadvm
 #   START_PAUSED=1 leave the CPUs stopped until a monitor says cont
+#   GUEST_NETWORK  `isolated` leaves the guest only the forwards into it and
+#                  HOST_SERVICES. Unset is QEMU's user network, which reaches
+#                  whatever the host does
+#   HOST_SERVICES  services of the host the guest may connect to at 10.0.2.100,
+#                  space separated as GUEST_PORT:IPV4:PORT. Each connection runs
+#   HOST_SERVICE_HELPER  as `HELPER __host-service IPV4 PORT`, a qengine
 #   DIAG_LOG       file QEMU appends whatever the guest writes to the virtio-serial
 #                  port org.qengine.diag. It needs no network, so a guest log sent
 #                  there survives the shutdown that takes the network down first
@@ -269,15 +275,79 @@ if [ -n "${SD_IMG:-}" ]; then
     SD_ARGS="-drive $(_drive sd sd "$SD_IMG") -device virtio-blk-device,drive=sd"
 fi
 
+# GUEST_NETWORK and HOST_SERVICES as pieces of the netdev option. What reaches it
+# is digits, dots and a plain path, so nothing else can ride in. In a function for
+# the sake of its locale: under en_US.UTF-8 [0-9] takes other scripts' digits too.
+#
+# ipv6=off belongs to restrict=on: libslirp 4.9.1 looks for a guestfwd by the IPv4
+# member of an address even when the address is IPv6, so with one a guest that
+# connects to fec0:0:a00:264::5 gets out to any IPv6 address on that port.
+NET_RESTRICT=""
+NET_SERVICES=""
+_guest_network() {
+    local LC_ALL=C
+    local _octet='(0|[1-9][0-9]{0,2})' _port='([1-9][0-9]{0,4})' _seen=" " _svc _part
+    case "${GUEST_NETWORK:-}" in
+        '') ;;
+        isolated) NET_RESTRICT=",restrict=on,ipv6=off" ;;
+        *) echo "ERROR: GUEST_NETWORK must be isolated or unset, got '$GUEST_NETWORK'." >&2; exit 1 ;;
+    esac
+    # Before the list is split, so that a space is all that splits it and no
+    # entry is taken for a file name pattern.
+    case "${HOST_SERVICES:-}" in
+        *[!0-9.:\ ]*) echo "ERROR: HOST_SERVICES must be GUEST_PORT:IPV4:PORT entries, got '$HOST_SERVICES'." >&2; exit 1 ;;
+    esac
+    for _svc in ${HOST_SERVICES:-}; do
+        if ! [[ "$_svc" =~ ^$_port:$_octet\.$_octet\.$_octet\.$_octet:$_port$ ]]; then
+            echo "ERROR: HOST_SERVICES entry '$_svc' is not GUEST_PORT:IPV4:PORT." >&2
+            exit 1
+        fi
+        for _part in "${BASH_REMATCH[@]:2:4}"; do
+            [ "$_part" -le 255 ] || {
+                echo "ERROR: HOST_SERVICES entry '$_svc' has no IPv4 address." >&2; exit 1; }
+        done
+        if [ "${BASH_REMATCH[1]}" -gt 65535 ] || [ "${BASH_REMATCH[6]}" -gt 65535 ]; then
+            echo "ERROR: HOST_SERVICES entry '$_svc' has a port above 65535." >&2
+            exit 1
+        fi
+        case "$_seen" in
+            *" ${BASH_REMATCH[1]} "*)
+                echo "ERROR: HOST_SERVICES gives guest port ${BASH_REMATCH[1]} twice." >&2; exit 1 ;;
+        esac
+        _seen="$_seen${BASH_REMATCH[1]} "
+        _part="${_svc#*:}"
+        NET_SERVICES="$NET_SERVICES,guestfwd=tcp:10.0.2.100:${_svc%%:*}-cmd:${HOST_SERVICE_HELPER:-} __host-service ${_part%:*} ${_part#*:}"
+    done
+    # libslirp splits the command as a shell would, and QEMU the option at commas.
+    if [ -n "$NET_SERVICES" ] && ! [[ "${HOST_SERVICE_HELPER:-}" =~ ^/[A-Za-z0-9/._-]+$ ]]; then
+        echo "ERROR: HOST_SERVICES needs HOST_SERVICE_HELPER, an absolute path of letters, digits, '/', '.', '_' and '-', got '${HOST_SERVICE_HELPER:-}'." >&2
+        exit 1
+    fi
+}
+if [ -n "${GUEST_NETWORK:-}${HOST_SERVICES:-}" ]; then
+    _guest_network
+fi
+if [ -n "$NET_SERVICES" ]; then
+    # A helper with a half-closed connection does not notice QEMU's death by its
+    # sockets, so it watches this process, which exec below makes QEMU.
+    export QENGINE_QEMU_PID=$$
+fi
+
+# It goes into the same option as what is checked above.
+_tcp_port() {
+    local LC_ALL=C
+    case "$1" in *[!0-9]*|'') return 1 ;; esac
+    [ "$1" -ge 1 ] 2>/dev/null && [ "$1" -le 65535 ]
+}
+_tcp_port "$SSH_PORT" || {
+    echo "ERROR: SSH_PORT must be a TCP port between 1 and 65535, got '$SSH_PORT'." >&2; exit 1; }
+
 # Qt VNC in the legacy firmware is separate from QEMU's console framebuffer.
 # Use the same NIC and per-instance port allocation as SSH, bound to localhost.
-NETDEV="user,id=net0,hostfwd=tcp:${LISTEN_ADDR}:${SSH_PORT}-:22"
+NETDEV="user,id=net0$NET_RESTRICT,hostfwd=tcp:${LISTEN_ADDR}:${SSH_PORT}-:22"
 if [ -n "${ENGINE_VNC_PORT:-}" ]; then
-    case "$ENGINE_VNC_PORT" in
-        *[!0-9]*|'') echo "ERROR: ENGINE_VNC_PORT must be a TCP port." >&2; exit 1 ;;
-    esac
-    [ "$ENGINE_VNC_PORT" -ge 1 ] && [ "$ENGINE_VNC_PORT" -le 65535 ] || {
-        echo "ERROR: ENGINE_VNC_PORT must be between 1 and 65535." >&2; exit 1; }
+    _tcp_port "$ENGINE_VNC_PORT" || {
+        echo "ERROR: ENGINE_VNC_PORT must be a TCP port between 1 and 65535, got '$ENGINE_VNC_PORT'." >&2; exit 1; }
     NETDEV="$NETDEV,hostfwd=tcp:127.0.0.1:${ENGINE_VNC_PORT}-:5900"
 fi
 # Further forwards, checked to the shape QEMU's hostfwd takes so nothing else can
@@ -287,8 +357,13 @@ for _fwd in ${HOSTFWD:-}; do
         echo "ERROR: HOSTFWD entry '$_fwd' is not proto:addr:port-addr:port." >&2
         exit 1
     fi
+    # restrict drops every UDP packet the guest sends, so nothing would answer.
+    case "$NET_RESTRICT:$_fwd" in
+        ,*:udp:*) echo "ERROR: HOSTFWD entry '$_fwd' is udp, which GUEST_NETWORK=isolated cannot carry." >&2; exit 1 ;;
+    esac
     NETDEV="$NETDEV,hostfwd=$_fwd"
 done
+NETDEV="$NETDEV$NET_SERVICES"
 
 # Engine plays on the card itself, MPC, MPC Sample and VX5 through alsashim's copy of what
 # they play on snd-dummy (build_mpc_rootfs.sh). The other families have no use for one yet.

@@ -18,9 +18,11 @@ use serde_json::json;
 use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// An RGB image, 8 bits a channel.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Image {
     pub width: usize,
     pub height: usize,
@@ -199,30 +201,6 @@ fn check_size(w: usize, h: usize, what: &str) -> Result<()> {
     Ok(())
 }
 
-/// Exactly n bytes, by the deadline however the peer paces them.
-fn read_exact(s: &mut TcpStream, n: usize, deadline: Instant) -> Result<Vec<u8>> {
-    let mut b = vec![0u8; n];
-    let mut got = 0;
-    while got < n {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            return Err(Error::timeout(
-                "screenshot_timeout",
-                "VNC did not send a whole frame in time",
-            ));
-        }
-        s.set_read_timeout(Some(left)).ok();
-        match s.read(&mut b[got..]) {
-            Ok(0) => return Err(rfb_err("VNC closed the connection")),
-            Ok(k) => got += k,
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(rfb_err(format!("reading VNC: {e}"))),
-        }
-    }
-    Ok(b)
-}
-
 fn u16_at(b: &[u8], i: usize) -> usize {
     u16::from_be_bytes([b[i], b[i + 1]]) as usize
 }
@@ -231,167 +209,392 @@ fn u32_at(b: &[u8], i: usize) -> u32 {
     u32::from_be_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]])
 }
 
-/// One full frame from an RFB server with no authentication, as QEMU's VNC
-/// server on a session's loopback port is. Raw encoding only, 32-bit pixels.
-pub fn rfb_frame(addr: &str, deadline: Instant) -> Result<Image> {
-    let left = || {
-        deadline
+/// A connected client of an RFB server with no authentication, as QEMU's VNC
+/// server on a session's loopback port is, and Legacy Engine's behind
+/// vnctouchbridge. Raw encoding only, 32-bit pixels.
+pub struct Rfb {
+    s: TcpStream,
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+    covered: Vec<bool>,
+    /// Pixels not sent yet since the last whole frame was asked for.
+    remaining: usize,
+    /// An increment has been asked for and not answered.
+    asked: bool,
+    /// Looked at while waiting for the server.
+    cancel: Option<&'static AtomicBool>,
+    /// It has had no whole frame yet, nor the cursor that comes with one.
+    fresh: bool,
+}
+
+impl Rfb {
+    pub fn connect(addr: &str, deadline: Instant) -> Result<Rfb> {
+        let left = deadline
             .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(100))
-    };
-    let sock: std::net::SocketAddr = addr.parse().map_err(|_| rfb_err(format!("bad VNC address {addr}")))?;
-    let mut s = TcpStream::connect_timeout(&sock, left()).map_err(|e| rfb_err(format!("VNC at {addr}: {e}")))?;
-    let w = |s: &mut TcpStream, b: &[u8]| s.write_all(b).map_err(|e| rfb_err(format!("writing VNC: {e}")));
-    let version = read_exact(&mut s, 12, deadline)?;
-    if !version.starts_with(b"RFB ") {
-        return Err(rfb_err("not an RFB server"));
+            .max(Duration::from_millis(100));
+        let sock: std::net::SocketAddr = addr.parse().map_err(|_| rfb_err(format!("bad VNC address {addr}")))?;
+        let s = TcpStream::connect_timeout(&sock, left).map_err(|e| rfb_err(format!("VNC at {addr}: {e}")))?;
+        s.set_nodelay(true).ok();
+        s.set_write_timeout(Some(Duration::from_secs(5))).ok();
+        let mut c = Rfb {
+            s,
+            width: 0,
+            height: 0,
+            rgb: Vec::new(),
+            covered: Vec::new(),
+            remaining: 0,
+            asked: false,
+            cancel: None,
+            fresh: true,
+        };
+        c.handshake(deadline)?;
+        Ok(c)
     }
-    let minor: u32 = String::from_utf8_lossy(&version[8..11]).parse().unwrap_or(3);
-    if minor >= 7 {
-        w(&mut s, b"RFB 003.008\n")?;
-        let n = read_exact(&mut s, 1, deadline)?[0] as usize;
-        if n == 0 {
-            let len = u32_at(&read_exact(&mut s, 4, deadline)?, 0) as usize;
-            let why = read_exact(&mut s, len.min(4096), deadline)?;
-            return Err(rfb_err(format!("VNC refused: {}", String::from_utf8_lossy(&why))));
+
+    /// Give up as soon as this is set. Not before the first whole frame: see
+    /// SetEncodings in `handshake` for what Legacy Engine does otherwise.
+    pub fn cancel_on(&mut self, flag: Option<&'static AtomicBool>) {
+        self.cancel = flag;
+    }
+
+    pub fn size(&self) -> (usize, usize) {
+        (self.width, self.height)
+    }
+
+    fn write(&mut self, b: &[u8]) -> Result<()> {
+        self.s.write_all(b).map_err(|e| rfb_err(format!("writing VNC: {e}")))
+    }
+
+    /// Exactly n bytes, by the deadline however the peer paces them.
+    fn read(&mut self, n: usize, deadline: Instant) -> Result<Vec<u8>> {
+        let mut b = vec![0u8; n];
+        let mut got = 0;
+        while got < n {
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(Error::timeout(
+                    "screenshot_timeout",
+                    "VNC did not send a whole frame in time",
+                ));
+            }
+            if self.cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(Error::new(
+                    Status::Cancelled,
+                    "cancelled",
+                    "interrupted while reading VNC",
+                ));
+            }
+            let step = if self.cancel.is_some() {
+                left.min(Duration::from_millis(50))
+            } else {
+                left
+            };
+            self.s.set_read_timeout(Some(step)).ok();
+            match self.s.read(&mut b[got..]) {
+                Ok(0) => return Err(rfb_err("VNC closed the connection")),
+                Ok(k) => got += k,
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(rfb_err(format!("reading VNC: {e}"))),
+            }
         }
-        let types = read_exact(&mut s, n, deadline)?;
-        if !types.contains(&1) {
-            return Err(Error::unsupported(
-                "vnc_auth_required",
-                format!("the VNC server wants authentication ({types:?})"),
-            ));
+        Ok(b)
+    }
+
+    fn handshake(&mut self, deadline: Instant) -> Result<()> {
+        let version = self.read(12, deadline)?;
+        // From here on the server has taken this client.
+        let deadline = self.grace(deadline);
+        if !version.starts_with(b"RFB ") {
+            return Err(rfb_err("not an RFB server"));
         }
-        w(&mut s, &[1])?;
-        if u32_at(&read_exact(&mut s, 4, deadline)?, 0) != 0 {
-            return Err(rfb_err("VNC security handshake failed"));
+        let minor: u32 = String::from_utf8_lossy(&version[8..11]).parse().unwrap_or(3);
+        if minor >= 7 {
+            self.write(b"RFB 003.008\n")?;
+            let n = self.read(1, deadline)?[0] as usize;
+            if n == 0 {
+                let len = u32_at(&self.read(4, deadline)?, 0) as usize;
+                let why = self.read(len.min(4096), deadline)?;
+                return Err(rfb_err(format!("VNC refused: {}", String::from_utf8_lossy(&why))));
+            }
+            let types = self.read(n, deadline)?;
+            if !types.contains(&1) {
+                return Err(Error::unsupported(
+                    "vnc_auth_required",
+                    format!("the VNC server wants authentication ({types:?})"),
+                ));
+            }
+            self.write(&[1])?;
+            if u32_at(&self.read(4, deadline)?, 0) != 0 {
+                return Err(rfb_err("VNC security handshake failed"));
+            }
+        } else {
+            self.write(b"RFB 003.003\n")?;
+            if u32_at(&self.read(4, deadline)?, 0) != 1 {
+                return Err(Error::unsupported(
+                    "vnc_auth_required",
+                    "the VNC server wants authentication",
+                ));
+            }
         }
-    } else {
-        w(&mut s, b"RFB 003.003\n")?;
-        if u32_at(&read_exact(&mut s, 4, deadline)?, 0) != 1 {
-            return Err(Error::unsupported(
-                "vnc_auth_required",
-                "the VNC server wants authentication",
-            ));
+        self.write(&[1])?;
+        let init = self.read(24, deadline)?;
+        let (width, height) = (u16_at(&init, 0), u16_at(&init, 2));
+        let name_len = u32_at(&init, 20) as usize;
+        if name_len > 1 << 16 {
+            return Err(rfb_err("VNC sent a desktop name over 64 KB"));
+        }
+        self.read(name_len, deadline)?;
+        self.resize(width, height)?;
+        // 32 bits a pixel, little-endian, red at 16, green at 8, blue at 0. Always
+        // sent: Legacy Engine's Qt VNC server (Qt 5.9 and 5.12) segfaults on the
+        // first frame after a cold boot for a client that keeps the format it
+        // announces, as vncdo does when it can decode that format.
+        self.write(&[0u8, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])?;
+        // Raw, DesktopSize (-223) and Cursor (-239). The cursor is asked for and
+        // thrown away because Legacy Engine's Qt VNC server segfaults when a
+        // client that did not take it disconnects: Prime 4 1.4.1 exited 139 on the
+        // first screenshot without it, and its unit does not restart Engine.
+        self.write(&[2, 0, 0, 3, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x21, 0xff, 0xff, 0xff, 0x11])
+    }
+
+    /// Legacy Engine's server is not left before the first whole frame, also
+    /// when time runs out meanwhile: see SetEncodings above.
+    fn grace(&self, deadline: Instant) -> Instant {
+        if self.fresh {
+            deadline.max(Instant::now() + Duration::from_secs(10))
+        } else {
+            deadline
         }
     }
-    w(&mut s, &[1])?;
-    let init = read_exact(&mut s, 24, deadline)?;
-    let (mut width, mut height) = (u16_at(&init, 0), u16_at(&init, 2));
-    let name_len = u32_at(&init, 20) as usize;
-    if name_len > 1 << 16 {
-        return Err(rfb_err("VNC sent a desktop name over 64 KB"));
+
+    fn resize(&mut self, width: usize, height: usize) -> Result<()> {
+        check_size(width, height, "the VNC framebuffer")?;
+        self.width = width;
+        self.height = height;
+        self.rgb = vec![0u8; width * height * 3];
+        self.stale();
+        Ok(())
     }
-    read_exact(&mut s, name_len, deadline)?;
-    check_size(width, height, "the VNC framebuffer")?;
-    // 32 bits a pixel, little-endian, red at 16, green at 8, blue at 0. Always
-    // sent: Legacy Engine's Qt VNC server (Qt 5.9 and 5.12) segfaults on the
-    // first frame after a cold boot for a client that keeps the format it
-    // announces, as vncdo does when it can decode that format.
-    let mut pf = vec![0u8, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0];
-    w(&mut s, &pf)?;
-    pf.clear();
-    // Raw, DesktopSize (-223) and Cursor (-239). The cursor is asked for and
-    // thrown away because Legacy Engine's Qt VNC server segfaults when a
-    // client that did not take it disconnects: Prime 4 1.4.1 exited 139 on the
-    // first screenshot without it, and its unit does not restart Engine.
-    w(
-        &mut s,
-        &[2, 0, 0, 3, 0, 0, 0, 0, 0xff, 0xff, 0xff, 0x21, 0xff, 0xff, 0xff, 0x11],
-    )?;
-    let request = |s: &mut TcpStream, wd: usize, ht: usize| {
-        let mut m = vec![3u8, 0, 0, 0, 0, 0];
-        m.extend_from_slice(&(wd as u16).to_be_bytes());
-        m.extend_from_slice(&(ht as u16).to_be_bytes());
-        s.write_all(&m).map_err(|e| rfb_err(format!("writing VNC: {e}")))
-    };
-    request(&mut s, width, height)?;
-    let mut rgb = vec![0u8; width * height * 3];
-    let mut covered = vec![false; width * height];
-    let mut remaining = width * height;
-    while remaining > 0 {
-        if Instant::now() >= deadline {
-            return Err(Error::timeout(
-                "screenshot_timeout",
-                "VNC did not send a whole frame in time",
-            ));
+
+    /// Nothing sent so far counts towards the next whole frame.
+    fn stale(&mut self) {
+        self.remaining = self.width * self.height;
+        self.covered = vec![false; self.remaining];
+    }
+
+    fn request(&mut self, incremental: bool) -> Result<()> {
+        let mut m = vec![3u8, u8::from(incremental), 0, 0, 0, 0];
+        m.extend_from_slice(&(self.width as u16).to_be_bytes());
+        m.extend_from_slice(&(self.height as u16).to_be_bytes());
+        self.write(&m)
+    }
+
+    fn image(&self) -> Image {
+        Image {
+            width: self.width,
+            height: self.height,
+            rgb: self.rgb.clone(),
         }
-        let kind = read_exact(&mut s, 1, deadline)?[0];
-        match kind {
-            0 => {
-                let h = read_exact(&mut s, 3, deadline)?;
-                let rects = u16_at(&h, 1);
-                for _ in 0..rects {
-                    let r = read_exact(&mut s, 12, deadline)?;
-                    let (x, y, rw, rh) = (u16_at(&r, 0), u16_at(&r, 2), u16_at(&r, 4), u16_at(&r, 6));
-                    let enc = u32_at(&r, 8) as i32;
-                    match enc {
-                        0 => {
-                            if x + rw > width || y + rh > height {
-                                return Err(rfb_err(format!(
-                                    "VNC sent a {rw}x{rh} rectangle at {x},{y}, outside the {width}x{height} frame"
-                                )));
-                            }
-                            let px = read_exact(&mut s, rw * rh * 4, deadline)?;
-                            for row in 0..rh {
-                                for col in 0..rw {
-                                    let (fx, fy) = (x + col, y + row);
-                                    if fx >= width || fy >= height {
-                                        continue;
-                                    }
-                                    let src = (row * rw + col) * 4;
-                                    let dst = fy * width + fx;
-                                    rgb[dst * 3] = px[src + 2];
-                                    rgb[dst * 3 + 1] = px[src + 1];
-                                    rgb[dst * 3 + 2] = px[src];
-                                    if !covered[dst] {
-                                        covered[dst] = true;
-                                        remaining -= 1;
-                                    }
-                                }
-                            }
-                        }
-                        -239 => {
-                            // Pixels at 4 bytes, then a 1-bit mask a row.
-                            let len = rw * rh * 4 + rw.div_ceil(8) * rh;
-                            if len > 1 << 22 {
-                                return Err(rfb_err("VNC sent a cursor over 4 MB"));
-                            }
-                            read_exact(&mut s, len, deadline)?;
-                        }
-                        -223 => {
-                            check_size(rw, rh, "the VNC framebuffer")?;
-                            width = rw;
-                            height = rh;
-                            rgb = vec![0u8; width * height * 3];
-                            covered = vec![false; width * height];
-                            remaining = width * height;
-                            request(&mut s, width, height)?;
-                        }
-                        other => return Err(rfb_err(format!("VNC sent encoding {other}, which was not asked for"))),
-                    }
-                }
-                if remaining > 0 {
-                    request(&mut s, width, height)?;
+    }
+
+    /// A whole frame, sent after this asked for one.
+    pub fn full(&mut self, deadline: Instant) -> Result<Image> {
+        let deadline = self.grace(deadline);
+        self.stale();
+        self.request(false)?;
+        while self.remaining > 0 {
+            if Instant::now() >= deadline {
+                return Err(Error::timeout(
+                    "screenshot_timeout",
+                    "VNC did not send a whole frame in time",
+                ));
+            }
+            if self.message(deadline)? && self.remaining > 0 {
+                self.request(false)?;
+            }
+        }
+        // One answer serves every request the server had by then.
+        self.asked = false;
+        self.fresh = false;
+        Ok(self.image())
+    }
+
+    /// The frame as it is now, from what changed since the last look. A server
+    /// with nothing to say says nothing, so what comes back after `wait` is
+    /// what it was, whether the screen is still or the server hangs.
+    pub fn increment(&mut self, wait: Duration, deadline: Instant) -> Result<Image> {
+        if self.remaining > 0 {
+            return self.full(deadline);
+        }
+        // An answer to the last look's request may be here already and as old
+        // as that; the one after it is of now.
+        let old = self.asked;
+        for _ in 0..if old { 2 } else { 1 } {
+            if !self.asked {
+                self.request(true)?;
+                self.asked = true;
+            }
+            let until = Instant::now() + wait;
+            while self.asked && self.waiting(until) {
+                if self.message(deadline)? {
+                    self.asked = false;
                 }
             }
+            if self.asked {
+                break;
+            }
+        }
+        if self.remaining > 0 {
+            // The display changed size, and only a whole frame shows it.
+            return self.full(deadline);
+        }
+        Ok(self.image())
+    }
+
+    /// Whether the server sends something, or ends, before then.
+    fn waiting(&mut self, until: Instant) -> bool {
+        let left = until.saturating_duration_since(Instant::now());
+        self.s.set_read_timeout(Some(left.max(Duration::from_millis(1)))).ok();
+        !matches!(self.s.peek(&mut [0u8; 1]),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted))
+    }
+
+    /// The pointer at a pixel with button 1 up or down. The server has no
+    /// answer to it: `full` afterwards shows that it was read.
+    pub fn pointer(&mut self, x: u32, y: u32, down: bool) -> Result<()> {
+        let mut m = vec![5u8, u8::from(down)];
+        m.extend_from_slice(&(x as u16).to_be_bytes());
+        m.extend_from_slice(&(y as u16).to_be_bytes());
+        self.write(&m)
+    }
+
+    /// One message from the server. True for an update of the framebuffer.
+    fn message(&mut self, deadline: Instant) -> Result<bool> {
+        match self.read(1, deadline)?[0] {
+            0 => {
+                let h = self.read(3, deadline)?;
+                for _ in 0..u16_at(&h, 1) {
+                    self.rectangle(deadline)?;
+                }
+                return Ok(true);
+            }
             1 => {
-                let h = read_exact(&mut s, 5, deadline)?;
-                read_exact(&mut s, u16_at(&h, 3) * 6, deadline)?;
+                let h = self.read(5, deadline)?;
+                self.read(u16_at(&h, 3) * 6, deadline)?;
             }
             2 => {}
             3 => {
-                let h = read_exact(&mut s, 7, deadline)?;
+                let h = self.read(7, deadline)?;
                 let len = u32_at(&h, 3) as usize;
                 if len > 1 << 20 {
                     return Err(rfb_err("VNC sent clipboard text over 1 MB"));
                 }
-                read_exact(&mut s, len, deadline)?;
+                self.read(len, deadline)?;
             }
             other => return Err(rfb_err(format!("VNC sent message type {other}"))),
         }
+        Ok(false)
     }
-    Ok(Image { width, height, rgb })
+
+    fn rectangle(&mut self, deadline: Instant) -> Result<()> {
+        let r = self.read(12, deadline)?;
+        let (x, y, rw, rh) = (u16_at(&r, 0), u16_at(&r, 2), u16_at(&r, 4), u16_at(&r, 6));
+        let enc = u32_at(&r, 8) as i32;
+        let (width, height) = (self.width, self.height);
+        match enc {
+            0 => {
+                if x + rw > width || y + rh > height {
+                    return Err(rfb_err(format!(
+                        "VNC sent a {rw}x{rh} rectangle at {x},{y}, outside the {width}x{height} frame"
+                    )));
+                }
+                let px = self.read(rw * rh * 4, deadline)?;
+                for row in 0..rh {
+                    for col in 0..rw {
+                        let src = (row * rw + col) * 4;
+                        let dst = (y + row) * width + x + col;
+                        self.rgb[dst * 3] = px[src + 2];
+                        self.rgb[dst * 3 + 1] = px[src + 1];
+                        self.rgb[dst * 3 + 2] = px[src];
+                        if !self.covered[dst] {
+                            self.covered[dst] = true;
+                            self.remaining -= 1;
+                        }
+                    }
+                }
+            }
+            -239 => {
+                // Pixels at 4 bytes, then a 1-bit mask a row.
+                let len = rw * rh * 4 + rw.div_ceil(8) * rh;
+                if len > 1 << 22 {
+                    return Err(rfb_err("VNC sent a cursor over 4 MB"));
+                }
+                self.read(len, deadline)?;
+            }
+            -223 => self.resize(rw, rh)?,
+            other => return Err(rfb_err(format!("VNC sent encoding {other}, which was not asked for"))),
+        }
+        Ok(())
+    }
+}
+
+/// One full frame, from a client that connects for it alone.
+pub fn rfb_frame(addr: &str, deadline: Instant) -> Result<Image> {
+    Rfb::connect(addr, deadline)?.full(deadline)
+}
+
+/// How many outputs the session's GPU has.
+pub fn outputs(r: &Record) -> u64 {
+    r.launch["display"]["outputs"]["value"]
+        .as_u64()
+        .or_else(|| r.launch["display"]["outputs"]["value"].as_str()?.parse().ok())
+        .unwrap_or(1)
+}
+
+/// QEMU 10.0.12 aborts, taking the guest with it, when screendump names a head
+/// the GPU does not have, so it is checked here first.
+pub fn check_head(r: &Record, head: Option<u32>) -> Result<()> {
+    let outputs = outputs(r);
+    match head.filter(|h| u64::from(*h) >= outputs) {
+        Some(h) => Err(Error::invalid(
+            "invalid_head",
+            format!("head {h} does not exist; this session's GPU has {outputs} output(s), from 0"),
+        )),
+        None => Ok(()),
+    }
+}
+
+/// The same, and an error where there are several and the caller named none.
+pub fn named_head(r: &Record, head: Option<u32>) -> Result<()> {
+    let outputs = outputs(r);
+    if outputs > 1 && head.is_none() && !r.endpoints["engine_vnc"].is_string() {
+        return Err(Error::invalid(
+            "display_required",
+            format!("this session's GPU has {outputs} outputs; name one with --head, from 0"),
+        )
+        .with_details(json!({ "outputs": outputs })));
+    }
+    check_head(r, head)
+}
+
+/// QEMU's own copy of the display, by way of a file in `dir`.
+pub fn screendump(q: &mut Qmp, dir: &Path, head: Option<u32>) -> Result<Image> {
+    let tmp = dir.join(format!("screendump-{}.ppm", std::process::id()));
+    let mut args = json!({ "filename": tmp });
+    // QEMU takes a head only with the device it belongs to. The launcher names
+    // the GPU qengine-gpu whenever it has more than one output (JP22), and a
+    // single-output GPU has only head 0.
+    if let Some(h) = head.filter(|h| *h > 0) {
+        args["device"] = json!("qengine-gpu");
+        args["head"] = json!(h);
+    }
+    let data = q
+        .execute("screendump", Some(args))
+        .and_then(|_| std::fs::read(&tmp).map_err(|e| Error::io("reading", &tmp, e)));
+    let _ = std::fs::remove_file(&tmp);
+    parse_ppm(&data?)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -440,41 +643,18 @@ pub fn take(r: &Record, out: &Path, method: Method, head: Option<u32>, timeout: 
                     "Legacy Engine VNC serves one screen",
                 ));
             }
-            // The same client: it asks for raw pixels only, never the
-            // RichCursor or Cursor pseudo-encodings, which matters on Legacy
-            // Engine's Qt VNC server (see docs/engine/LEGACY.md).
+            // The same client, whose pixel format, encodings and whole frame
+            // are what Legacy Engine's Qt VNC server needs (see handshake).
             (rfb_frame(addr, deadline)?, "engine_vnc")
         }
         _ => {
-            let tmp = r.paths.tmp.join(format!("screendump-{}.ppm", std::process::id()));
             session::private_dir(&r.paths.tmp)?;
-            let mut args = json!({ "filename": tmp });
-            // QEMU 10.0.12 aborts, taking the guest with it, when screendump
-            // names a head the GPU does not have, so it is checked here first.
-            let outputs = r.launch["display"]["outputs"]["value"]
-                .as_u64()
-                .or_else(|| r.launch["display"]["outputs"]["value"].as_str()?.parse().ok())
-                .unwrap_or(1);
-            if let Some(h) = head.filter(|h| u64::from(*h) >= outputs) {
-                return Err(Error::invalid(
-                    "invalid_head",
-                    format!("head {h} does not exist; this session's GPU has {outputs} output(s), from 0"),
-                ));
-            }
-            // QEMU takes a head only with the device it belongs to. The
-            // launcher names the GPU qengine-gpu whenever it has more than one
-            // output (JP22), and a single-output GPU has only head 0.
-            if let Some(h) = head.filter(|h| *h > 0) {
-                args["device"] = json!("qengine-gpu");
-                args["head"] = json!(h);
-            }
+            check_head(r, head)?;
             let left = deadline
                 .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(200));
-            let res = Qmp::connect(&r.paths.qmp, left).and_then(|mut q| q.execute("screendump", Some(args)));
-            let data = res.and_then(|_| std::fs::read(&tmp).map_err(|e| Error::io("reading", &tmp, e)));
-            let _ = std::fs::remove_file(&tmp);
-            let data = data.map_err(|e| {
+            let img = Qmp::connect(&r.paths.qmp, left).and_then(|mut q| screendump(&mut q, &r.paths.tmp, head));
+            let img = img.map_err(|e| {
                 if e.status == Status::GuestFailure {
                     Error::unsupported(
                         "screendump_unavailable",
@@ -484,7 +664,7 @@ pub fn take(r: &Record, out: &Path, method: Method, head: Option<u32>, timeout: 
                     e
                 }
             })?;
-            (parse_ppm(&data)?, "qmp")
+            (img, "qmp")
         }
     };
     if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {

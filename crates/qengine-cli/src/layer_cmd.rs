@@ -1,5 +1,6 @@
 //! layer and snapshot: the CLI over qengine_core::store and ::snapshot.
 
+use crate::session_cmd::NetworkArgs;
 use crate::{Ctx, LaunchArgs, Outcome, caller_env};
 use clap::{Args, Subcommand};
 use qengine_core::host::RealHost;
@@ -71,6 +72,8 @@ pub struct SnapshotInspectArgs {
     pub snapshot: String,
     #[command(flatten)]
     pub launch: LaunchArgs,
+    #[command(flatten)]
+    pub network: NetworkArgs,
     /// Resolve as if from an environment without launcher overrides (MEM, ACCEL,
     /// QEMU_BIN and the rest), instead of this shell's.
     #[arg(long)]
@@ -118,7 +121,7 @@ pub fn layer(ctx: &Ctx, c: LayerCmd) -> Outcome {
 
 fn inspect(repo: &qengine_core::instance::Repo, a: &SnapshotInspectArgs) -> Result<Value> {
     let registry = Registry::load(Some(&repo.root))?;
-    let options = StartOptions {
+    let mut options = StartOptions {
         display: a.launch.display.clone(),
         gl: match (a.launch.gl, a.launch.no_gl) {
             (true, _) => Some(true),
@@ -127,6 +130,7 @@ fn inspect(repo: &qengine_core::instance::Repo, a: &SnapshotInspectArgs) -> Resu
         },
         ..Default::default()
     };
+    a.network.apply(&mut options);
     let env = caller_env(a.ignore_env);
     let v = session::snapshot_against(
         repo,

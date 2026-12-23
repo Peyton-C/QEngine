@@ -882,7 +882,7 @@ fn a_restore_replaces_no_layer_it_cannot_read() {
     let meta = store(&s, "layers").join("b/layer.json");
     let was: Value = serde_json::from_slice(&fs::read(&meta).unwrap()).unwrap();
     let mut later = was.clone();
-    later["schema_version"] = json!(2);
+    later["schema_version"] = json!(3);
     let mut silent = was.clone();
     silent.as_object_mut().unwrap().remove("state");
     for (text, want) in [
@@ -1475,4 +1475,374 @@ fn records_from_before_layers_are_read() {
         (&v["state"], &v["exit"]["after_stop"]),
         (&json!("exited"), &json!(true))
     );
+}
+
+// ---- the network ---------------------------------------------------------------
+
+fn netdev(r: &Value) -> String {
+    let pid = r["qemu"]["pid"].as_i64().unwrap() as i32;
+    let argv = qengine_core::process::argv(pid).unwrap();
+    argv[argv.iter().position(|a| a == "-netdev").unwrap() + 1].clone()
+}
+
+fn metadata(s: &S, what: &str, name: &str) -> Value {
+    let file = format!("{name}/{}.json", what.trim_end_matches('s'));
+    serde_json::from_slice(&fs::read(store(s, what).join(file)).unwrap()).unwrap()
+}
+
+fn said(r: &Value, what: &str) -> bool {
+    let events = r["events"].as_array().unwrap();
+    events.iter().any(|e| e["what"].as_str().unwrap().contains(what))
+}
+
+/// An isolated session with a service, what is written of it, and everything a
+/// restore may ask for in its place.
+#[test]
+fn a_restore_keeps_isolation_and_asks_for_services() {
+    let service = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let spec = format!("tcp:8080:127.0.0.1:{}", service.local_addr().unwrap().port());
+    let s = setup();
+    let isolated = ["--network", "isolated", "--host-service", &spec];
+    let r = started(&s, &[&["--layer", "a"], &isolated[..]].concat());
+    let n = &r["network"];
+    assert_eq!((&n["mode"], &n["inherited"]), (&json!("isolated"), &json!(false)));
+    assert_eq!(n["host_services"][0]["guest"], "10.0.2.100:8080");
+    assert_eq!(n["host_services"][0]["listening_at_start"], true);
+    let live = netdev(&r);
+    assert!(live.starts_with("user,id=net0,restrict=on,ipv6=off,"), "{live}");
+    let helper = PathBuf::from(r["paths"]["runtime"].as_str().unwrap()).join("host-service");
+    let command = format!(
+        ",guestfwd=tcp:10.0.2.100:8080-cmd:{} __host-service 127.0.0.1 ",
+        helper.display()
+    );
+    assert!(live.contains(&command), "{live}");
+    let copy = fs::read_link(&helper).unwrap();
+    assert!(copy.starts_with(r["paths"]["tmp"].as_str().unwrap()));
+
+    let (c, v) = s.q(&["snapshot", "create", &id(&r), "snap"]);
+    assert_eq!(c, 0, "{v}");
+    stop(&s, &id(&r));
+    assert!(!helper.exists() && !copy.exists());
+    // Neither may be read by a qengine that would give the guest a network.
+    let snap = metadata(&s, "snapshots", "snap");
+    assert_eq!(snap["schema_version"], 2);
+    assert_eq!(snap["origin"]["launched_with"]["network"]["mode"], "isolated");
+    let layer = metadata(&s, "layers", "a");
+    assert_eq!(
+        (&layer["schema_version"], &layer["network"]),
+        (&json!(2), &json!("isolated"))
+    );
+
+    // The host's port may be anybody's by now, so none is opened unasked.
+    let inspect = |args: &[&str]| s.q(&[&["snapshot", "inspect", "i", "snap"], args].concat()).1["result"].clone();
+    let (c, v) = start(&s, &["--from", "snap"]);
+    assert_eq!((c, code(&v)), (4, "host_service_required"), "{v}");
+    assert_eq!(v["error"]["details"]["guest_ports"], json!([8080]));
+    let v = inspect(&[]);
+    assert_eq!(v["usable"], false);
+    assert_eq!(v["problems"][0]["code"], "host_service_required", "{v}");
+    let (c, v) = start(&s, &["--from", "snap", "--host-service", "tcp:81:127.0.0.1:1"]);
+    assert_eq!((c, code(&v)), (4, "host_service_required"), "{v}");
+
+    for (args, mode, services, inherited) in [
+        (&["--no-host-service"][..], "isolated", 0, true),
+        (&["--host-service", "tcp:8080:127.0.0.1:1"], "isolated", 1, true),
+        (&["--network", "isolated", "--no-host-service"], "isolated", 0, false),
+        (&["--network", "default", "--no-host-service"], "default", 0, false),
+    ] {
+        let v = inspect(args);
+        assert_eq!(
+            (&v["usable"], &v["compared_with"]["network"]["mode"]),
+            (&json!(true), &json!(mode)),
+            "{v}"
+        );
+        let r = started(&s, &[&["--from", "snap"], args].concat());
+        let n = &r["network"];
+        assert_eq!((&n["mode"], &n["inherited"]), (&json!(mode), &json!(inherited)));
+        assert_eq!(n["host_services"].as_array().unwrap().len(), services);
+        assert_eq!(netdev(&r).contains("restrict=on"), mode == "isolated");
+        assert_eq!(netdev(&r).contains("guestfwd"), services > 0);
+        let changed = mode == "default";
+        assert_eq!(
+            r["restore"]["network_changed"],
+            if changed { json!("isolated") } else { Value::Null }
+        );
+        assert_eq!(said(&r, "in place of isolated"), changed);
+        // Its lease is the other network's, so the guest is made to ask again,
+        // and sees that only while it runs.
+        let events = fs::read_to_string(r["paths"]["events_log"].as_str().unwrap()).unwrap_or_default();
+        let links: Vec<(Value, Value)> = events
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .map(|e| if e["event"].is_null() { e["qmp"].clone() } else { e })
+            .filter(|e| e["event"] == "FAKE_LINK")
+            .map(|e| (e["data"]["up"].clone(), e["data"]["running"].clone()))
+            .collect();
+        let bounced = [(json!(false), json!(true)), (json!(true), json!(true))];
+        assert_eq!(links, if changed { &bounced[..] } else { &[] }, "{events}");
+        if services > 0 {
+            assert_eq!(n["host_services"][0]["listening_at_start"], false);
+        }
+        assert_eq!(r["input_release"], true);
+        stop(&s, &id(&r));
+    }
+}
+
+/// An older qengine that makes a snapshot of an isolated session writes nothing
+/// of its network.
+#[test]
+fn a_snapshot_by_an_older_qengine_is_still_isolated() {
+    let s = setup();
+    let r = started(&s, &["--layer", "a", "--network", "isolated"]);
+    let (c, v) = s.q(&["snapshot", "create", &id(&r), "snap"]);
+    assert_eq!(c, 0, "{v}");
+    stop(&s, &id(&r));
+    let mut m = metadata(&s, "snapshots", "snap");
+    m["schema_version"] = json!(1);
+    m["origin"]["launched_with"].as_object_mut().unwrap().remove("network");
+    let p = store(&s, "snapshots").join("snap/snapshot.json");
+    fs::write(&p, m.to_string()).unwrap();
+    let r = started(&s, &["--from", "snap"]);
+    assert_eq!(
+        (&r["network"]["mode"], &r["network"]["inherited"]),
+        (&json!("isolated"), &json!(true))
+    );
+    stop(&s, &id(&r));
+}
+
+/// A layer is opened with the mode it last had, and a snapshot from before the
+/// network was recorded has the default one.
+#[test]
+fn a_layer_keeps_its_mode_and_an_old_snapshot_has_none() {
+    let s = setup();
+    let on = |args: &[&str], mode: &str, inherited: bool| {
+        let r = started(&s, &[&["--layer", "a"], args].concat());
+        let n = &r["network"];
+        assert_eq!(
+            (&n["mode"], &n["inherited"]),
+            (&json!(mode), &json!(inherited)),
+            "{args:?}"
+        );
+        assert_eq!(netdev(&r).contains("restrict=on"), mode == "isolated");
+        let l = metadata(&s, "layers", "a");
+        let version = if mode == "isolated" { 2 } else { 1 };
+        assert_eq!((&l["network"], &l["schema_version"]), (&json!(mode), &json!(version)));
+        r
+    };
+    // Services are not kept, and one on the default network changes nothing
+    // about the layer.
+    let r = on(&["--host-service", "tcp:80:127.0.0.1:1"], "default", false);
+    let (c, v) = s.q(&["snapshot", "create", &id(&r), "served"]);
+    assert_eq!(c, 0, "{v}");
+    stop(&s, &id(&r));
+    assert_eq!(metadata(&s, "snapshots", "served")["schema_version"], 2);
+    let r = on(&[], "default", false);
+    assert!(!netdev(&r).contains("guestfwd"));
+    let (c, v) = s.q(&["snapshot", "create", &id(&r), "snap"]);
+    assert_eq!(c, 0, "{v}");
+    stop(&s, &id(&r));
+    // Taken down with its supervisor, it is isolated all the same.
+    let r = on(&["--network", "isolated"], "isolated", false);
+    assert!(said(&r, "network isolated, asked for in place of default"));
+    crash(&s, &r);
+    stop(&s, &id(&on(&[], "isolated", true)));
+    let r = on(&["--network", "default"], "default", false);
+    assert!(said(&r, "network default, asked for in place of isolated"));
+    stop(&s, &id(&r));
+    stop(&s, &id(&on(&[], "default", false)));
+
+    // As step 6b wrote it.
+    let path = store(&s, "snapshots").join("snap/snapshot.json");
+    let mut v = metadata(&s, "snapshots", "snap");
+    assert_eq!(v["schema_version"], 1);
+    let with = v["origin"]["launched_with"].as_object_mut().unwrap();
+    assert_eq!(with.remove("network").unwrap()["mode"], "default");
+    fs::write(&path, v.to_string()).unwrap();
+    let r = started(&s, &["--from", "snap"]);
+    assert_eq!(
+        (&r["network"]["mode"], &r["restore"]["network_changed"]),
+        (&json!("default"), &Value::Null)
+    );
+    stop(&s, &id(&r));
+    let r = started(&s, &["--from", "snap", "--network", "isolated", "--layer", "b"]);
+    assert_eq!(r["restore"]["network_changed"], "default");
+    assert!(netdev(&r).contains("restrict=on"));
+    stop(&s, &id(&r));
+    assert_eq!(metadata(&s, "layers", "b")["network"], "isolated");
+
+    // One of a mode, or with services, that cannot be made out.
+    for network in [
+        json!({ "mode": "half", "host_services": [] }),
+        json!({ "host_services": [] }),
+        json!({ "mode": "isolated" }),
+        json!({ "mode": "isolated", "host_services": [{ "guest_port": 0, "host_address": "127.0.0.1", "host_port": 1 }] }),
+    ] {
+        v["origin"]["launched_with"]["network"] = network;
+        fs::write(&path, v.to_string()).unwrap();
+        let (c, e) = start(&s, &["--from", "snap"]);
+        assert_eq!((c, code(&e)), (4, "snapshot_unreadable"), "{e}");
+    }
+    let path = store(&s, "layers").join("b/layer.json");
+    let mut v = metadata(&s, "layers", "b");
+    for network in [json!("half"), Value::Null] {
+        v["network"] = network;
+        fs::write(&path, v.to_string()).unwrap();
+        let (c, e) = start(&s, &["--layer", "b"]);
+        assert_eq!((c, code(&e)), (4, "layer_unreadable"), "{e}");
+    }
+}
+
+/// A QEMU that runs without the isolation it was to have, as under a wrapper or
+/// a launcher from before there was any.
+#[test]
+fn isolation_that_is_not_there_ends_the_session() {
+    use std::os::unix::fs::PermissionsExt;
+    let s = setup();
+    let bin = s.root.path().join("bin");
+    let qemu = bin.join("qemu-system-aarch64");
+    fs::rename(&qemu, bin.join("real-qemu")).unwrap();
+    // The same file throughout, or a restore would refuse it as another QEMU.
+    let wrapper = "#!/bin/bash\nd=${0%/*}\n\
+        [ -e \"$d/strip\" ] && set -- \"${@/,restrict=on,ipv6=off/}\"\n\
+        [ -e \"$d/die\" ] && [ $# -gt 9 ] && exit 1\n\
+        [ -e \"$d/set\" ] && [ $# -gt 9 ] && set -- \"$@\" -set netdev.net0.restrict=off\n\
+        [ -e \"$d/behind\" ] && [ $# -gt 9 ] && { \"$d/real-qemu\" \"${@/,restrict=on,ipv6=off/}\"; exit; }\n\
+        exec \"$d/real-qemu\" \"$@\"\n";
+    fs::write(&qemu, wrapper).unwrap();
+    fs::set_permissions(&qemu, fs::Permissions::from_mode(0o755)).unwrap();
+    let r = started(&s, &["--layer", "a", "--network", "isolated"]);
+    // It ran nothing before it was looked at, and does now.
+    assert!(said(&r, "guest paused"), "{r}");
+    let qmp = PathBuf::from(r["paths"]["qmp"].as_str().unwrap());
+    let mut q = qengine_core::qmp::Qmp::connect(&qmp, std::time::Duration::from_secs(5)).unwrap();
+    assert_eq!(q.execute("query-status", None).unwrap()["running"], true);
+    drop(q);
+    let (c, v) = s.q(&["snapshot", "create", &id(&r), "snap"]);
+    assert_eq!(c, 0, "{v}");
+    stop(&s, &id(&r));
+
+    // Asked for the default network, a start that fails changes nothing about
+    // the layer: no guest ran with it.
+    fs::write(bin.join("die"), "").unwrap();
+    let (c, v) = start(&s, &["--layer", "a", "--network", "default"]);
+    assert_ne!(c, 0, "{v}");
+    fs::remove_file(bin.join("die")).unwrap();
+    assert_eq!(metadata(&s, "layers", "a")["network"], "isolated");
+    let r = started(&s, &["--layer", "a"]);
+    assert!(netdev(&r).contains("restrict=on"));
+    stop(&s, &id(&r));
+
+    fs::write(bin.join("strip"), "").unwrap();
+    for args in [&["--ephemeral", "--network", "isolated"][..], &["--from", "snap"]] {
+        let (c, v) = start(&s, args);
+        assert_eq!((c, code(&v)), (5, "isolation_unconfirmed"), "{v}");
+        let r = record(&s, v["error"]["details"]["session"].as_str().unwrap());
+        assert_eq!(
+            (&r["state"], &r["observed"]["qemu_alive"]),
+            (&json!("failed"), &json!(false))
+        );
+        assert!(said(&r, "guest paused"), "{r}");
+        if args[0] == "--from" {
+            // Before the guest went on.
+            assert_eq!(r["restore"]["resumed_at"], Value::Null);
+            assert_eq!(r["restore"]["attempts"][0]["reason"]["code"], "isolation_unconfirmed");
+        }
+    }
+    fs::remove_file(bin.join("strip")).unwrap();
+    // One that changes it from elsewhere on the line, and one that stays in
+    // front of the QEMU it starts, which has to go with it.
+    for how in ["set", "behind"] {
+        fs::write(bin.join(how), "").unwrap();
+        let (c, v) = start(&s, &["--ephemeral", "--network", "isolated"]);
+        assert_eq!((c, code(&v)), (5, "isolation_unconfirmed"), "{how}: {v}");
+        let r = record(&s, v["error"]["details"]["session"].as_str().unwrap());
+        let port: u16 = r["endpoints"]["ssh"]
+            .as_str()
+            .unwrap()
+            .rsplit(':')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "{how}: its QEMU still runs"
+        );
+        fs::remove_file(bin.join(how)).unwrap();
+    }
+    // Services are QEMU's to run, so whoever runs them has to be known.
+    fs::write(bin.join("behind"), "").unwrap();
+    let (c, v) = start(&s, &["--ephemeral", "--host-service", "tcp:80:127.0.0.1:1"]);
+    assert_eq!((c, code(&v)), (5, "isolation_unconfirmed"), "{v}");
+    fs::remove_file(bin.join("behind")).unwrap();
+    // The default network promises nothing, so nothing is looked for.
+    stop(&s, &id(&started(&s, &["--ephemeral"])));
+}
+
+/// What the caller's shell exports is no session's network.
+#[test]
+fn an_exported_network_reaches_no_session() {
+    let s = setup();
+    let env = s.with(&[
+        ("GUEST_NETWORK", "isolated"),
+        ("HOST_SERVICES", "80:127.0.0.1:81"),
+        ("HOST_SERVICE_HELPER", "/bin/true"),
+    ]);
+    let (c, v) = s.q_env(&["start", "i", "--audio-backend", "none", "--ephemeral"], &env);
+    assert_eq!(c, 0, "{v}");
+    let r = &v["result"];
+    assert_eq!(r["network"]["mode"], "default");
+    let live = netdev(r);
+    assert!(!live.contains("restrict") && !live.contains("guestfwd"), "{live}");
+    // One that is refused makes nothing.
+    let before = names(&s.root.path().join("build/sessions"));
+    for (args, want) in [
+        (
+            &["--host-service", "tcp:80:192.0.2.1:80"][..],
+            "host_service_not_loopback",
+        ),
+        (
+            &["--host-service", "tcp:80:127.0.0.1:80,restrict=off"],
+            "invalid_host_service",
+        ),
+        (
+            &[
+                "--host-service",
+                "tcp:80:127.0.0.1:1",
+                "--host-service",
+                "tcp:80:127.0.0.1:2",
+            ],
+            "duplicate_host_service",
+        ),
+        (
+            &["--network", "isolated", "--forward", "udp::5000"],
+            "udp_forward_isolated",
+        ),
+    ] {
+        let (_, v) = start(&s, &[&["--ephemeral"], args].concat());
+        assert_eq!(code(&v), want, "{v}");
+    }
+    assert_eq!(names(&s.root.path().join("build/sessions")), before);
+}
+
+/// A session a qengine from before this step started.
+#[test]
+fn records_from_before_input_and_the_network_are_read() {
+    let s = setup();
+    let r = started(&s, &["--ephemeral"]);
+    let path = PathBuf::from(r["paths"]["record"].as_str().unwrap());
+    let mut v: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    for key in ["network", "input", "input_release"] {
+        v.as_object_mut().unwrap().remove(key).unwrap();
+        for sub in ["options", "launch"] {
+            v[sub].as_object_mut().unwrap().remove(key);
+        }
+    }
+    fs::write(&path, v.to_string()).unwrap();
+    let r = record(&s, &id(&r));
+    assert_eq!(r["network"]["mode"], "default");
+    assert_eq!((&r["input"], &r["input_release"]), (&Value::Null, &json!(false)));
+    // Its supervisor would leave held what a killed client pressed.
+    let (c, v) = s.q(&["input", &id(&r), "tap", "1", "1"]);
+    assert_eq!((c, code(&v)), (4, "input_unsupervised"));
 }

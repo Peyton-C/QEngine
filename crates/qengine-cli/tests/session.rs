@@ -27,7 +27,7 @@ fn start_reconnect_stop() {
     let id = r["id"].as_str().unwrap().to_string();
     assert_eq!(v["id"], id.as_str());
     assert_eq!(r["state"], "running");
-    assert_eq!(r["accel_actual"], "hvf");
+    assert_eq!(r["accel_actual"], r["summary"]["accel_planned"]);
     assert_eq!(r["summary"]["arch"], "arm64");
     assert_eq!(r["summary"]["product"], "JP24");
     assert_eq!(r["endpoints"]["ssh"], format!("127.0.0.1:{ssh}").as_str());

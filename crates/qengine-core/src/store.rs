@@ -13,6 +13,7 @@
 //! nobody waits for another lock while holding it.
 
 use crate::compat_record::{self, Base, Compat, Mismatch, Plan};
+use crate::drive::{self, Fingerprint};
 use crate::error::{Error, Result, Status};
 use crate::host::{self, RealHost};
 use crate::identity;
@@ -544,6 +545,14 @@ impl Dependents {
         self.layers.is_empty() && self.snapshots.is_empty()
     }
 
+    /// Each as "layer a" or "snapshot b".
+    pub fn names(&self) -> Vec<String> {
+        let of = |word: &'static str, names: &[String]| -> Vec<String> {
+            names.iter().map(|n| format!("{word} {n}")).collect()
+        };
+        [of("layer", &self.layers), of("snapshot", &self.snapshots)].concat()
+    }
+
     /// dependents_exist when there are any, with what the caller can do.
     pub fn refuse(&self, instance: &str, what_to_do: &str) -> Result<()> {
         if self.is_empty() {
@@ -589,9 +598,8 @@ pub fn dependents(repo: &Repo, instance: &str, base: Option<&Base>) -> Result<De
         let parent = parent_dir(repo, what, instance)?;
         let failed = |e| Error::io("listing", &parent, e);
         let mut names = Vec::new();
-        let entries = match fs::read_dir(&parent) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(names),
-            r => r.map_err(failed)?,
+        let Some(entries) = open_listing(&parent)? else {
+            return Ok(names);
         };
         for e in entries {
             let e = e.map_err(failed)?;
@@ -629,6 +637,10 @@ const SCHEMA_VERSION: u32 = 1;
 /// read it. Everything else stays at 1, for it to use.
 const NETWORK_SCHEMA_VERSION: u32 = 2;
 
+/// Of a snapshot whose guest had drives attached with `start --drive`. A qengine
+/// from before those would resume it without them. It names its network too.
+const DRIVES_SCHEMA_VERSION: u32 = 3;
+
 type Extra = BTreeMap<String, Value>;
 
 /// One overlay in an entry.
@@ -644,6 +656,42 @@ pub struct StoredDisk {
     pub file_bytes: Option<u64>,
     #[serde(flatten)]
     pub extra: Extra,
+}
+
+/// A drive of the user's that an entry's guest had, as `start --drive` attached
+/// it. What the guest wrote to it is in the overlay of its role, which is among
+/// the entry's disks, so that whatever checks, copies or cleans those cannot
+/// leave it out. A read-only one has none.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredDrive {
+    pub serial: String,
+    pub path: PathBuf,
+    pub read_only: bool,
+    /// The image under the overlay, or read directly, as it was.
+    pub image: Fingerprint,
+    #[serde(flatten)]
+    pub extra: Extra,
+}
+
+impl StoredDrive {
+    /// The image as it is now, opened and not locked. drive_missing when it is
+    /// gone, drive_changed when it is another than was recorded.
+    pub fn unchanged(&self, now: &Fingerprint, whose: &str) -> Result<()> {
+        let differs = self.image.differences(&self.serial, now);
+        if differs.is_empty() {
+            return Ok(());
+        }
+        Err(Error::conflict(
+            "drive_changed",
+            format!(
+                "{} is not what it was under {whose}: {}",
+                self.path.display(),
+                compat_record::describe(&differs)
+            ),
+        )
+        .with_details(json!({ "path": self.path, "serial": self.serial, "mismatches": differs })))
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -702,6 +750,9 @@ pub struct LayerFile {
     pub origin: LayerOrigin,
     pub base: Base,
     pub disks: Vec<StoredDisk>,
+    /// Every drive a guest wrote to on this layer, attached now or not.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<StoredDrive>,
     pub last_session: Option<String>,
     pub last_started_at: Option<String>,
     /// The mode of the last session on it, which the next one gets unless it
@@ -725,6 +776,7 @@ impl Default for LayerFile {
             origin: LayerOrigin::default(),
             base: Base::default(),
             disks: Vec::new(),
+            drives: Vec::new(),
             last_session: None,
             last_started_at: None,
             network: None,
@@ -801,6 +853,9 @@ pub struct SnapshotFile {
     pub nic: Option<Nic>,
     pub base: Base,
     pub disks: Vec<StoredDisk>,
+    /// The drives that were attached, in the order the guest has them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub drives: Vec<StoredDrive>,
     pub compat: Compat,
     pub baseline: Option<Baseline>,
     pub baseline_problem: Option<String>,
@@ -825,6 +880,7 @@ impl Default for SnapshotFile {
             nic: None,
             base: Base::default(),
             disks: Vec::new(),
+            drives: Vec::new(),
             compat: Compat::default(),
             baseline: None,
             baseline_problem: None,
@@ -849,9 +905,10 @@ fn read_metadata<T: DeserializeOwned>(what: What, dir: &Path, schema: &str) -> R
         return Err(bad(format!("is not a {schema} file")));
     }
     let version = &v["schema_version"];
-    if *version != SCHEMA_VERSION && *version != NETWORK_SCHEMA_VERSION {
+    let readable = [SCHEMA_VERSION, NETWORK_SCHEMA_VERSION, DRIVES_SCHEMA_VERSION];
+    if !readable.iter().any(|v| *version == *v) {
         return Err(bad(format!(
-            "has schema_version {version}, and this qengine reads {SCHEMA_VERSION} and {NETWORK_SCHEMA_VERSION}"
+            "has schema_version {version}, and this qengine reads {SCHEMA_VERSION} to {DRIVES_SCHEMA_VERSION}"
         )));
     }
     // Written for its network, so one that names none has lost it.
@@ -859,8 +916,12 @@ fn read_metadata<T: DeserializeOwned>(what: What, dir: &Path, schema: &str) -> R
         What::Layer => &v["network"],
         What::Snapshot => &v["origin"]["launched_with"]["network"],
     };
-    if *version == NETWORK_SCHEMA_VERSION && network.is_null() {
+    if *version != SCHEMA_VERSION && network.is_null() {
         return Err(bad("says that its network matters and not what it is".into()));
+    }
+    let drives = v["drives"].as_array().map_or(0, Vec::len);
+    if *version == DRIVES_SCHEMA_VERSION && drives == 0 {
+        return Err(bad("says that it had drives and not which".into()));
     }
     // These become paths in the entry's directory, and must stay there.
     for d in v["disks"].as_array().into_iter().flatten() {
@@ -885,6 +946,25 @@ fn write_metadata<T: Serialize>(what: What, dir: &Path, file: &T) -> Result<()> 
     write_atomic(&dir.join(what.file()), &bytes)
 }
 
+/// Whether an entry lists the overlay that QEMU will be given for each of the
+/// instance's disks and of the drives its guest wrote to.
+fn lists_all(what: What, base: &Base, disks: &[StoredDisk], drives: &[StoredDrive]) -> Result<()> {
+    let written = drives
+        .iter()
+        .filter(|d| !d.read_only)
+        .map(|d| drive::role_of(&d.serial));
+    for role in base.disks.iter().map(|b| b.role.clone()).chain(written) {
+        let file = format!("{role}.qcow2");
+        if !disks.iter().any(|d| d.role == role && d.file == file) {
+            return Err(Error::conflict(
+                &what.code("unreadable"),
+                format!("{} lists no {file} for its {role}", what.file()),
+            ));
+        }
+    }
+    Ok(())
+}
+
 impl LayerFile {
     pub fn read(dir: &Path) -> Result<LayerFile> {
         read_metadata(What::Layer, dir, "qengine.layer")
@@ -894,16 +974,7 @@ impl LayerFile {
     /// of the instance's disks, whether or not it is listed here, and what is
     /// not listed is not looked at first.
     pub fn whole(&self) -> Result<()> {
-        for b in &self.base.disks {
-            let file = format!("{}.qcow2", b.role);
-            if !self.disks.iter().any(|d| d.role == b.role && d.file == file) {
-                return Err(Error::conflict(
-                    &What::Layer.code("unreadable"),
-                    format!("{} lists no {file} for its {}", What::Layer.file(), b.role),
-                ));
-            }
-        }
-        Ok(())
+        lists_all(What::Layer, &self.base, &self.disks, &self.drives)
     }
 
     /// Whether a file says that its restore never finished, which is what lets
@@ -929,15 +1000,23 @@ impl SnapshotFile {
         read_metadata(What::Snapshot, dir, "qengine.snapshot")
     }
 
+    /// Refuse one that leaves out an overlay, as for a layer.
+    pub fn whole(&self) -> Result<()> {
+        lists_all(What::Snapshot, &self.base, &self.disks, &self.drives)
+    }
+
     pub fn write(&self, dir: &Path) -> Result<()> {
         let mut f = self.clone();
-        f.schema_version = version(
-            self.origin
-                .launched_with
-                .network
-                .as_ref()
-                .is_some_and(|n| !n.is_plain()),
-        );
+        f.schema_version = match self.drives.is_empty() {
+            true => version(
+                self.origin
+                    .launched_with
+                    .network
+                    .as_ref()
+                    .is_some_and(|n| !n.is_plain()),
+            ),
+            false => DRIVES_SCHEMA_VERSION,
+        };
         write_metadata(What::Snapshot, dir, &f)
     }
 }
@@ -982,29 +1061,279 @@ fn img_failed(what: &str, file: &Path, out: &Output) -> Error {
 
 /// Make an empty overlay over each of the plan's disks, ROLE.qcow2.
 pub fn create_overlays(qemu_img: &Path, plan: &impl Plan, dir: &Path) -> Result<Vec<StoredDisk>> {
+    plan.parts()?
+        .disks()
+        .iter()
+        .map(|(role, base)| create_overlay(qemu_img, role, base, dir))
+        .collect()
+}
+
+/// Make an empty overlay over one raw image, ROLE.qcow2 in `dir`.
+pub fn create_overlay(qemu_img: &Path, role: &str, base: &Path, dir: &Path) -> Result<StoredDisk> {
     let dir = std::path::absolute(dir).map_err(|e| Error::io("resolving", dir, e))?;
-    let mut disks = Vec::new();
-    for (role, base) in plan.parts()?.disks() {
-        let name = format!("{role}.qcow2");
-        let file = dir.join(&name);
-        let args: Vec<&OsStr> = ["create", "-q", "-f", "qcow2", "-b"]
-            .iter()
-            .map(OsStr::new)
-            .chain([base.as_os_str(), OsStr::new("-F"), OsStr::new("raw"), file.as_os_str()])
-            .collect();
-        let out = run_img(qemu_img, &args)?;
-        if !out.status.success() {
-            return Err(img_failed("creating", &file, &out));
-        }
-        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).map_err(|e| Error::io("securing", &file, e))?;
-        disks.push(StoredDisk {
-            role,
-            file: name,
-            virtual_size: header(&file)?.virtual_size,
-            ..StoredDisk::default()
-        });
+    let name = format!("{role}.qcow2");
+    let file = dir.join(&name);
+    let args: Vec<&OsStr> = ["create", "-q", "-f", "qcow2", "-b"]
+        .iter()
+        .map(OsStr::new)
+        .chain([base.as_os_str(), OsStr::new("-F"), OsStr::new("raw"), file.as_os_str()])
+        .collect();
+    let out = run_img(qemu_img, &args)?;
+    if !out.status.success() {
+        return Err(img_failed("creating", &file, &out));
     }
-    Ok(disks)
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).map_err(|e| Error::io("securing", &file, e))?;
+    Ok(StoredDisk {
+        role: role.to_string(),
+        file: name,
+        virtual_size: header(&file)?.virtual_size,
+        ..StoredDisk::default()
+    })
+}
+
+// ---- drives ----------------------------------------------------------------
+
+/// EXTRA_DRIVES for these, in this order, which is the order of the devices.
+pub fn drives_env<'a>(drives: impl IntoIterator<Item = &'a StoredDrive>) -> String {
+    let entry = |d: &StoredDrive| {
+        let mode = if d.read_only { "ro" } else { "rw" };
+        format!("{}:{mode}:{}", d.serial, d.path.display())
+    };
+    drives.into_iter().map(entry).collect::<Vec<_>>().join(" ")
+}
+
+/// Put a drive on a layer: an overlay for what the guest writes to it, unless it
+/// has one already. Whether one was made. The caller holds the layer and the
+/// image, and has seen `reopen_drive` pass.
+pub fn add_drive(qemu_img: &Path, dir: &Path, drive: &StoredDrive) -> Result<bool> {
+    let mut f = LayerFile::read(dir)?;
+    if f.drives.iter().any(|d| d.serial == drive.serial) {
+        return Ok(false);
+    }
+    let role = drive::role_of(&drive.serial);
+    // qemu-img writes into what has the name already. The layer does not list
+    // it, so it is what a crash left behind, or a link to somebody else's file.
+    let stray = dir.join(format!("{role}.qcow2"));
+    remove_if_there(&stray).map_err(|e| Error::io("removing", &stray, e))?;
+    let disk = create_overlay(qemu_img, &role, &drive.path, dir)?;
+    f.disks.retain(|d| d.role != role);
+    f.disks.push(disk);
+    f.drives.push(drive.clone());
+    f.write(dir)?;
+    Ok(true)
+}
+
+/// Refuse a drive that a layer cannot have as it is asked for: the one it holds
+/// changes to is another now, or the same image has a second name.
+pub fn reopen_drive(layer: &LayerFile, drive: &StoredDrive) -> Result<()> {
+    let whose = format!("layer {}", layer.name);
+    let refuse = |code: &str, message: String| {
+        Err(Error::conflict(code, message).with_details(json!({ "path": drive.path, "layer": layer.name })))
+    };
+    if let Some(was) = layer.drives.iter().find(|d| d.serial == drive.serial) {
+        was.unchanged(&drive.image, &whose)?;
+        if drive.read_only {
+            return refuse(
+                "drive_in_layer",
+                format!(
+                    "{whose} holds what a guest wrote to {}, which a read-only drive would not show; use --drive",
+                    drive.path.display()
+                ),
+            );
+        }
+        return Ok(());
+    }
+    let id = |p: &Path| fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    let here = id(&drive.path);
+    // By the file it is, and where the recorded path leads nowhere, by what was
+    // in it: a renamed image would otherwise get a second, empty overlay.
+    let same = |d: &&StoredDrive| match id(&d.path) {
+        Some(i) => Some(i) == here,
+        None => d.image.differences(&d.serial, &drive.image).is_empty(),
+    };
+    if let Some(was) = layer.drives.iter().find(same) {
+        return refuse(
+            "drive_in_layer",
+            format!(
+                "{whose} knows {} as {}; attach it under that path, or let go of it with `qengine layer drop-drive`",
+                drive.path.display(),
+                was.path.display()
+            ),
+        );
+    }
+    Ok(())
+}
+
+/// Let go of a drive and of what guests wrote to it on this layer. The caller
+/// holds the layer.
+pub fn drop_drive_locked(dir: &Path, serial: &str) -> Result<StoredDrive> {
+    let mut f = LayerFile::read(dir)?;
+    let Some(i) = f.drives.iter().position(|d| d.serial == serial) else {
+        return Err(
+            Error::invalid("drive_not_found", format!("layer {} has no drive {serial}", f.name))
+                .with_details(json!({ "drives": f.drives })),
+        );
+    };
+    let gone = f.drives.remove(i);
+    let role = drive::role_of(serial);
+    let files: Vec<String> = f
+        .disks
+        .iter()
+        .filter(|d| d.role == role)
+        .map(|d| d.file.clone())
+        .collect();
+    f.disks.retain(|d| d.role != role);
+    // The record first: an overlay nothing names is only space, and a name
+    // without its overlay would keep the layer from starting.
+    f.write(dir)?;
+    for name in files {
+        remove_if_there(&dir.join(&name)).map_err(|e| Error::io("removing", &dir.join(&name), e))?;
+    }
+    Ok(gone)
+}
+
+pub fn drop_drive(repo: &Repo, instance: &str, name: &str, serial: &str) -> Result<Value> {
+    if !drive::is_serial(serial) {
+        return Err(Error::invalid(
+            "invalid_arguments",
+            format!("'{serial}' is not a drive's serial; `qengine layer inspect` lists them"),
+        ));
+    }
+    let dir = published(repo, What::Layer, instance, name)?;
+    // As a session on the layer holds it, since a rebuild moves the instance's
+    // layers aside, and the next one of this name is not the one that was meant.
+    // An instance that is gone has nothing that would.
+    let of = repo.instance_dir(instance)?;
+    let _instance = match of.is_dir() {
+        true => Some(session::InstanceLock::acquire(&of, crate::restore::LockMode::Shared)?),
+        false => None,
+    };
+    let _lock = lock_entry(repo, What::Layer, instance, name, true)?;
+    let before = usage(&dir).0;
+    let gone = drop_drive_locked(&dir, serial)?;
+    Ok(json!({
+        "instance": instance,
+        "name": name,
+        "serial": serial,
+        "path": gone.path,
+        "freed_bytes": before.saturating_sub(usage(&dir).0),
+    }))
+}
+
+/// Layers and snapshots, of any instance in this checkout, that lie on this
+/// image and that writing to it would cost. As instance/name. The caller holds
+/// the image, so that none is made meanwhile. As for `dependents`, a directory
+/// that cannot be read is an error, and a link counts as what it leads to.
+pub fn drive_dependents(repo: &Repo, image: &drive::Image, now: &Fingerprint) -> Result<Dependents> {
+    let find = |what: What| -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for (instance, parent) in listed(&root(repo, what))? {
+            for (name, dir) in listed(&parent)? {
+                if lies_on(&dir.join(what.file()), image, now) {
+                    out.push(format!("{instance}/{name}"));
+                }
+            }
+        }
+        Ok(out)
+    };
+    Ok(Dependents {
+        layers: find(What::Layer)?,
+        snapshots: find(What::Snapshot)?,
+    })
+}
+
+/// The directories in one and the links that lead to any, sorted, without those
+/// that are being made or removed. A link that cannot be followed is an error:
+/// it may lead to a disk that is not mounted now, and what is there is not gone.
+fn listed(parent: &Path) -> Result<Vec<(String, PathBuf)>> {
+    let mut out = Vec::new();
+    let Some(all) = open_listing(parent)? else {
+        return Ok(out);
+    };
+    for e in all {
+        let e = e.map_err(|e| Error::io("listing", parent, e))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let path = e.path();
+        match fs::metadata(&path) {
+            Ok(m) if m.is_dir() => out.push((name, path)),
+            Ok(_) => {}
+            // Removed since it was listed.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && !path.is_symlink() => {}
+            Err(e) => return Err(Error::io("following", &path, e)),
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// What is in a directory of layers or snapshots, or none when there is no such
+/// directory. One that is not there because a link on the way to it leads
+/// nowhere is an error, for the same reason.
+fn open_listing(parent: &Path) -> Result<Option<fs::ReadDir>> {
+    match fs::read_dir(parent) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let away = |p: &Path| p.is_symlink() && !p.exists();
+            match parent.ancestors().take(2).find(|p| away(p)) {
+                Some(link) => Err(Error::io("following", link, e)),
+                None => Ok(None),
+            }
+        }
+        r => r.map(Some).map_err(|e| Error::io("listing", parent, e)),
+    }
+}
+
+/// Whether an entry's metadata names this image as one of its drives. Read
+/// apart from everything else in it, since a later qengine may have written it.
+/// Of one that does not parse, whether its text has the image's name. One that
+/// is there and cannot be read may name any image, so it counts.
+fn lies_on(metadata: &Path, image: &drive::Image, now: &Fingerprint) -> bool {
+    #[derive(Deserialize)]
+    struct Only {
+        #[serde(default)]
+        drives: Vec<StoredDrive>,
+    }
+    let text = match fs::read(metadata) {
+        Ok(text) => text,
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
+    };
+    match serde_json::from_slice::<Only>(&text) {
+        Ok(f) => f.drives.iter().any(|d| {
+            let same = |f: &Fingerprint| d.image.differences(&d.serial, f).is_empty();
+            // One whose image is another by now has nothing left to lose. A copy
+            // may be written while the original is still there and as it was:
+            // once it is not, the copy is what it can be put back from. One that
+            // is mounted cannot be opened, and is as it was by its size and time.
+            let there = |m: &fs::Metadata| match drive::open(&d.path, false).and_then(|mut i| i.fingerprint()) {
+                Ok(f) => same(&f),
+                Err(e) if e.code == "drive_mounted" => d.image.size_and_time_of(m),
+                Err(_) => false,
+            };
+            same(now)
+                && (d.path == image.path
+                    || fs::metadata(&d.path)
+                        .map_or(true, |m| (m.dev(), m.ino()) == (image.dev, image.ino) || !there(&m)))
+        }),
+        Err(_) => {
+            let text = String::from_utf8_lossy(&text);
+            text.contains(&image.serial) || text.contains(&*image.path.to_string_lossy())
+        }
+    }
+}
+
+/// What stands against using an entry's drives as they are now.
+fn drive_problems(drives: &[StoredDrive], whose: &str) -> Vec<Value> {
+    drives
+        .iter()
+        .filter_map(|d| {
+            let now = drive::open(&d.path, false).and_then(|mut i| i.fingerprint());
+            now.and_then(|now| d.unchanged(&now, whose))
+                .err()
+                .map(|e| problem(&e.code, e.message))
+        })
+        .collect()
 }
 
 /// How a finished overlay of a snapshot is recorded.
@@ -1751,6 +2080,11 @@ fn layer_value(repo: &Repo, instance: &str, dir: &Path, records: &[Record], now:
                 }
             }
             problems.extend(base_problem(&f.base, now));
+            // Not among the problems: the layer starts without them.
+            v.insert(
+                "drive_problems".into(),
+                json!(drive_problems(&f.drives, &format!("layer {}", f.name))),
+            );
         }
     }
     v.insert("in_use_by".into(), json!(user));
@@ -1777,8 +2111,10 @@ fn snapshot_value(repo: &Repo, instance: &str, dir: &Path, now: &Result<Base>, a
         Err(e) => problems.push(problem(&e.code, e.message.clone())),
         Ok(f) => {
             problems.extend(name_problem(What::Snapshot, dir, Some(&f.name)));
+            problems.extend(f.whole().err().map(|e| problem(&e.code, e.message)));
             problems.extend(overlay_problems(dir, &f.disks));
             problems.extend(base_problem(&f.base, now));
+            problems.extend(drive_problems(&f.drives, &format!("snapshot {}", f.name)));
             if let Some(a) = against {
                 mismatches = compat_record::compare(&f.compat, a.compat);
                 if !mismatches.is_empty() {
@@ -2355,6 +2691,17 @@ mod tests {
             assert_eq!(dependents(&c.repo, "i", None).unwrap_err().code, "io_error");
         }
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Nor of one behind a link to a disk that is not mounted now.
+        for kept in ["build/layers/i", "build/layers"] {
+            let (dir, away) = (c.root.join(kept), c.root.join("away"));
+            fs::rename(&dir, &away).unwrap();
+            std::os::unix::fs::symlink(c.root.join("unmounted"), &dir).unwrap();
+            assert_eq!(dependents(&c.repo, "i", None).unwrap_err().code, "io_error", "{kept}");
+            fs::remove_file(&dir).unwrap();
+            fs::rename(&away, &dir).unwrap();
+        }
+        assert_eq!(dependents(&c.repo, "i", None).unwrap(), all);
     }
 
     #[test]

@@ -21,6 +21,8 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 | `start NAME`, `start --session ID` | Starts a detached session, under a reservation's ID when given one |
 | `start NAME --layer LAYER`, `start NAME --from SNAPSHOT` | Starts one that writes to a [layer](#layers), or resumes a copy of a [snapshot](#restoring) |
 | `layer list [INSTANCE]`, `layer inspect INSTANCE LAYER` | Layers, the space they take, the session using each and whether it can start |
+| `start NAME --drive IMAGE` | Starts one with a raw disk image attached as a [drive](#drives) |
+| `layer drop-drive INSTANCE LAYER SERIAL` | Forgets a drive and what guests on the layer wrote to it |
 | `layer remove INSTANCE LAYER` | Deletes a layer, refused with `layer_busy` while a session is on it |
 | `snapshot create ID SNAPSHOT` | Snapshots a running session's disks and memory |
 | `snapshot list [INSTANCE]`, `snapshot inspect INSTANCE SNAPSHOT` | Snapshots, and whether one would resume here with the launch given |
@@ -82,6 +84,7 @@ Every session listener is private. The SSH forward, QEMU VNC and any `--forward`
 | `--layer LAYER` | Writes to a named layer, made if it is not there; see [Layers](#layers) |
 | `--from SNAPSHOT` | Resumes a copy of a snapshot, with `--observe`, `--attempts` and `--set-clock`; see [Restoring](#restoring) |
 | `--write-base` | Writes the instance's images although layers or snapshots [depend](#dependents) on them |
+| `--drive IMAGE`, `--read-only-drive IMAGE` | Attaches a raw disk image for this run, four at most; see [Drives](#drives) |
 | `--display MODE`, `--gl`, `--no-gl` | As `run_instance.sh` |
 | `--audio-backend none` | Keeps the guest's sound card with no host audio device |
 | `--forward tcp:8086:80` | Forwards a host port to the guest; `tcp::80` takes any free one |
@@ -115,9 +118,43 @@ The first start creates the layer. The next one boots the guest cold from what r
 | `--from SNAPSHOT` | A copy of the snapshot, resumed | Discarded |
 | `--from SNAPSHOT --layer LAYER` | The same copy, as a new layer | Kept until `layer remove` |
 
-Layers are in `build/layers/INSTANCE/NAME` and snapshots in `build/snapshots/INSTANCE/NAME`. A name takes up to 64 letters, digits, `.`, `_` and `-`, starts with a letter or digit, and is the instance's own: two instances can each have a `setup`. In JSON output the envelope's `id` is `INSTANCE/NAME`. `layer inspect` gives `size_bytes`, the space it takes, `in_use_by`, the session on it, and `usable` with `problems`. Both `remove` commands work after the instance is gone. A layer or snapshot that is a link is refused with `layer_unreadable` or `snapshot_unreadable`, a layer whose overlay is a link or shares its file with another name is refused with `overlay_corrupt`, and layers need a checkout whose path has no comma or space.
+Layers are in `build/layers/INSTANCE/NAME` and snapshots in `build/snapshots/INSTANCE/NAME`. A name takes up to 64 letters, digits, `.`, `_` and `-`, starts with a letter or digit, and is the instance's own: two instances can each have a `setup`. In JSON output the envelope's `id` is `INSTANCE/NAME`. `layer inspect` gives its `drives` with `drive_problems`, `size_bytes`, the space it takes, `in_use_by`, the session on it, and `usable` with `problems`. Both `remove` commands work after the instance is gone. A layer or snapshot that is a link is refused with `layer_unreadable` or `snapshot_unreadable`, a layer whose overlay is a link or shares its file with another name is refused with `overlay_corrupt`, and layers need a checkout whose path has no comma or space.
 
 Layers and snapshots hold inMusic's firmware, and whatever the guest had on its disks and in memory: accounts, passwords and keys. QEngine makes them readable by you alone. Never put one where others can fetch it, a public CI cache included.
+
+## Drives
+`start --drive IMAGE` attaches a raw disk image for one run, as if you had plugged in a stick or card, and the guest's application lists it under its label. An image can hold a partition table or a bare filesystem. Make one and fill it like any other disk:
+
+```sh
+truncate -s 4G music.img
+mkfs.exfat -L MUSIC music.img
+sudo mount -o loop music.img /mnt && sudo cp -r ~/Music /mnt && sudo umount /mnt
+qengine start prime4 --drive music.img
+```
+
+Where the guest's writes go follows the rest of the start:
+
+| Start | Guest writes go to | Meanwhile the image is |
+| --- | --- | --- |
+| `--drive` alone | The image | Held by this session alone |
+| `--drive` with `--layer` | An overlay in the layer, kept with it | Read, by any number of sessions |
+| `--drive` with `--ephemeral` | Nowhere that lasts | Read, by any number of sessions |
+| `--from` a snapshot that had drives | A copy of the snapshot's overlay | Read, by any number of sessions |
+| `--read-only-drive`, with any of these | Nowhere: the guest has a read-only disk | Read, by any number of sessions |
+
+The record's `drives` says for each what it is and where its writes go. The guest finds the disk at `guest_path`, `/dev/disk/by-id/virtio-SERIAL`. The serial comes from the image's path, so it is the same on every start until you move the image. An instance built before QEngine had drives does not offer them to its application, which `drive_warnings` reports as `drive_not_offered`; build it again with `--force`.
+
+Engine writes its library to every drive and ejects one it cannot write, so give it `--drive` with `--layer` or `--ephemeral` rather than `--read-only-drive`. MPC lists any number of drives under Places, read-only ones too. MPC Sample has one card slot and shows one drive, under External in its browser, so attach a single writable one.
+
+`stop --force` is a power cut for a drive as for the instance's disks. What the guest had synced is on the host's disk, in the image or the layer, since QEMU passes every flush on, and what it had only written may be missing. The guest's power button does not help, since inMusic's firmware ignores it, so run `sync` or `poweroff` in the guest first.
+
+### Images QEngine refuses
+Give a regular file on a local disk, in raw format and a whole number of 512-byte sectors long, at a path without spaces, commas, quotes, backslashes, wildcards or invisible characters. Links, block devices, an instance's own disks and anything under QEngine's layers, snapshots and sessions are refused, and so is an image a loop device has, which a mounted one is. Two disks with the same filesystem UUID or partition GUID are refused with `drive_id_conflict`, because the guest could mount one for the other, so give a copied image a new ID. Do not mount or change an image while a session has it.
+
+### Layers and snapshots of a drive
+A layer keeps what guests wrote to a drive for as long as the image under it is unchanged. Start the layer with the same `--drive` to go on with it, or without to leave the drive unplugged. A snapshot has the drives its guest had, and `--from` attaches them again, so `--drive` cannot be given with it.
+
+An image that a layer or snapshot of any instance in this checkout lies on has [dependents](#dependents), and `--drive` alone is refused for it with `dependents_exist`. `--write-base` does not change that. Use `--layer` or `--ephemeral`, or give up what the layer holds with `layer drop-drive`, which is refused with `instance_busy` while a session writes the instance's own images. When such an image was changed or is gone, starting the layer with it or restoring the snapshot is refused with `drive_changed` or `drive_missing`. QEngine compares its size, its modification time and the start of the disk and of each partition, so restoring the old contents alone is not enough: keep a copy made with `cp -p`. QEngine does not see the layers of another checkout, so do not share an image between two unless both use `--layer` or `--ephemeral`.
 
 ## Sharing an instance
 Sessions that leave the instance's images alone run side by side. A start waits for nothing: whatever it cannot share is refused with `instance_busy` or `layer_busy`, naming the sessions.
@@ -138,7 +175,7 @@ Layers and snapshots depend on the exact images they were made over. A write to 
 | `build` or `new_instance.sh`, when it would replace a disk, as with `--force` | `--remove-dependents`, which deletes them as the new disks go in; a build that fails or is cancelled first keeps them |
 | `instance remove` | `--remove-dependents` |
 
-`run_instance.sh` by hand warns, runs and leaves them unusable. Editing an image with `debugfs` does the same without a warning. `layer remove` cannot see a run by hand with `LAYER_DIR`, so stop that first. Those that are unusable already no longer stop a plain `start`, but still count for a rebuild or a removal. `build --dry-run` lists them under `dependents` and is not refused. An instance whose directory of layers or snapshots cannot be read is treated as having some: `start` and `instance remove` fail with `io_error` and `new_instance.sh` with `dependents_unreadable`, whatever the options.
+`run_instance.sh` by hand warns, runs and leaves them unusable. Editing an image with `debugfs` does the same without a warning. `layer remove` cannot see a run by hand with `LAYER_DIR`, so stop that first. Those that are unusable already no longer stop a plain `start`, but still count for a rebuild or a removal. `build --dry-run` lists them under `dependents` and is not refused. An instance whose directory of layers or snapshots cannot be read is treated as having some: `start` and `instance remove` fail with `io_error` and `new_instance.sh` with `dependents_unreadable`, whatever the options. The same goes for a link that leads nowhere, such as one to a disk that is not mounted. A layer or snapshot of any instance may lie on a [drive](#drives), so one unreadable directory stops every `start` with `--drive` alone.
 
 ## Snapshots
 A snapshot is a session's disks and memory at one moment. `start --from` resumes a copy of it, which skips the boot and whatever setup came before.
@@ -162,14 +199,15 @@ Run `access prepare` first and let the application settle: `app-running` and a p
 | --- | --- |
 | A virgl display, `sdl-gl` or `egl-vnc` | Unsupported; start with `--display vnc` or `--no-gl` |
 | virtio-sound, which Legacy Engine has, and armv7 on Debian's kernel | Unsupported |
-| KVM | Unsupported |
+| KVM with armv7 `JC11S` or `ACVA` | Supported |
+| KVM with any other product | Untested, `product_untested_kvm` |
 | TCG with Engine, MPC or MPC Sample | Supported |
 | TCG with Force | Untested, `product_untested` |
 | TCG with any other family | Untested, `family_untested` |
 | HVF with arm64 `JP24` or `ACVG` | Supported |
 | HVF with any other arm64 product | Untested, `product_untested_hvf` |
 
-Unsupported is refused with `snapshot_unsupported`, by `create` before the guest is paused and by `start --from` before anything is copied. Untested runs. MPC has been tried idle, not while playing, which `notes` repeats. On the armv7 models MPC's audio watchdog can kill one of its threads after a restore, so pass `--observe` and `--attempts` there.
+Unsupported is refused with `snapshot_unsupported`, by `create` before the guest is paused and by `start --from` before anything is copied. Untested runs. MPC has been tried idle, not while playing, which `notes` repeats. On the armv7 models MPC's audio watchdog can kill one of its threads after a restore, so pass `--observe` and `--attempts` there. Under TCG on x86_64, Engine on `JP24` keeps running after a restore, but its audio stream often underruns and is reopened, which `--observe` and `--require-stable-app` report as unstable. Leave them out there when the audio does not matter.
 
 ### Compatibility
 A snapshot resumes only on the host and QEMU that made it. `start --from` compares the two launches before copying anything and refuses a difference with `snapshot_incompatible`, or `base_changed` where the instance's images are among them, each one in `details.mismatches`.
@@ -180,6 +218,7 @@ A snapshot resumes only on the host and QEMU that made it. `start --from` compar
 | The instance's build, product and disks | `--audio-backend` |
 | The kernel and initrd files, and the kernel command line | The lease and timeouts |
 | The accelerator, CPU, CPU count, memory and every guest device | |
+| The images of its [drives](#drives) | |
 
 If you name no display, `--gl` or `--no-gl`, the restore takes the snapshot's, and an isolated snapshot is restored isolated. Nothing else is taken over: set `MEM`, `CPU` and the like as they were when it was made, which `details.launched_with` lists. Updating QEMU or refreshing the shared kernel with `get_kernel.sh` ends every snapshot made with the old one, while layers keep working.
 
@@ -210,6 +249,7 @@ Each attempt starts from a fresh copy. QEngine retries only what can end differe
 | `launch_failed`, `load_failed`, `accel_unavailable` | QEMU did not start, did not load the state, or runs on another accelerator than `--require-accel` names | No |
 | `clock_not_set` | `--set-clock` failed after access worked | No |
 | `manifest_mismatch` | The guest is not the instance's build | No |
+| `drive_swapped` | QEMU opened another file than the drive that was checked | No |
 | `cancelled`, `lease_expired` | The session was stopped, or its lease ran out | No |
 
 When the last attempt fails, `start` fails with `restore_unstable` if that was `app_unstable` and `restore_failed` otherwise, with the attempt's reason as `details.reason`. A restore stopped or out of its lease before it runs is `cancelled` or `lease_expired`, with the status `cancelled`.
@@ -270,6 +310,13 @@ These came with input and the network:
 | `input` | The input being sent now, with its owner's process, what it is and since when | None |
 | `input_release` | Whether the session's supervisor releases what a killed client held | False: input is refused |
 
+These came with drives:
+
+| Field | Holds | When absent or null |
+| --- | --- | --- |
+| `drives` | For each its `serial`, `path`, `guest_path`, `size_bytes`, `read_only`, `partition_table`, `filesystems`, each with its `partition`, `filesystem`, `label`, `uuid` and `size_bytes` as they were at the start, and `writes`: `file`, `layer`, `copy`, `dropped` or `none` | None |
+| `drive_warnings` | `drive_not_offered`, and `layer_drives_unplugged` for a layer started without a drive it has changes to, each with a message | None |
+
 Tell a restore from a boot by `kind`, which stays `restore` for the whole session. While `resets` is 0 the guest still runs from the snapshot. Key what you store by `id` and `boots[].boot_id` together. `restore.rekeyed_at` is null until the guest has this session's keys, and `restore.verified_at` until its application has passed the baseline checks once.
 
 An entry of `restore.attempts` has `number`, `result`, one of `running`, `ok`, `failed` and `stopped`, `reason.code`, `copy_method`, `copy_bytes`, `copy_ms`, `load_ms` and `evidence`, the directory of its logs. `boots`, `applications`, `access` and `resets` at the top of the record are the last attempt's, and earlier attempts keep their own in their entries.
@@ -284,7 +331,7 @@ An entry of `restore.attempts` has `number`, `result`, one of `running`, `ok`, `
 | `session_busy` | `conflict` | A snapshot is being made from the session, in `details.operation` |
 | `layer_needed` | `conflict` | The session is not on a layer or a copy |
 | `session_ended` | `guest_failure` | The session was stopped or its guest died during a create |
-| `launch_changed` | `conflict` | QEMU or a kernel file is no longer the one the session was started with, so a snapshot could not be matched to it |
+| `launch_changed` | `conflict` | QEMU, its machine type or accelerator, or a kernel file is no longer what the session was started with, so a snapshot could not be matched to it |
 | `session_unsupervised`, `guest_not_running` | `conflict` | A create found no supervisor to resume the guest, or a guest neither running nor paused |
 | `layer_incomplete` | `conflict` | The restore that made the layer never finished |
 | `base_changed` | `conflict` | The instance's images are not those the layer or snapshot was made over |
@@ -336,10 +383,24 @@ These are the codes input, screen waits and the network add:
 | `udp_forward_isolated` | `invalid_request` | A `udp` forward with `--network isolated` |
 | `isolation_unconfirmed` | `guest_failure` | The QEMU that started does not have the isolated network alone, or not the host services asked for, or it cannot be told, so it was stopped. A `QEMU_BIN` wrapper has to `exec` QEMU |
 
-The `problems` of a layer or snapshot use the codes above and `layer_restoring`, `overlay_missing` and `overlay_changed`. The `reasons` and `notes` of `snapshot_support` are `virgl`, `virtio_sound`, `kvm`, `family_untested`, `product_untested`, `product_untested_hvf`, `accel_untested`, `unplanned_arguments`, `mpc_under_load`, `mpc_gen1_restores` and `same_host`.
+These are the codes drives add:
+
+| Code | Status | When |
+| --- | --- | --- |
+| `drive_missing`, `drive_not_a_file`, `drive_link` | `invalid_request` | Nothing is at the path, or no regular file, or a link. An image with a second name is a link too when the guest is to write to it |
+| `drive_path`, `drive_format`, `drive_size`, `drive_filesystem` | `invalid_request` | The path has a character QEMU's options cannot carry, the image is not raw, its length is wrong, or it is on a network filesystem |
+| `drive_is_instance_disk`, `drive_id_conflict` | `invalid_request` | The image is QEngine's own, or has an ID that another of the guest's disks has |
+| `drive_not_writable` | `invalid_request` | You may not write the image, and `--drive` would |
+| `drive_busy`, `drive_mounted` | `conflict` | A session has it, in `details.sessions`, or another program, or a loop device |
+| `drive_changed` | `conflict` | The image is not what it was under a layer, a snapshot or the running session, in `details.mismatches` |
+| `drive_in_layer` | `conflict` | The layer has changes to the image under another path, or `--read-only-drive` would hide them |
+| `drive_not_found` | `invalid_request` | `layer drop-drive` names a drive the layer does not have |
+| `drive_swapped` | `conflict`, `guest_failure` | The file at the path was replaced during the start. The guest did not run |
+
+The `problems` of a layer or snapshot use the codes above and `layer_restoring`, `overlay_missing` and `overlay_changed`. The `reasons` and `notes` of `snapshot_support` are `virgl`, `virtio_sound`, `family_untested`, `product_untested`, `product_untested_hvf`, `product_untested_kvm`, `accel_untested`, `unplanned_arguments`, `mpc_under_load`, `mpc_gen1_restores` and `same_host`.
 
 ## Builds
-`build` runs `new_instance.sh` with the options it would take by hand, `--device`, `--size`, `--product-code`, `--audio-card-name`, `--profile`, `--montero`, `--no-montero`, `--montero-auto`, `--mods`, `--overlay`, `--no-overlay`, `--preload-owner`, `--binwalk`, `--force` and `--remove-dependents`, under a supervisor in its own process session, as `start` runs `run_instance.sh`. It takes the instance's `.run.lock` first and passes it down, so a build of an instance that a session or another build is using fails with `conflict` and names it, and a session cannot start on an instance while it builds. A build that would replace a disk under layers or snapshots fails with `dependents_exist`; see [Dependents](#dependents). A firmware path that is not a file is refused before anything is created. `build` returns once `new_instance.sh` runs and prints the build's ID; `--wait` waits for the outcome instead. `build wait`, `--wait` and `build cancel` return once the build has let go of the instance too, so a `start` right after one works. If a finished build still holds the instance when the time runs out, waiting fails with `wait_timeout`, and `build cancel` says so in its steps.
+`build` runs `new_instance.sh` with the options it would take by hand, `--device`, `--size`, `--product-code`, `--audio-card-name`, `--profile`, `--montero`, `--no-montero`, `--montero-auto`, `--mods`, `--overlay`, `--no-overlay`, `--preload-owner`, `--internal-drive`, `--no-internal-drive`, `--binwalk`, `--force` and `--remove-dependents`, under a supervisor in its own process session, as `start` runs `run_instance.sh`. It takes the instance's `.run.lock` first and passes it down, so a build of an instance that a session or another build is using fails with `conflict` and names it, and a session cannot start on an instance while it builds. A build that would replace a disk under layers or snapshots fails with `dependents_exist`; see [Dependents](#dependents). A firmware path that is not a file is refused before anything is created. `build` returns once `new_instance.sh` runs and prints the build's ID; `--wait` waits for the outcome instead. `build wait`, `--wait` and `build cancel` return once the build has let go of the instance too, so a `start` right after one works. If a finished build still holds the instance when the time runs out, waiting fails with `wait_timeout`, and `build cancel` says so in its steps.
 
 The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside the build's own files, described in [Isolation](BUILDING.md#isolation). `build inspect` adds what the scripts recorded as they went: the phase, every container with its Docker ID, the pinned images, the privileged container's loop device and mount, and whether each has been released.
 
@@ -352,7 +413,7 @@ The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside th
 | Cancelled | `cancelled` | `build_cancelled` |
 | Lost | `internal_error` | `build_lost` |
 
-`build --dry-run` runs `new_instance.sh --dry-run` in the foreground and reports the build plan it resolved: the profile, the MONTERO override, whether MONTERO goes in, where each came from, the target's Qt and Engine release, the mods, the overlay and its digest, who owns Engine's preload, the health probe and the Settings entry, each `effective` or why not, whether the rootfs would be rebuilt, and the layers and snapshots that depend on it. It locks and writes nothing. `build inspect` reports the plan the build followed, and `inspect` the one recorded in `instance.env`, in the same form; an instance from before profiles is reported with MONTERO alone. See [Profiles](BUILDING.md#profiles).
+`build --dry-run` runs `new_instance.sh --dry-run` in the foreground and reports the build plan it resolved: the profile, the MONTERO override, whether MONTERO goes in, where each came from, the target's Qt and Engine release, the mods, the overlay and its digest, who owns Engine's preload, the [internal drive](../scripts/build_scripts/BUILD_MPC.md#internal-drive), the health probe and the Settings entry, each `effective` or why not, whether the rootfs would be rebuilt, and the layers and snapshots that depend on it. It locks and writes nothing. `build inspect` reports the plan the build followed, and `inspect` the one recorded in `instance.env`, in the same form; an instance from before profiles is reported with MONTERO alone. See [Profiles](BUILDING.md#profiles).
 
 | Refused plan | Status | Code |
 | --- | --- | --- |
@@ -364,6 +425,8 @@ The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside th
 | `ci` asking for `qengine-settings` on a release it is not fitted to | `unsupported` | `settings_unsupported` |
 | An overlay with something it may not replace | `invalid_request` | `overlay_refused` |
 | `--preload-owner launcher` for a firmware without Engine | `unsupported` | `preload_owner_unsupported` |
+| `--internal-drive` for a product without one, or on the other generation's firmware | `unsupported` | `internal_drive_unsupported` |
+| A writable disk that is a link to a file that is not there | `invalid_request` | `disk_link_broken` |
 | A change to a kept rootfs without `--force` | `conflict` | `rebuild_required` |
 
 A build started with a plan `new_instance.sh` refuses fails before any container runs, with the same message.
@@ -591,7 +654,7 @@ So is a splash screen, and Engine's is brighter than the first page after it. To
 The result also has `still_ms`, `waited_ms`, `frames`, the display's size, the region watched and `changes`. `changing` lists up to eight areas that kept changing, most often first. A wait that times out fails with `screen_unstable` and the same details, so `changing` is where to look for what to ignore, or with `screen_dark` when the screen was still but not lit enough. Time the guest spends paused does not count as still.
 
 ## Python
-`python/` holds a client that runs `qengine` with argument arrays and `--json`, maps statuses and error codes to exceptions, and offers a session context manager that collects and stops even when the body raises. Pass `stop_force=True` where the disks do not matter, since a stop otherwise waits for a power-off inMusic's firmware never makes. `start --from` is `from_snapshot`, `Session.snapshot` makes a snapshot, and `RestoreFailed.reason` holds the last attempt's reason. `python/examples/first_slice.py` boots an instance of any family with an application recorded, checks it is stable and takes a screenshot:
+`python/` holds a client that runs `qengine` with argument arrays and `--json`, maps statuses and error codes to exceptions, and offers a session context manager that collects and stops even when the body raises. Pass `stop_force=True` where the disks do not matter, since a stop otherwise waits for a power-off inMusic's firmware never makes. `start --from` is `from_snapshot`, `drive` and `read_only_drive` take one image or a list, `Session.snapshot` makes a snapshot, and `RestoreFailed.reason` holds the last attempt's reason. `python/examples/first_slice.py` boots an instance of any family with an application recorded, checks it is stable and takes a screenshot:
 
 ```sh
 uv run --project python python python/examples/first_slice.py api-boot-jp24 --accel hvf --out build/boot.1
@@ -627,6 +690,7 @@ uv run --project python python python/examples/host_service.py acvg-3.11.0 --out
 | `QMP_EVENT_SOCKET` | A second QMP monitor, so one client can follow events while others send commands |
 | `SNAPSHOT=1` | Writes nothing back to the disks |
 | `LAYER_DIR` | Opens `rootfs.qcow2`, `data.qcow2` and any `sd.qcow2` in this directory in place of the instance's images; not with `SNAPSHOT=1` |
+| `EXTRA_DRIVES` | Drives for this run, space separated, as `SERIAL:rw:PATH` or `SERIAL:ro:PATH`, with a serial of `qengine-` and 12 hex digits. With `LAYER_DIR` a `rw` one is opened from `drive-HEX.qcow2` there |
 | `LOADVM` | Resumes the state saved under this tag in `LAYER_DIR` |
 | `START_PAUSED=1` | Starts the guest paused, until QMP `cont` |
 | `DIAG_LOG` | A virtio-serial port named `org.qengine.diag`, whose output QEMU appends to this file |

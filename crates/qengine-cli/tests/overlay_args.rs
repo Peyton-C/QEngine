@@ -335,6 +335,166 @@ fn both_refuse_the_same_settings() {
     }
 }
 
+const SERIALS: [&str; 5] = [
+    "qengine-0123456789ab",
+    "qengine-ffffffffffff",
+    "qengine-000000000000",
+    "qengine-00000000000a",
+    "qengine-00000000000b",
+];
+
+/// Raw images named by hand, and EXTRA_DRIVES for the modes given.
+fn drives(root: &Root, modes: &[&str]) -> (Vec<String>, String) {
+    let paths: Vec<String> = (0..modes.len())
+        .map(|i| {
+            let p = root.path().join(format!("drive{i}.img"));
+            fs::write(&p, vec![0u8; 1024 * (i + 1)]).unwrap();
+            p.display().to_string()
+        })
+        .collect();
+    let entry = |(i, m): (usize, &&str)| format!("{}:{m}:{}", SERIALS[i], paths[i]);
+    let value: Vec<String> = modes.iter().enumerate().map(entry).collect();
+    (paths, value.join(" "))
+}
+
+/// The drives of a run come after the instance's disks and change nothing else,
+/// and both sides build the same arguments of them.
+#[test]
+fn extra_drives_follow_the_disks_of_every_family() {
+    let root = Root::new();
+    let (paths, value) = drives(&root, &["rw", "ro", "rw", "ro"]);
+    for (name, roles) in families(&root) {
+        let plain = launch(&root, name, &[], &env(&[])).argv.unwrap();
+        let empty = launch(&root, name, &[], &env(&[("EXTRA_DRIVES", "")])).argv.unwrap();
+        assert_eq!(empty, plain, "{name}");
+        let dir = overlays(&root, name, roles);
+        for i in [0, 2] {
+            let overlay = format!("drive-{}.qcow2", &SERIALS[i]["qengine-".len()..]);
+            fs::write(dir.join(overlay), b"overlay").unwrap();
+        }
+        let d = dir.display().to_string();
+        for layer in [None, Some(&d)] {
+            let mut e = env(&[("EXTRA_DRIVES", &value)]);
+            if let Some(d) = layer {
+                e.insert("LAYER_DIR".into(), d.to_string());
+            }
+            let r = launch(&root, name, &[], &e);
+            let argv = r.argv.unwrap_or_else(|| panic!("{name}: {}", r.stderr));
+            let report = inspect(&root, name, &e);
+            assert_eq!(argv[1..], strings(&report["launch"]["qemu_argv"])[1..], "{name}");
+
+            let mut want: Vec<String> = Vec::new();
+            for (i, path) in paths.iter().enumerate() {
+                let file = match (i % 2 == 0, layer) {
+                    (true, Some(d)) => format!(
+                        "if=none,file={d}/drive-{}.qcow2,format=qcow2,discard=unmap,id=extra{i}",
+                        &SERIALS[i]["qengine-".len()..]
+                    ),
+                    (true, None) => format!("if=none,file={path},format=raw,id=extra{i}"),
+                    (false, _) => format!("if=none,file={path},format=raw,readonly=on,id=extra{i}"),
+                };
+                want.extend([
+                    "-drive".into(),
+                    file,
+                    "-device".into(),
+                    format!("virtio-blk-device,drive=extra{i},serial={}", SERIALS[i]),
+                ]);
+            }
+            let at = argv.iter().position(|a| *a == want[1]).unwrap() - 1;
+            assert_eq!(argv[at..at + want.len()], want, "{name}");
+            assert_eq!(argv[at + want.len()], "-netdev", "{name}: right after the disks");
+            let last = launch::drive_id(roles.last().unwrap());
+            assert_eq!(argv[at - 1], format!("virtio-blk-device,drive={last}"), "{name}");
+            let mut rest = argv.clone();
+            rest.drain(at..at + want.len());
+            if layer.is_none() {
+                assert_eq!(rest, plain, "{name}");
+            }
+
+            let l = &report["launch"]["drives"];
+            assert_eq!(l.as_array().unwrap().len(), 4);
+            assert_eq!((&l[1]["read_only"], &l[1]["overlay"]), (&json!(true), &Value::Null));
+            assert_eq!((&l[2]["path"], &l[2]["size"]), (&json!(paths[2]), &json!(3072)));
+            assert_eq!(l[0]["overlay"].is_null(), layer.is_none());
+        }
+    }
+}
+
+#[test]
+fn both_refuse_the_same_drives() {
+    let root = Root::new();
+    root.add_fixture("modern-arm64", "a");
+    let (paths, _) = drives(&root, &["rw"]);
+    let (good, s) = (&paths[0], SERIALS[0]);
+    let odd = |name: &str| {
+        let p = root.path().join(name);
+        fs::write(&p, b"x").unwrap();
+        format!("{s}:rw:{}", p.display())
+    };
+    let five: Vec<String> = SERIALS.iter().map(|s| format!("{s}:ro:{good}")).collect();
+    let bad: Vec<String> = vec![
+        good.clone(),
+        format!("{s}:{good}"),
+        format!("{s}:rx:{good}"),
+        format!("{s}::{good}"),
+        format!("{s}:rw:"),
+        format!("{s}:rw:{}", &good[1..]),
+        format!("qengine-0123456789AB:rw:{good}"),
+        format!("qengine-0123456789a:rw:{good}"),
+        format!("qengine-0123456789abc:rw:{good}"),
+        format!("x,drive=rootfs:rw:{good}"),
+        // Every one of these files exists, so it is the name that is refused.
+        odd("a,readonly=off"),
+        odd("a b"),
+        odd("a*"),
+        odd("a?"),
+        odd("a[b"),
+        odd("a\\b"),
+        odd("a'b"),
+        odd("a\"b"),
+        odd("a\tb"),
+        odd("a\nb"),
+        format!("{s}:rw:{good} {s}:ro:{good}"),
+        five.join(" "),
+        // Between two, where a space would do.
+        five[..2].join("\t"),
+        format!("{s}:ro:{good}\n"),
+    ];
+    let refused = |value: &str, layer: Option<&str>, code: &str| {
+        let mut e = env(&[("EXTRA_DRIVES", value)]);
+        if let Some(d) = layer {
+            e.insert("LAYER_DIR".into(), d.into());
+        }
+        let r = launch(&root, "a", &[], &e);
+        assert_eq!((r.code, &r.argv), (Some(1), &None), "{value:?}");
+        assert!(r.stderr.contains("ERROR: "), "{value:?}: {}", r.stderr);
+        let report = inspect(&root, "a", &e);
+        assert_eq!(codes(&report["launch"]["problems"]), [code], "{value:?}");
+        assert_eq!(report["launchable_here"], false, "{value:?}");
+    };
+    for value in &bad {
+        refused(value, None, "invalid_drives");
+    }
+    refused(
+        &format!("{s}:rw:{}", root.path().join("gone.img").display()),
+        None,
+        "drive_missing",
+    );
+    refused(&format!("{s}:ro:{}", root.path().display()), None, "drive_missing");
+    // A layer that has no overlay for a drive that is to be written.
+    let layer = overlays(&root, "a", &["rootfs", "data"]).display().to_string();
+    refused(&format!("{s}:rw:{good}"), Some(&layer), "overlay_missing");
+    // Four is allowed, and more than one space between them.
+    let four = [
+        &five[..3],
+        &[odd("\u{e9}t\u{e9}\u{a0}$x;(1)&.img").replacen(s, SERIALS[3], 1)],
+    ]
+    .concat();
+    let e = env(&[("EXTRA_DRIVES", &format!(" {} ", four.join("  ")))]);
+    let argv = launch(&root, "a", &[], &e).argv.unwrap();
+    assert_eq!(argv[1..], strings(&inspect(&root, "a", &e)["launch"]["qemu_argv"])[1..]);
+}
+
 /// An overlay that is not there stops the launcher. Inspection names it, and
 /// still plans the launch, which a restore compares before it copies them.
 #[test]
@@ -908,21 +1068,62 @@ fn snapshot_support_follows_the_launch() {
             &[],
             gen1,
         ),
-        // KVM, for either architecture.
+        // KVM, by product and architecture.
         (
             &pi,
-            &[vnc, arm64, ("DEVICE", "engine")],
-            Some("JP24"),
-            Unsupported,
-            &["kvm"],
+            &[vnc, armhf, ("DEVICE", "engine"), ("KERNEL_IMG", &hda)],
+            Some("JC11S"),
+            Supported,
+            &[],
             same,
         ),
         (
             &pi,
             &[vnc, armhf, ("DEVICE", "engine"), ("KERNEL_IMG", &hda)],
             Some("JP11"),
+            Untested,
+            &["product_untested_kvm"],
+            same,
+        ),
+        (
+            &pi,
+            &[vnc, armhf, ("DEVICE", "mpc"), ("KERNEL_IMG", &hda)],
+            Some("ACVA"),
+            Supported,
+            &[],
+            gen1,
+        ),
+        (
+            &pi,
+            &[vnc, armhf, ("DEVICE", "mpc"), ("KERNEL_IMG", &hda)],
+            Some("ACV8"),
+            Untested,
+            &["product_untested_kvm"],
+            gen1,
+        ),
+        (
+            &pi,
+            &[vnc, armhf, ("DEVICE", "engine"), ("KERNEL_IMG", &hda)],
+            None,
+            Untested,
+            &["product_untested_kvm"],
+            same,
+        ),
+        (
+            &pi,
+            &[vnc, arm64, ("DEVICE", "engine")],
+            Some("JP24"),
+            Untested,
+            &["product_untested_kvm"],
+            same,
+        ),
+        // What cannot be saved cannot under KVM either.
+        (
+            &pi,
+            &[gl, armhf, ("DEVICE", "engine"), ("KERNEL_IMG", &hda)],
+            Some("JC11S"),
             Unsupported,
-            &["kvm"],
+            &["virgl"],
             same,
         ),
         // HVF, by product. Its 32-bit guests run under TCG.

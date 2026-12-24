@@ -17,6 +17,7 @@
 //! so a stale record cannot signal whatever now holds its PID.
 
 use crate::compat_record;
+use crate::drive::{self, Contents, Fingerprint};
 use crate::error::{Error, Result, Status};
 use crate::host::Host;
 use crate::hostservice;
@@ -113,6 +114,54 @@ pub struct StartOptions {
     pub no_host_services: bool,
     #[serde(default)]
     pub allow_remote_host_service: bool,
+    /// --drive, raw images the guest may write to.
+    #[serde(default)]
+    pub drives: Vec<PathBuf>,
+    /// --read-only-drive.
+    #[serde(default)]
+    pub read_only_drives: Vec<PathBuf>,
+}
+
+/// Where what a guest writes to a drive ends up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Writes {
+    /// The image itself.
+    File,
+    /// An overlay kept in the session's layer.
+    Layer,
+    /// An overlay of the session's own, gone with it.
+    Copy,
+    /// QEMU's temporary files, gone with the process.
+    Dropped,
+    /// It writes nothing: the drive is read-only.
+    #[default]
+    None,
+}
+
+/// A drive of the user's as a session has it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SessionDrive {
+    pub serial: String,
+    /// The image, by its canonical path.
+    pub path: PathBuf,
+    /// What the guest finds the whole disk as.
+    pub guest_path: String,
+    pub size_bytes: u64,
+    pub read_only: bool,
+    pub writes: Writes,
+    /// What was on it when the session started.
+    #[serde(flatten)]
+    pub contents: Contents,
+    /// The image as it was then, for a snapshot to be held to.
+    pub image: Fingerprint,
+    pub device: u64,
+    pub inode: u64,
+    /// Whether this start put it on its layer, which is undone if the guest
+    /// never runs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -336,6 +385,12 @@ pub struct Record {
     /// left held. False in a record from before it could.
     #[serde(default)]
     pub input_release: bool,
+    /// The user's own images it has as drives, in the order the guest has them.
+    #[serde(default)]
+    pub drives: Vec<SessionDrive>,
+    /// What to know about them, each with a code and a message.
+    #[serde(default)]
+    pub drive_warnings: Vec<Value>,
     /// Fields a later qengine wrote. Kept, so an update by this one does not
     /// erase them.
     #[serde(flatten)]
@@ -958,6 +1013,8 @@ fn session_env(paths: &Paths, id: &str, channel: &str, o: &StartOptions) -> BTre
     for key in ["LAYER_DIR", "LOADVM", "START_PAUSED"] {
         env.insert(key.into(), String::new());
     }
+    // As are drives nobody looked at or locked.
+    env.insert("EXTRA_DRIVES".into(), String::new());
     // Emptied too until the network is known; see network::env.
     env.extend(network::env(&Network::default(), None));
     if !o.forwards.is_empty() {
@@ -1043,6 +1100,9 @@ pub fn snapshot_against(
     let id = new_id()?;
     let paths = Paths::new(&state_root(repo), &runtime_root(), &id);
     let mut env = session_env(&paths, &id, &file.channel, &options);
+    if !file.drives.is_empty() {
+        env.insert("EXTRA_DRIVES".into(), store::drives_env(&file.drives));
+    }
     // What start would say of the network, by the same rules.
     let (net, net_problem) = match network_for(&options, Before::Snapshot(origin_network(repo, &file).as_ref()), &paths)
     {
@@ -1070,8 +1130,10 @@ pub fn snapshot_against(
     let compared_with = json!({
         "display": options.display, "gl": options.gl, "mode": report.launch.display.mode, "network": net,
     });
-    let mut also = Vec::new();
-    also.extend(report.problems.iter().chain(&report.launch.problems));
+    // The launch misses a drive that is gone as well, which the snapshot's own
+    // report says already.
+    let all = report.problems.iter().chain(&report.launch.problems);
+    let mut also: Vec<_> = all.filter(|n| n.code != "drive_missing").collect();
     if report.snapshot_support.snapshots == launch::Support::Unsupported {
         also.extend(&report.snapshot_support.reasons);
     }
@@ -1092,7 +1154,12 @@ pub fn snapshot_against(
             let mut v = cheap;
             v["compared_with"] = compared_with;
             v["usable"] = json!(false);
-            if let Some(p) = v["problems"].as_array_mut() {
+            // A launch without one of its drives resolves to nothing, and that is
+            // said above.
+            let told = |p: &Vec<Value>| p.iter().any(|n| n["code"] == "drive_missing");
+            if !v["problems"].as_array().is_some_and(told)
+                && let Some(p) = v["problems"].as_array_mut()
+            {
                 p.push(json!({ "code": e.code, "message": e.message }));
             }
             v
@@ -1174,13 +1241,15 @@ fn free_port(claimed: &[(String, u16)], taken: &[u16]) -> Result<u16> {
     Err(Error::conflict("port_unavailable", "found no free loopback port"))
 }
 
-/// Check a layer about to be booted again, which is this start's by now.
+/// Check a layer about to be booted again with these drives, which is this
+/// start's by now.
 fn reopen_layer(
     state_root: &Path,
     dir: &Path,
     name: &str,
     report: &instance::InstanceReport,
     build_id: Option<&str>,
+    drives: &[Attached],
 ) -> Result<()> {
     let file = store::LayerFile::read(dir)?;
     file.whole()?;
@@ -1196,16 +1265,34 @@ fn reopen_layer(
     if !changed.is_empty() {
         return Err(compat_record::base_changed(name, &changed));
     }
+    for a in drives {
+        store::reopen_drive(&file, &a.stored)?;
+    }
     // A session that ended while a snapshot was being made leaves the state in
     // the overlays, and killed in the middle of it, clusters nothing refers to.
-    let interrupted = file
-        .last_session
-        .as_ref()
-        // A record that is gone cannot say, and looking costs little.
-        .is_some_and(|s| {
-            read_record(&state_root.join(s)).map_or(true, |r| r.operation.is_some() || r.interrupted.is_some())
-        });
-    store::drop_snapshots(&store::qemu_img(&report.launch)?, dir, &file.disks, interrupted)?;
+    // A record that is gone cannot say, and looking costs little.
+    let last = file.last_session.as_ref().map(|s| read_record(&state_root.join(s)));
+    let interrupted = last.as_ref().is_some_and(|r| {
+        r.as_ref()
+            .map_or(true, |r| r.operation.is_some() || r.interrupted.is_some())
+    });
+    // qemu-img opens the image under an overlay too, so those of the drives that
+    // are not attached now wait until they are, and are looked at then whatever
+    // became of the last session, which did not have them.
+    let role = |d: &store::StoredDrive| drive::role_of(&d.serial);
+    let away = |s: &store::StoredDisk| {
+        file.drives.iter().any(|d| role(d) == s.role) && !drives.iter().any(|a| role(&a.stored) == s.role)
+    };
+    let back = |s: &store::StoredDisk| {
+        file.drives.iter().any(|d| {
+            role(d) == s.role && !matches!(&last, Some(Ok(r)) if r.drives.iter().any(|had| had.serial == d.serial))
+        })
+    };
+    let here = file.disks.iter().filter(|s| !away(s)).cloned();
+    let (returning, kept): (Vec<_>, Vec<_>) = here.partition(back);
+    let qemu_img = store::qemu_img(&report.launch)?;
+    store::drop_snapshots(&qemu_img, dir, &kept, interrupted)?;
+    store::drop_snapshots(&qemu_img, dir, &returning, true)?;
     Ok(())
 }
 
@@ -1225,6 +1312,18 @@ fn replace_unfinished(repo: &Repo, instance: &str, name: &str, dir: &Path) -> Re
         return Err(exists());
     }
     store::remove_locked(repo, store::What::Layer, instance, name, lock).map(|_| ())
+}
+
+/// Take the drives this start put on a layer off it again, when the guest never
+/// ran: else their images would have a dependent that nobody ever wrote. The
+/// caller says so and holds the layer, and without its lock they stay.
+fn take_back_drives(r: &Record, lock: Option<&store::EntryLock>) {
+    let dir = r.disks.as_ref().and_then(|d| d.directory.as_ref());
+    if let (Some(dir), Some(_)) = (dir, lock) {
+        for d in r.drives.iter().filter(|d| d.added) {
+            let _ = store::drop_drive_locked(dir, &d.serial);
+        }
+    }
 }
 
 /// Take away what a session wrote to that nothing keeps: its copy, or the layer
@@ -1360,6 +1459,8 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         network: Default::default(),
         input: None,
         input_release: false,
+        drives: Vec::new(),
+        drive_warnings: Vec::new(),
         extra: BTreeMap::new(),
     };
     record.event("reserved");
@@ -1476,6 +1577,18 @@ fn last_reason(r: &Record) -> Value {
 /// Options that contradict each other, before anything is read.
 fn check_options(o: &StartOptions) -> Result<()> {
     let bad = |m: &str| Err(Error::invalid("invalid_arguments", m));
+    let drives = o.drives.len() + o.read_only_drives.len();
+    if drives > 0 && o.from.is_some() {
+        return bad(
+            "a snapshot brings its own drives, the ones its guest had; --from goes with neither --drive nor --read-only-drive",
+        );
+    }
+    if drives > drive::MAX {
+        return Err(Error::invalid(
+            "invalid_arguments",
+            format!("{drives} drives were given, and {} is the most", drive::MAX),
+        ));
+    }
     if o.ephemeral && (o.layer.is_some() || o.from.is_some() || o.write_base) {
         return bad("--ephemeral keeps nothing; it goes with neither --layer, --from nor --write-base");
     }
@@ -1588,6 +1701,12 @@ fn vet(name: &str, report: &instance::InstanceReport, options: &StartOptions) ->
     Ok(())
 }
 
+/// Whether the instance's udev rules let its application see drives added for a
+/// run: those built since they do say so.
+fn drives_offered(report: &instance::InstanceReport) -> bool {
+    (report.config.iter()).any(|k| k.key == "DRIVES_OFFERED" && k.value.as_deref() == Some("1"))
+}
+
 /// A snapshot a start is about to resume, read and locked.
 struct From {
     file: store::SnapshotFile,
@@ -1620,6 +1739,193 @@ fn vet_snapshot(
     ))
 }
 
+impl SessionDrive {
+    /// As a layer or a snapshot keeps it.
+    pub fn stored(&self) -> store::StoredDrive {
+        store::StoredDrive {
+            serial: self.serial.clone(),
+            path: self.path.clone(),
+            read_only: self.read_only,
+            image: self.image.clone(),
+            ..Default::default()
+        }
+    }
+}
+
+/// The drives of a start: opened once, and everything after asked of what was
+/// opened rather than of the path.
+struct Drives {
+    /// Whether the guest writes to the images themselves.
+    direct: bool,
+    all: Vec<Attached>,
+}
+
+struct Attached {
+    image: drive::Image,
+    stored: store::StoredDrive,
+}
+
+impl Drives {
+    /// Open what the options or the snapshot name, and refuse what no guest may
+    /// have. Nothing is locked or made yet.
+    fn open(repo: &Repo, state: &Path, o: &StartOptions, from: Option<&store::SnapshotFile>) -> Result<Drives> {
+        let direct = !o.ephemeral && o.layer.is_none() && o.from.is_none();
+        let wanted: Vec<(PathBuf, bool)> = match from {
+            Some(f) => f.drives.iter().map(|d| (d.path.clone(), d.read_only)).collect(),
+            None => (o.drives.iter().map(|p| (p.clone(), false)))
+                .chain(o.read_only_drives.iter().map(|p| (p.clone(), true)))
+                .collect(),
+        };
+        let mut all: Vec<Attached> = Vec::new();
+        for (path, read_only) in wanted {
+            let image = drive::open(&path, direct && !read_only)?;
+            if let Some(a) = all
+                .iter()
+                .find(|a| (a.image.dev, a.image.ino) == (image.dev, image.ino))
+            {
+                return Err(Error::invalid(
+                    "invalid_arguments",
+                    format!("{} was given twice, once as {}", path.display(), a.image.path.display()),
+                ));
+            }
+            drive::refuse_instance_disk(repo, state, &image)?;
+            all.push(Attached {
+                stored: store::StoredDrive {
+                    serial: image.serial.clone(),
+                    path: image.path.clone(),
+                    read_only,
+                    ..Default::default()
+                },
+                image,
+            });
+        }
+        Ok(Drives { direct, all })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.all.is_empty()
+    }
+
+    fn env(&self) -> String {
+        store::drives_env(self.all.iter().map(|a| &a.stored))
+    }
+
+    /// The guest finds its own disks by filesystem and partition IDs, so a copy
+    /// of one of them on a drive could be mounted in its place, or be formatted
+    /// by the units that prepare it.
+    fn refuse_shared_ids(&self, plan: &launch::LaunchPlan) -> Result<()> {
+        if self.is_empty() {
+            return Ok(());
+        }
+        let mut all: Vec<(String, Contents)> = Vec::new();
+        for d in &plan.disks {
+            let contents = fs::File::open(&d.path.value)
+                .and_then(|f| drive::probe(&f))
+                .map_err(|e| Error::io("reading", Path::new(&d.path.value), e))?;
+            all.push((format!("the instance's {} disk", d.role), contents));
+        }
+        all.extend((self.all.iter()).map(|a| (a.image.path.display().to_string(), a.image.contents.clone())));
+        drive::refuse_shared_ids(&all)
+    }
+
+    /// Take each image for as long as the guest may use it, and only then look
+    /// at what it is: alone when the guest writes to it, else beside others that
+    /// only read it.
+    fn lock(&mut self, repo: &Repo, state: &Path, id: &str) -> Result<()> {
+        for a in &mut self.all {
+            let writes = self.direct && !a.stored.read_only;
+            a.image.lock(writes).map_err(|e| {
+                let sessions: Vec<String> = list_records(state)
+                    .into_iter()
+                    .filter(|r| r.id != id && !effective_state(r).terminal())
+                    .filter(|r| (r.drives.iter()).any(|d| (d.device, d.inode) == (a.image.dev, a.image.ino)))
+                    .map(|r| r.id)
+                    .collect();
+                match e.code == "drive_busy" {
+                    true => e.with_details(json!({ "path": a.stored.path, "sessions": sessions })),
+                    false => e,
+                }
+            })?;
+            if !a.image.is_current() {
+                return Err(Error::conflict(
+                    "drive_swapped",
+                    format!(
+                        "{} was replaced by another file while it was being opened",
+                        a.stored.path.display()
+                    ),
+                ));
+            }
+            a.stored.image = a.image.fingerprint()?;
+            a.image.recheck(writes)?;
+            if writes {
+                let on_it = store::drive_dependents(repo, &a.image, &a.stored.image)?;
+                if !on_it.is_empty() {
+                    return Err(Error::conflict(
+                        "dependents_exist",
+                        format!(
+                            "{} lies under {}, which a guest that writes to it would make unusable; attach it with --layer or --ephemeral, or let go of it with `qengine layer drop-drive`",
+                            a.stored.path.display(),
+                            on_it.names().join(", ")
+                        ),
+                    )
+                    .with_details(json!({
+                        "path": a.stored.path, "layers": on_it.layers, "snapshots": on_it.snapshots,
+                    })));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The session's record of them.
+    fn report(&self, mode: DiskMode, added: &[String]) -> Vec<SessionDrive> {
+        self.all
+            .iter()
+            .map(|a| SessionDrive {
+                serial: a.stored.serial.clone(),
+                path: a.stored.path.clone(),
+                guest_path: format!("/dev/disk/by-id/virtio-{}", a.stored.serial),
+                size_bytes: a.image.size,
+                read_only: a.stored.read_only,
+                writes: match mode {
+                    _ if a.stored.read_only => Writes::None,
+                    DiskMode::Base => Writes::File,
+                    DiskMode::Ephemeral => Writes::Dropped,
+                    DiskMode::Layer => Writes::Layer,
+                    DiskMode::Copy => Writes::Copy,
+                },
+                contents: a.image.contents.clone(),
+                image: a.stored.image.clone(),
+                device: a.image.dev,
+                inode: a.image.ino,
+                added: added.contains(&a.stored.serial),
+            })
+            .collect()
+    }
+}
+
+/// Whether the images of a session's drives are still what it started with. The
+/// lock keeps other sessions off them, and nobody who mounts one or copies over
+/// it. They are returned locked, beside the session, so that when it ends no
+/// other can write to one before the caller has recorded what lies on it.
+pub fn drives_unchanged(r: &Record) -> Result<Vec<drive::Image>> {
+    let mut held = Vec::new();
+    for d in &r.drives {
+        let mut now = drive::open(&d.path, false)?;
+        now.lock(false)?;
+        if (now.dev, now.ino) != (d.device, d.inode) {
+            return Err(Error::conflict(
+                "drive_swapped",
+                format!("{} is another file than session {} has", d.path.display(), r.id),
+            ));
+        }
+        d.stored()
+            .unchanged(&now.fingerprint()?, &format!("session {}", r.id))?;
+        held.push(now);
+    }
+    Ok(held)
+}
+
 /// The overlays a start writes to, held from here on, and removed again unless
 /// the session takes them over when the start made them.
 struct Held<'a> {
@@ -1629,6 +1935,8 @@ struct Held<'a> {
     /// None once passed on.
     lock: Option<store::EntryLock>,
     made: Option<Made>,
+    /// Drives this start put on the layer.
+    added: Vec<String>,
 }
 
 /// What a start made and has to take back when it fails.
@@ -1639,6 +1947,12 @@ enum Made {
 
 impl Drop for Held<'_> {
     fn drop(&mut self) {
+        if self.lock.is_some() && self.made.is_none() {
+            // Else the images would have a dependent that no guest ever wrote.
+            for serial in &self.added {
+                let _ = store::drop_drive_locked(&self.dir, serial);
+            }
+        }
         let (Some(made), Some(lock)) = (self.made.take(), self.lock.take()) else {
             return;
         };
@@ -1718,6 +2032,8 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     };
     let channel = early.as_ref().map_or_else(|| id.clone(), |f| f.channel.clone());
 
+    let mut drives = Drives::open(req.repo, &state, &req.options, early.as_ref())?;
+
     // Forwards that name their host port are fixed now, and those that leave it
     // open once nothing else is choosing one.
     let specs = req.options.forwards.clone();
@@ -1737,6 +2053,9 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     };
     let (mut net, net_env) = network_for(&req.options, before, &paths)?;
     env.extend(net_env);
+    if !drives.is_empty() {
+        env.insert("EXTRA_DRIVES".into(), drives.env());
+    }
 
     // Resolve first. Nothing is created or locked for a launch that cannot work.
     let caller_env: BTreeMap<String, String> = std::env::vars().collect();
@@ -1823,6 +2142,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             let lock = store::lock_entry(req.repo, store::What::Snapshot, &instance_name, n, false)?;
             let dir = store::entry_dir(req.repo, store::What::Snapshot, &instance_name, n)?;
             let file = store::SnapshotFile::read(&dir)?;
+            file.whole()?;
             if early.as_ref().is_some_and(|e| e.tag != file.tag) {
                 return Err(Error::conflict(
                     "snapshot_busy",
@@ -1833,6 +2153,24 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         }
         None => None,
     };
+
+    drives.lock(req.repo, &state, &id)?;
+    drives.refuse_shared_ids(&report.launch)?;
+    if let Some(f) = &from {
+        // Its overlays and its guest's memory belong to what was in the images.
+        for (a, was) in drives.all.iter().zip(&f.file.drives) {
+            if a.stored.serial != was.serial {
+                return Err(Error::conflict(
+                    "drive_changed",
+                    format!(
+                        "{} leads somewhere else than when the snapshot was made",
+                        was.path.display()
+                    ),
+                ));
+            }
+            was.unchanged(&a.stored.image, &format!("snapshot {}", f.file.name))?;
+        }
+    }
 
     // Before the lock other starts wait for, since a look can take a second. A
     // service may well be started later, so none that is missing is refused.
@@ -1907,7 +2245,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         let name = req.options.layer.as_deref().unwrap_or_default();
         if dir.exists() {
             let l = store::lock_entry(req.repo, store::What::Layer, &instance_name, name, true)?;
-            reopen_layer(&state, dir, name, &report, build_id.as_deref())?;
+            reopen_layer(&state, dir, name, &report, build_id.as_deref(), &drives.all)?;
             // Again now that it is held: another session may have been on it
             // since, isolated.
             let net_env;
@@ -1919,11 +2257,20 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                 dir: dir.clone(),
                 lock: Some(l),
                 made: None,
+                added: Vec::new(),
             });
+            let h = held.as_mut().expect("just set");
+            let qemu_img = store::qemu_img(&report.launch)?;
+            for a in drives.all.iter().filter(|a| !a.stored.read_only) {
+                if store::add_drive(&qemu_img, dir, &a.stored)? {
+                    h.added.push(a.stored.serial.clone());
+                }
+            }
         } else {
             let base = compat_record::base_of(&report.launch, build_id.as_deref())?;
             let new = store::Staging::new(req.repo, store::What::Layer, &instance_name)?;
-            let disks = store::create_overlays(&store::qemu_img(&report.launch)?, &report.launch, &new.dir)?;
+            let qemu_img = store::qemu_img(&report.launch)?;
+            let disks = store::create_overlays(&qemu_img, &report.launch, &new.dir)?;
             store::LayerFile {
                 name: name.to_string(),
                 instance: instance_name.clone(),
@@ -1936,6 +2283,9 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                 ..Default::default()
             }
             .write(&new.dir)?;
+            for a in drives.all.iter().filter(|a| !a.stored.read_only) {
+                store::add_drive(&qemu_img, &new.dir, &a.stored)?;
+            }
             let (dir, l) = new.publish(name)?;
             held = Some(Held {
                 repo: req.repo,
@@ -1943,6 +2293,9 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                 dir,
                 lock: Some(l),
                 made: Some(Made::Layer(name.to_string())),
+                added: (drives.all.iter().filter(|a| !a.stored.read_only))
+                    .map(|a| a.stored.serial.clone())
+                    .collect(),
             });
             layer_created = true;
         }
@@ -1961,7 +2314,9 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     }
     // An isolated guest runs nothing before the supervisor has seen that the
     // QEMU which came up is isolated.
-    if net.network.mode == Mode::Isolated {
+    // The same goes for one with drives, before the supervisor has seen that QEMU
+    // opened the very files this start looked at and locked.
+    if net.network.mode == Mode::Isolated || !drives.is_empty() {
         env.insert("START_PAUSED".into(), "1".into());
     }
     if !req.options.forwards.is_empty() {
@@ -2040,6 +2395,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                         ..d.clone()
                     })
                     .collect(),
+                drives: f.file.drives.iter().filter(|d| !d.read_only).cloned().collect(),
                 network: Some(net.network.mode),
                 ..Default::default()
             }
@@ -2051,6 +2407,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                 dir,
                 lock: Some(l),
                 made: Some(Made::Layer(name.clone())),
+                added: Vec::new(),
             });
             layer_created = true;
         }
@@ -2088,6 +2445,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             lock: Some(store::make_locked_dir(&paths.disks())?),
             dir: paths.disks(),
             made: Some(Made::Copy),
+            added: Vec::new(),
         });
     }
 
@@ -2107,13 +2465,21 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             expires_unix,
         }
     });
+    let disk_mode = match (&layer_dir, &from) {
+        (Some(_), _) => DiskMode::Layer,
+        (None, Some(_)) => DiskMode::Copy,
+        (None, None) if plan.snapshot => DiskMode::Ephemeral,
+        (None, None) => DiskMode::Base,
+    };
+    let of_drives = plan.drives.iter().map(|d| DiskFile {
+        role: drive::role_of(&d.serial),
+        path: PathBuf::from(d.overlay.as_ref().unwrap_or(&d.path)),
+        base: d.overlay.as_ref().map(|_| PathBuf::from(&d.path)),
+        source: "drive".into(),
+        read_only: d.read_only || plan.snapshot,
+    });
     let disks = Disks {
-        mode: match (&layer_dir, &from) {
-            (Some(_), _) => DiskMode::Layer,
-            (None, Some(_)) => DiskMode::Copy,
-            (None, None) if plan.snapshot => DiskMode::Ephemeral,
-            (None, None) => DiskMode::Base,
-        },
+        mode: disk_mode,
         layer: req.options.layer.clone(),
         layer_created,
         directory: disks_dir.clone(),
@@ -2132,6 +2498,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                     read_only: plan.snapshot,
                 }
             })
+            .chain(of_drives)
             .collect(),
         instance_lock: mode,
     };
@@ -2228,8 +2595,35 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         network: net.network.clone(),
         input: None,
         input_release: true,
+        drives: drives.report(disk_mode, held.as_ref().map_or(&[], |h| &h.added)),
+        drive_warnings: Vec::new(),
         extra: BTreeMap::new(),
     };
+    if !drives.is_empty() && !drives_offered(&report) {
+        record.drive_warnings.push(json!({
+            "code": "drive_not_offered",
+            "message": format!(
+                "{instance_name} was built before QEngine let its application see such drives: the disk is there and nothing offers it; build it again with --force"
+            ),
+        }));
+    }
+    let unplugged: Vec<PathBuf> = (layer_dir.iter())
+        .filter_map(|d| store::LayerFile::read(d).ok())
+        .flat_map(|l| l.drives)
+        .filter(|d| !record.drives.iter().any(|r| r.serial == d.serial))
+        .map(|d| d.path)
+        .collect();
+    if !unplugged.is_empty() {
+        record.drive_warnings.push(json!({
+            "code": "layer_drives_unplugged",
+            "message": format!(
+                "layer {} also holds changes to {}, which this start does not attach",
+                req.options.layer.as_deref().unwrap_or_default(),
+                unplugged.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(", ")
+            ),
+            "paths": unplugged,
+        }));
+    }
     record.event(format!(
         "created; lock {} {}",
         lock.path.display(),
@@ -2311,6 +2705,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     made_dirs.keep = true;
     if let Some(h) = &mut held {
         h.made = None;
+        h.added.clear();
     }
     if let Some(d) = &layer_dir {
         let _ = store::LayerFile::read(d).and_then(|mut l| {
@@ -2332,7 +2727,12 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     if let Some(f) = &from {
         fds.push(("QENGINE_SNAPSHOT_LOCK_FD", f.lock.fd()));
     }
+    let drive_fds: Vec<RawFd> = drives.all.iter().map(|a| a.image.fd()).collect();
     let mut cmd = Command::new(&req.program);
+    if !drive_fds.is_empty() {
+        let list: Vec<String> = drive_fds.iter().map(|fd| fd.to_string()).collect();
+        cmd.env("QENGINE_DRIVE_FDS", list.join(","));
+    }
     cmd.arg("--root")
         .arg(&req.repo.root)
         .arg("__supervise")
@@ -2347,7 +2747,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     if let Some(b) = &req.options.audio_backend {
         cmd.env("AUDIODEV_BACKEND", b);
     }
-    let passed: Vec<RawFd> = fds.iter().map(|(_, fd)| *fd).collect();
+    let passed: Vec<RawFd> = fds.iter().map(|(_, fd)| *fd).chain(drive_fds).collect();
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -2367,6 +2767,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
+            take_back_drives(&record, disk_lock.as_ref());
             abandon_disks(req.repo, &record, disk_lock);
             let _ = fs::remove_dir_all(&paths.runtime);
             let _ = fs::remove_dir_all(&paths.tmp);
@@ -2383,7 +2784,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         }
     };
     // The supervisor holds its own copies now.
-    drop((lock, disk_lock, from));
+    drop((lock, disk_lock, from, drives));
 
     let deadline = Instant::now()
         + req.wait.unwrap_or_else(|| {
@@ -2426,7 +2827,8 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
             // The supervisor exited. If it left the record starting it died
             // before writing an outcome; either way the branch above reports
             // whatever the record now says.
-            update(&paths, |r| {
+            let mut died = false;
+            let r = update(&paths, |r| {
                 if r.state == SessionState::Starting {
                     // Nothing is left to record QEMU's exit or release it, so a
                     // QEMU the supervisor already started goes with it.
@@ -2442,8 +2844,18 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                             paths.supervisor_log.display()
                         ),
                     });
+                    died = true;
                 }
             })?;
+            if died && r.qemu.is_none() {
+                // Its locks went with it. One a QEMU it did not record still has
+                // is not to be had, and the disks stay.
+                let dir = r.disks.as_ref().and_then(|d| d.directory.as_ref());
+                if let Some(lock) = dir.and_then(|d| store::lock_dir(d, true).ok()) {
+                    take_back_drives(&r, Some(&lock));
+                    abandon_disks(req.repo, &r, Some(lock));
+                }
+            }
             continue;
         }
         if Instant::now() >= deadline {
@@ -2755,7 +3167,10 @@ impl Follower {
 /// this process starts would otherwise keep the lock for as long as it runs. The
 /// launcher is given it back by itself.
 fn handed(var: &str) -> Option<RawFd> {
-    let fd: RawFd = std::env::var(var).ok()?.parse().ok()?;
+    adopt_fd(std::env::var(var).ok()?.parse().ok()?)
+}
+
+fn adopt_fd(fd: RawFd) -> Option<RawFd> {
     // SAFETY: fcntl on a number from the environment; a bad one fails.
     (fd > 2 && unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } == 0).then_some(fd)
 }
@@ -2775,6 +3190,32 @@ fn holds_instance(fd: RawFd, path: &Path, mode: LockMode) -> bool {
             && fs::metadata(path).is_ok_and(|m| m.dev() == st.st_dev as u64 && m.ino() == st.st_ino as u64)
             && libc::flock(fd, op | libc::LOCK_NB) == 0
     }
+}
+
+/// The drives' descriptors as start handed them over, each the image its record
+/// names and locked as the session needs it. None when one is not.
+fn drive_locks(r: &Record) -> Option<Vec<RawFd>> {
+    let list = std::env::var("QENGINE_DRIVE_FDS").unwrap_or_default();
+    let fds: Vec<RawFd> = list
+        .split(',')
+        .filter(|s| !s.is_empty())
+        .map(|s| s.parse().ok().and_then(adopt_fd))
+        .collect::<Option<_>>()?;
+    let held = |(fd, d): (&RawFd, &SessionDrive)| {
+        let op = if d.writes == Writes::File {
+            libc::LOCK_EX
+        } else {
+            libc::LOCK_SH
+        };
+        // SAFETY: fstat and flock on an open descriptor.
+        unsafe {
+            let mut st: libc::stat = std::mem::zeroed();
+            libc::fstat(*fd, &mut st) == 0
+                && (st.st_dev as u64, st.st_ino as u64) == (d.device, d.inode)
+                && libc::flock(*fd, op | libc::LOCK_NB) == 0
+        }
+    };
+    (fds.len() == r.drives.len() && fds.iter().zip(&r.drives).all(held)).then_some(fds)
 }
 
 /// How one QEMU ended, for the supervisor to go on from.
@@ -2808,6 +3249,10 @@ struct Supervisor<'a> {
     instance_lock: RawFd,
     /// The layer's or the copy's, which it inherits too.
     disk_lock: Option<store::EntryLock>,
+    /// The images of its drives, in the record's order, which it inherits too.
+    drive_locks: Vec<RawFd>,
+    /// Whether a guest with drives may have run, which starts paused.
+    guest_ran: bool,
     /// The snapshot's, shared, until nothing will copy it again.
     snapshot_lock: Option<store::EntryLock>,
     lease_at: Option<u64>,
@@ -2869,6 +3314,8 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
             snapshot_lock.as_ref().map(|l| l.fd())
         ),
     );
+    let drive_locks = drive_locks(&record);
+    lock_ok &= drive_locks.is_some();
     let me = process::identify(std::process::id() as i32);
     let r = update(&paths, |r| {
         r.supervisor = me.clone();
@@ -2877,6 +3324,12 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
     let Some(instance_lock) =
         instance_lock.filter(|_| lock_ok && r.state == SessionState::Starting && r.qemu.is_none())
     else {
+        // A stop that came before this process was on record has ended the
+        // session, and left the disks to whoever holds them.
+        if r.qemu.is_none() && disk_lock.is_some() {
+            take_back_drives(&r, disk_lock.as_ref());
+            abandon_disks(repo, &r, disk_lock);
+        }
         update(&paths, |r| {
             if r.state.terminal() {
                 return;
@@ -2898,9 +3351,12 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
         current: r,
         instance_lock,
         disk_lock,
+        drive_locks: drive_locks.unwrap_or_default(),
+        guest_ran: false,
         snapshot_lock,
     };
     if sup.current.stop_requested_at.is_some() {
+        take_back_drives(&sup.current, sup.disk_lock.as_ref());
         abandon_disks(repo, &sup.current, sup.disk_lock.take());
         update(&paths, |r| {
             r.state = SessionState::Failed;
@@ -2923,6 +3379,9 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
         Err(e) => {
             // Nothing runs any more; say so and let the instance go.
             log(&paths, &format!("giving up: {}", e.message));
+            if !sup.guest_ran {
+                take_back_drives(&sup.current, sup.disk_lock.as_ref());
+            }
             abandon_disks(repo, &sup.current, sup.disk_lock.take());
             sup.update(|r| {
                 if !r.state.terminal() {
@@ -3124,7 +3583,10 @@ impl Supervisor<'_> {
                     r.failure = Some(Failure {
                         code: match why.code.as_str() {
                             reason::APP_UNSTABLE => "restore_unstable",
-                            c @ (reason::CANCELLED | reason::LEASE_EXPIRED | reason::ISOLATION_UNCONFIRMED) => c,
+                            c @ (reason::CANCELLED
+                            | reason::LEASE_EXPIRED
+                            | reason::ISOLATION_UNCONFIRMED
+                            | reason::DRIVE_SWAPPED) => c,
                             _ => "restore_failed",
                         }
                         .into(),
@@ -3390,6 +3852,25 @@ impl Supervisor<'_> {
         Ok(())
     }
 
+    /// Whether the QEMU that runs opened the very images that were vetted and
+    /// locked. It opens them by name, after the last look anyone took.
+    fn drives_open(&self, peer: Option<i32>) -> std::result::Result<(), String> {
+        if self.current.drives.is_empty() {
+            return Ok(());
+        }
+        let pid = peer.ok_or("which process serves QMP cannot be told, so its files are not known")?;
+        let expected: Vec<drive::Expected> = (self.current.drives.iter().zip(&self.drive_locks))
+            .map(|(d, fd)| drive::Expected {
+                path: d.path.clone(),
+                dev: d.device,
+                ino: d.inode,
+                writable: d.writes == Writes::File,
+                inherited: *fd,
+            })
+            .collect();
+        drive::confirm_open(pid, &expected)
+    }
+
     fn launcher(&self) -> Result<Command> {
         let open_log = || {
             OpenOptions::new()
@@ -3434,6 +3915,7 @@ impl Supervisor<'_> {
         let locks: Vec<RawFd> = [Some(self.instance_lock), self.disk_lock.as_ref().map(|l| l.fd())]
             .into_iter()
             .flatten()
+            .chain(self.drive_locks.iter().copied())
             .collect();
         // SAFETY: fcntl is async-signal-safe. QEMU holds the instance and its
         // disks for as long as it runs, whatever happens to this process.
@@ -3553,7 +4035,10 @@ impl Supervisor<'_> {
                 let exe_now = process::identify(pid);
                 // Before anything says that the session runs.
                 let peer = qmp.peer();
-                let mut unconfirmed = isolation(&self.current, pid, peer).err();
+                let mut unconfirmed = isolation(&self.current, pid, peer)
+                    .map_err(|why| (reason::ISOLATION_UNCONFIRMED, why))
+                    .and_then(|()| self.drives_open(peer).map_err(|why| (reason::DRIVE_SWAPPED, why)))
+                    .err();
                 let mismatch = self
                     .current
                     .options
@@ -3565,10 +4050,17 @@ impl Supervisor<'_> {
                 if attempt.is_none()
                     && unconfirmed.is_none()
                     && mismatch.is_none()
-                    && is_isolated(&self.current)
-                    && let Err(e) = qmp.execute("cont", None)
+                    && (is_isolated(&self.current) || !self.current.drives.is_empty())
+                    && let Err(e) = {
+                        self.guest_ran = true;
+                        qmp.execute("cont", None)
+                    }
                 {
-                    unconfirmed = Some(format!("the isolated guest did not begin to run: {}", e.message));
+                    let code = match is_isolated(&self.current) {
+                        true => reason::ISOLATION_UNCONFIRMED,
+                        false => reason::LAUNCH_FAILED,
+                    };
+                    unconfirmed = Some((code, format!("the guest did not begin to run: {}", e.message)));
                 }
                 // Before the record says running, which is what `start` waits for.
                 if attempt.is_none()
@@ -3586,9 +4078,9 @@ impl Supervisor<'_> {
                     }
                     r.accel_actual = accel.clone();
                     r.qemu_version = version.clone();
-                    if let Some(why) = &unconfirmed {
+                    if let Some((code, why)) = &unconfirmed {
                         r.failure = Some(Failure {
-                            code: reason::ISOLATION_UNCONFIRMED.into(),
+                            code: code.to_string(),
                             message: why.clone(),
                         });
                     } else if let Some(want) = &mismatch {
@@ -3609,8 +4101,9 @@ impl Supervisor<'_> {
                     ));
                 });
                 log(&paths, &format!("QMP up ({status}), accel {accel:?}"));
-                if let Some(why) = unconfirmed {
-                    // At once: its guest may have a network it must not have.
+                if let Some((code, why)) = unconfirmed {
+                    // At once: its guest may have a network, or a file, that it
+                    // must not have.
                     // The one a wrapper started would outlive the wrapper.
                     if let Some(p) = peer.filter(|p| *p != pid) {
                         // SAFETY: it answered on this session's own socket, and
@@ -3621,7 +4114,7 @@ impl Supervisor<'_> {
                     log(&paths, &why);
                     if attempt.is_some() {
                         failed = Some(Reason {
-                            code: reason::ISOLATION_UNCONFIRMED.into(),
+                            code: code.into(),
                             message: why,
                             problems: Vec::new(),
                         });
@@ -3803,6 +4296,9 @@ impl Supervisor<'_> {
         // Before the record, which a disk this copy filled may not take.
         if !running || self.current.disks.as_ref().is_some_and(|d| d.mode == DiskMode::Copy) {
             let (r, lock) = (self.current.clone(), self.disk_lock.take());
+            if !self.guest_ran {
+                take_back_drives(&r, lock.as_ref());
+            }
             abandon_disks(self.repo, &r, lock);
         }
         let done = self.update(|r| {

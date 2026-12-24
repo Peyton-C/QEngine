@@ -26,6 +26,7 @@ while [ $# -gt 0 ]; do
         --name) NAME="$2"; shift 2 ;;
         --firmware) FIRMWARE="$2"; shift 2 ;;
         --force|--montero|--no-montero|--binwalk|--remove-dependents) shift ;;
+        --internal-drive|--no-internal-drive) shift ;;
         *) shift 2 ;;
     esac
 done

@@ -49,6 +49,15 @@ struct PlanFile {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
+struct PlanDrive {
+    serial: String,
+    read_only: bool,
+    path: String,
+    size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
 struct PlanQemu {
     binary: Option<Text>,
     machine: String,
@@ -72,6 +81,7 @@ pub struct PlanParts {
     arch: Text,
     qemu: PlanQemu,
     disks: Vec<PlanFile>,
+    drives: Vec<PlanDrive>,
     kernel: PlanFile,
     initrd: PlanFile,
     kernel_cmdline: String,
@@ -517,6 +527,17 @@ pub struct CompatDisk {
     pub virtual_size: u64,
 }
 
+/// A drive attached with `start --drive`. Its serial is among the devices as
+/// well, and whether it is read-only only in its -drive option, which is left out
+/// for the host's path in it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CompatDrive {
+    pub serial: String,
+    pub read_only: bool,
+    pub virtual_size: u64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Guest {
@@ -547,6 +568,7 @@ pub struct Compat {
     pub devices: Vec<String>,
     pub kernel_cmdline: String,
     pub disks: Vec<CompatDisk>,
+    pub drives: Vec<CompatDrive>,
     pub guest: Guest,
     pub host: String,
     #[serde(flatten)]
@@ -582,6 +604,8 @@ impl Default for Compat {
             devices: Vec::new(),
             kernel_cmdline: not_recorded(),
             disks: Vec::new(),
+            // There was no way to attach one.
+            drives: Vec::new(),
             guest: Guest::default(),
             host: not_recorded(),
             extra: BTreeMap::new(),
@@ -648,6 +672,19 @@ impl Compat {
                 .collect(),
             kernel_cmdline: p.kernel_cmdline,
             disks,
+            drives: p
+                .drives
+                .iter()
+                .map(|d| {
+                    Ok(CompatDrive {
+                        serial: d.serial.clone(),
+                        read_only: d.read_only,
+                        virtual_size: d
+                            .size
+                            .ok_or_else(|| Error::invalid("drive_missing", format!("no image file at {}", d.path)))?,
+                    })
+                })
+                .collect::<Result<_>>()?,
             guest: Guest {
                 arch: p.arch.value,
                 device: p.device.value,
@@ -713,6 +750,7 @@ pub fn compare(snapshot: &Compat, now: &Compat) -> Vec<Mismatch> {
         devices,
         kernel_cmdline,
         disks,
+        drives,
         guest,
         host,
     );
@@ -960,7 +998,7 @@ mod tests {
         let was = compat(&c, &[]);
         let v = serde_json::to_value(&was).unwrap();
         let keys: Vec<&String> = v.as_object().unwrap().keys().collect();
-        assert_eq!(keys.len(), 18);
+        assert_eq!(keys.len(), 19);
         for key in keys {
             let mut changed = v.clone();
             changed[key] = match &v[key] {
@@ -968,6 +1006,7 @@ mod tests {
                 Value::Number(n) => json!(n.as_u64().unwrap() + 1),
                 Value::Array(a) => match a.first() {
                     Some(Value::Object(_)) => json!(a[1..]),
+                    None if key == "drives" => json!([{ "serial": "qengine-0123456789ab" }]),
                     _ => json!(["other"]),
                 },
                 _ => json!({ "arch": "armhf", "device": "engine", "product": "JP07" }),

@@ -264,7 +264,9 @@ class QEngine:
         host_service="tcp:8080:127.0.0.1:9000", or a list of those, lets it
         reach a service of the host, with allow_remote_host_service=True for one
         that is not on loopback. no_host_service=True restores a snapshot that
-        had services without them.
+        had services without them. drive="card.img", or a list, attaches raw
+        images for the run, and read_only_drive="music.img" ones the guest
+        cannot write to.
 
         stop_force quits QEMU at once on the way out. inMusic's firmware
         ignores the power button, so a stop without it waits out most of
@@ -277,6 +279,10 @@ class QEngine:
 
     def layer_inspect(self, instance: str, name: str) -> dict:
         return self.run("layer", "inspect", instance, name)
+
+    def layer_drop_drive(self, instance: str, name: str, serial: str) -> dict:
+        """Forget a drive guests on the layer wrote to, with what they wrote."""
+        return self.run("layer", "drop-drive", instance, name, serial)
 
     def layer_remove(self, instance: str, name: str) -> dict:
         return self.run("layer", "remove", instance, name)

@@ -82,6 +82,12 @@ case "${DEVICE:-}:${ARCH:-}" in mpc:*|mpc-sample:*|headrush:arm64) MPC_FAMILY=1 
 if [ "$MPC_FAMILY" = 1 ]; then
     [ -n "${DATA_IMG:-}" ] && [ -f "$DATA_IMG" ] || {
         echo "ERROR: instance '$NAME' has no data disk." >&2; exit 1; }
+    # The rootfs tells MPC of the drive, and nothing in a chroot mounts it, so what
+    # MPC puts there would go into the rootfs or nowhere.
+    if [ -n "${INTERNAL_DRIVE:-}" ] && [ "$INTERNAL_DRIVE" != 0 ]; then
+        echo "WARNING: '$NAME' was built with --internal-drive, which is not staged. MPC on the Pi" >&2
+        echo "         will look for a drive that is not there; stage a build without one." >&2
+    fi
     mkdir -p "$OUT/mpc"
     echo "--- building kmsshim and kmspresent ---"
     docker pull -q --platform linux/arm64 debian:bookworm >/dev/null

@@ -176,6 +176,12 @@ extract_rootfs() {
 b = bytearray(4096); b[1080:1082] = bytes([0x53, 0xef]); b[1128:1144] = bytes(range(16))
 open(sys.argv[1], "wb").write(b)' "$2"
     rm -rf "$2.tree"
+    if [ -n "${STAND_IN_MPC_LD:-}" ]; then
+        mkdir -p "$2.tree/lib" "$2.tree/usr/bin"
+        : > "$2.tree/lib/$STAND_IN_MPC_LD"
+        printf '\177ELF' > "$2.tree/usr/bin/MPC"
+        return 0
+    fi
     mkdir -p "$2.tree/lib" "$2.tree/usr/lib" "$2.tree/usr/Engine/Scripts"
     : > "$2.tree/lib/ld-linux-aarch64.so.1"
     : > "$2.tree/usr/lib/libQt6Core.so.6.7.2"
@@ -185,8 +191,9 @@ open(sys.argv[1], "wb").write(b)' "$2"
 "#;
 
 const STAND_IN_BUILDER: &str = r#"#!/bin/bash
-# Stand-in for build_arm64_rootfs.sh.
+# Stand-in for build_arm64_rootfs.sh and build_mpc_rootfs.sh.
 set -euo pipefail
+echo "stand-in builder: INTERNAL_DRIVE=${INTERNAL_DRIVE:-}"
 SCRIPT_DIR_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 . "$SCRIPT_DIR_SELF/build_job.sh"
 build_job_init
@@ -221,6 +228,7 @@ impl B {
             "build_info.py",
             "detect_guest.sh",
             "overlay.py",
+            "internal_drive.sh",
         ] {
             fs::copy(real.join(f), scripts.join(f)).unwrap();
         }
@@ -235,9 +243,14 @@ impl B {
             fs::set_permissions(p, fs::Permissions::from_mode(0o755)).unwrap();
         };
         exe(&scripts.join("build_arm64_rootfs.sh"), STAND_IN_BUILDER);
+        exe(&scripts.join("build_mpc_rootfs.sh"), STAND_IN_BUILDER);
+        exe(
+            &scripts.join("clean_override.sh"),
+            "#!/bin/sh\necho \"stand-in cleaner: $1\"\nexit \"${STAND_IN_CLEANER:-0}\"\n",
+        );
         exe(
             &scripts.join("make_disk.sh"),
-            "#!/bin/sh\n# Stand-in: the last argument is the image.\nfor a; do last=$a; done\n: > \"$last\"\n",
+            "#!/bin/sh\n# Stand-in: the last argument is the image, which holds its layout's name.\nfor a; do last=$a; done\necho \"$2\" > \"$last\"\n",
         );
         fs::create_dir_all(root.join("shims/montero/mods")).unwrap();
         let support = repo().join("crates/qengine-cli/tests/support");
@@ -347,6 +360,85 @@ fn a_build_publishes_its_manifest_with_its_rootfs() {
     b.s.root.add_fixture("modern-arm64", "old");
     let (_, i) = b.s.q(&["inspect", "old", "--no-host-probe"]);
     assert_eq!(i["result"]["build"]["build_info"]["status"], "unknown");
+}
+
+/// The real new_instance.sh from extraction to instance.env, twice over: the
+/// drive's image is made once, and what is recorded follows the options.
+#[test]
+fn an_internal_drive_is_made_once_and_recorded() {
+    for (code, ld, image, layout, other) in [
+        ("ACVG", "ld-linux-aarch64.so.1", "nvme.img", "nvme-user", "ACVB"),
+        (
+            "ACVR",
+            "ld-linux-armhf.so.3",
+            "emmc_content.img",
+            "emmc-content",
+            "ACV8",
+        ),
+    ] {
+        let b = B::new();
+        let armhf = ld.contains("armhf");
+        let dir = b.s.root.instance_dir("m");
+        let build = |extra: &[&str], env: &[(&str, &str)]| {
+            let env = [&[("STAND_IN_MPC_LD", ld)], env].concat();
+            let (code, v) = b.build("m", extra, &env);
+            let id = v["id"].as_str().unwrap_or_default();
+            let log = fs::read_to_string(b.s.root.path().join("build/builds").join(id).join("build.log"));
+            assert_eq!(code, 0, "{v}\n{log:?}");
+            (log.unwrap(), fs::read_to_string(dir.join("instance.env")).unwrap())
+        };
+        let sd = |env: &str| {
+            let line = env.lines().find_map(|l| l.strip_prefix("SD_IMG="));
+            line.unwrap().to_string()
+        };
+
+        let (log, env) = build(&["--product-code", code], &[]);
+        assert!(
+            !env.contains("INTERNAL_DRIVE") && env.contains("DRIVES_OFFERED=1\n"),
+            "{env}"
+        );
+        assert_eq!(sd(&env), "");
+        assert!(!dir.join(image).exists());
+        assert!(
+            !log.contains("stand-in cleaner"),
+            "a new data disk has nothing to clean"
+        );
+
+        let (log, env) = build(&["--force", "--internal-drive"], &[]);
+        assert!(log.contains("INTERNAL_DRIVE=1"), "the builder was not told: {log}");
+        assert!(env.contains("INTERNAL_DRIVE=1\n"), "{env}");
+        assert_eq!(sd(&env), dir.join(image).display().to_string());
+        assert_eq!(fs::read_to_string(dir.join(image)).unwrap(), format!("{layout}\n"));
+        assert_eq!(b.manifest("m").unwrap()["build"]["overrides"]["internal_drive"], true);
+        // Only RK3288 keeps /etc on the disk that outlives the rootfs.
+        assert_eq!(log.contains("stand-in cleaner"), armhf, "{log}");
+
+        // The guest's now, and no rebuild makes it again.
+        fs::write(dir.join(image), "a guest's\n").unwrap();
+        let (_, env) = build(&["--force"], &[("STAND_IN_CLEANER", "1")]);
+        assert!(env.contains("INTERNAL_DRIVE=1\n"), "{env}");
+        assert_eq!(fs::read_to_string(dir.join(image)).unwrap(), "a guest's\n");
+
+        let (log, env) = build(&["--force", "--no-internal-drive"], &[]);
+        assert!(env.contains("INTERNAL_DRIVE=0\n"), "{env}");
+        assert_eq!(sd(&env), "");
+        assert!(log.contains(&format!("{image} is left in the instance")), "{log}");
+        assert_eq!(fs::read_to_string(dir.join(image)).unwrap(), "a guest's\n");
+
+        // A product without one is refused, and the instance stays as it was.
+        let before = fs::read(dir.join("instance.env")).unwrap();
+        let (code, v) = b.build(
+            "m",
+            &["--force", "--internal-drive", "--product-code", other],
+            &[("STAND_IN_MPC_LD", ld)],
+        );
+        assert_eq!(code, 5, "{v}");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("no internal drive"),
+            "{v}"
+        );
+        assert_eq!(fs::read(dir.join("instance.env")).unwrap(), before);
+    }
 }
 
 fn steps_shell(body: &str, args: &[&Path]) -> std::process::Output {

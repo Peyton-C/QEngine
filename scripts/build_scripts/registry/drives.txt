@@ -1,0 +1,25 @@
+# Internal drives, read by internal_drive.sh for `new_instance.sh --internal-drive`
+# and by the MPC builder. Fields separated by '|':
+#
+#   products|arch|flag|mount|disk layout|image|checked
+#
+# products are codes from products.txt, comma separated, each on one row at most.
+# arch is the guest's, and a product has the drive only when both match: a Gen 2
+# image also runs as ACVA, but has none of Gen 1's units for the drive. flag is the
+# property under the devicetree's chosen/inmusic, that says the drive is fitted,
+# which dtshim serves once the build writes it. mount is where the firmware mounts
+# the drive. disk layout is a make_disk.sh family and image the file it makes in the
+# instance, a different one for each layout, so an instance rebuilt as the other
+# generation cannot be given a disk its guest does not find.
+#
+# The products are the ones whose devicetree has a flag in the vendor's 3.10.0 and
+# 3.11.0 images; no other MPC or Force has either.
+#
+# checked lists where the drive was seen mounted and used, each as a product code
+# and a firmware version, or is - for nowhere. ACVA2 differs from the other two on
+# its row: it mounts the partition read-only under an overlay it keeps on /data, so
+# what its guest writes is on the data disk.
+#
+# Lines starting with # and blank lines are ignored.
+ACVC,ACVG|arm64|nvme-fitted|/nvme|nvme-user|nvme.img|ACVG 3.11.0
+ACVA,ACVA2,ACVR|armhf|acvs-emmc-content|/storage|emmc-content|emmc_content.img|ACVA 3.11.0

@@ -1401,6 +1401,44 @@ fn what_cannot_be_saved_is_refused_and_never_swapped() {
     assert!(v["error"]["message"].as_str().unwrap().contains("virtio-sound"), "{v}");
 }
 
+/// Untried products are told so and not refused, and what KVM made stays KVM's.
+#[test]
+fn a_snapshot_under_kvm_resumes_only_under_kvm() {
+    let s = setup();
+    let kvm = s.with(&[("ACCEL", "kvm"), ("FAKE_QEMU_ACCEL", "kvm")]);
+    let start = |more: &[&str], env| s.q_env(&[&["start", "i"], PLAIN, more].concat(), env);
+    let (c, v) = start(&["--layer", "a"], &kvm);
+    assert_eq!(c, 0, "{v}");
+    let r = &v["result"];
+    assert_eq!(r["accel_actual"], "kvm");
+    // What it runs with is what a restore is held to, whatever was planned.
+    let odd = s.with(&[("ACCEL", "tcg"), ("FAKE_QEMU_ACCEL", "kvm")]);
+    let (_, v) = s.q_env(&["start", "i", "--layer", "odd", "--audio-backend", "none"], &odd);
+    let odd = v["result"]["id"].as_str().unwrap();
+    let (_, v) = s.q(&["snapshot", "create", odd, "odd"]);
+    assert_eq!(v["error"]["code"], "launch_changed", "{v}");
+    assert_eq!(
+        v["error"]["details"]["changed"],
+        "the accelerator, kvm and planned as tcg,"
+    );
+    s.q(&["stop", odd, "--force"]);
+    let sup = &r["snapshot_support"];
+    assert_eq!(sup["snapshots"], "untested", "{sup}");
+    assert_eq!(sup["reasons"][0]["code"], "product_untested_kvm");
+    let (c, v) = s.q_env(&["snapshot", "create", &id(r), "snap"], &kvm);
+    assert_eq!(c, 0, "{v}");
+    assert_eq!(v["result"]["compat"]["accel"], "kvm", "{v}");
+    stop(&s, &id(r));
+
+    let tcg = s.with(&[("ACCEL", "tcg"), ("FAKE_QEMU_ACCEL", "tcg")]);
+    let (c, v) = start(&["--from", "snap"], &tcg);
+    assert_eq!((c, code(&v)), (4, "snapshot_incompatible"), "{v}");
+    assert!(v["error"]["details"]["mismatches"].to_string().contains("accel"), "{v}");
+    let (c, v) = start(&["--from", "snap"], &kvm);
+    assert_eq!(c, 0, "{v}");
+    stop(&s, &id(&v["result"]));
+}
+
 /// `session prune --remove ID...` takes the ones named and no others.
 #[test]
 fn prune_takes_the_sessions_named() {

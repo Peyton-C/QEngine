@@ -13,8 +13,8 @@ Environment:
 
   FAKE_QEMU_ARGV      file to write argv to, NUL-separated
   FAKE_QEMU_ENV       file to write TMPDIR and the lock state to
-  FAKE_QEMU_ACCEL     what query-accelerators reports (default tcg), or "none"
-                      for a QEMU before 10.1, which lacks the command
+  FAKE_QEMU_ACCEL     what query-accelerators reports (default what -accel says),
+                      or "none" for a QEMU before 10.1, which lacks the command
   FAKE_QEMU_QMP_DELAY seconds before the QMP socket appears
   FAKE_QEMU_POWERDOWN "ignore" to ignore system_powerdown, as Engine OS does
   FAKE_QEMU_FAIL      exit 1 at once, as QEMU does on a bad option
@@ -101,6 +101,9 @@ def option(name):
     return [argv[i + 1] for i, a in enumerate(argv[:-1]) if a == name]
 
 
+planned_accel = (option("-accel") or ["tcg"])[0].split(",")[0]
+
+
 def fields(spec):
     out = {}
     for part in spec.split(","):
@@ -143,6 +146,19 @@ if overlays:
     fake_qcow.write(overlays[0], disk)
 
 held = []
+# The drives of this run are held open as QEMU holds them, for qengine to look
+# at. FAKE_QEMU_DRIVES=forget opens none, and any other value is opened instead,
+# as after a swap.
+odd = os.environ.get("FAKE_QEMU_DRIVES")
+for d in map(fields, option("-drive")):
+    if not d["id"].startswith("extra") or odd == "forget":
+        continue
+    base = d["file"]
+    if d["format"] == "qcow2":
+        held.append(os.open(base, os.O_RDWR))
+        base = fake_qcow.read(base)["backing"]
+    writes = d["format"] == "raw" and d.get("readonly") != "on" and "-snapshot" not in argv
+    held.append(os.open(odd or base, os.O_RDWR if writes else os.O_RDONLY))
 lock = threading.RLock()
 # QEMU runs one monitor command at a time, whoever sent it.
 monitor = threading.Lock()
@@ -888,7 +904,7 @@ def serve(conn):
                     said = delvm(tag) if word == "delvm" else "unknown command: '%s'" % word
             send({"return": said and said + "\r\n"})
         elif name == "query-accelerators" and os.environ.get("FAKE_QEMU_ACCEL") != "none":
-            send({"return": {"enabled": os.environ.get("FAKE_QEMU_ACCEL", "tcg"), "present": ["tcg", "hvf", "kvm"]}})
+            send({"return": {"enabled": os.environ.get("FAKE_QEMU_ACCEL", planned_accel), "present": ["tcg", "hvf", "kvm"]}})
         elif name == "screendump":
             with open(args["filename"], "wb") as f:
                 f.write(fake_input.ppm() if fake_input.DIR else

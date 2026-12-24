@@ -30,6 +30,11 @@
 #                  rootfs.qcow2, data.qcow2, and sd.qcow2 for a guest with an SD card.
 #                  The images are then only read, as the overlays' backing files.
 #                  ROOTFS_IMG still names the raw one, whose root UUID is read
+#   EXTRA_DRIVES   raw images to attach for this run beside the instance's disks, space
+#                  separated as SERIAL:rw:PATH or SERIAL:ro:PATH. SERIAL is the
+#                  virtio serial the guest sees, qengine- and 12 hex digits. With
+#                  LAYER_DIR a rw one is attached from drive-HEX.qcow2 there, and
+#                  its image only read
 #   LOADVM         tag of the VM state in those overlays to resume, for -loadvm
 #   START_PAUSED=1 leave the CPUs stopped until a monitor says cont
 #   GUEST_NETWORK  `isolated` leaves the guest only the forwards into it and
@@ -178,6 +183,44 @@ fi
 if [ "${SNAPSHOT:-}" = 1 ]; then
     SESSION_ARGS="$SESSION_ARGS -snapshot"
 fi
+# EXTRA_DRIVES, checked before LAYER_DIR's overlays are looked for. In a function
+# for the sake of its locale, as _guest_network is.
+DRIVE_SERIALS=() DRIVE_MODES=() DRIVE_PATHS=() DRIVE_ROLES=()
+_extra_drives() {
+    local LC_ALL=C
+    local _entry _serial _mode _path _seen=" "
+    # What the argument splits on is checked first, so that no entry is taken for
+    # a file name pattern and none is split anywhere but between two.
+    case "$EXTRA_DRIVES" in
+        *[[:cntrl:]]*|*[*?[\\\'\"]*) echo "ERROR: EXTRA_DRIVES must be plain SERIAL:MODE:PATH entries, got '$EXTRA_DRIVES'." >&2; exit 1 ;;
+    esac
+    for _entry in $EXTRA_DRIVES; do
+        _serial="${_entry%%:*}" _path="${_entry#*:}"
+        _mode="${_path%%:*}" _path="${_path#*:}"
+        if ! [[ "$_serial" =~ ^qengine-[0-9a-f]{12}$ ]]; then
+            echo "ERROR: EXTRA_DRIVES serial '$_serial' is not qengine- and 12 hex digits." >&2; exit 1
+        fi
+        case "$_mode" in rw|ro) ;; *)
+            echo "ERROR: EXTRA_DRIVES mode '$_mode' is not rw or ro." >&2; exit 1 ;;
+        esac
+        _option_path EXTRA_DRIVES "$_path"
+        if [ ! -f "$_path" ]; then
+            echo "ERROR: EXTRA_DRIVES names no image file at '$_path'." >&2; exit 1
+        fi
+        case "$_seen" in *" $_serial "*)
+            echo "ERROR: EXTRA_DRIVES gives serial $_serial twice." >&2; exit 1 ;;
+        esac
+        _seen="$_seen$_serial "
+        DRIVE_SERIALS+=("$_serial") DRIVE_MODES+=("$_mode") DRIVE_PATHS+=("$_path")
+        [ "$_mode" = ro ] || DRIVE_ROLES+=("drive-${_serial#qengine-}")
+    done
+    if [ "${#DRIVE_SERIALS[@]}" -gt 4 ]; then
+        echo "ERROR: EXTRA_DRIVES holds ${#DRIVE_SERIALS[@]} drives, and 4 is the most." >&2; exit 1
+    fi
+}
+if [ -n "${EXTRA_DRIVES:-}" ]; then
+    _extra_drives
+fi
 LAYER_DIR="${LAYER_DIR:-}"
 if [ -n "$LAYER_DIR" ]; then
     _option_path LAYER_DIR "$LAYER_DIR"
@@ -189,7 +232,7 @@ if [ -n "$LAYER_DIR" ]; then
     fi
     # All or none: a layer's disk beside another's raw image would be two moments
     # of one device, and the raw one would be written.
-    for _role in rootfs data ${SD_IMG:+sd}; do
+    for _role in rootfs data ${SD_IMG:+sd} "${DRIVE_ROLES[@]}"; do
         _overlay="$LAYER_DIR/$_role.qcow2"
         if [ ! -f "$_overlay" ] || [ ! -s "$_overlay" ]; then
             echo "ERROR: LAYER_DIR has no overlay for the $_role disk, or an empty one: $_overlay" >&2
@@ -274,6 +317,19 @@ SD_ARGS=""
 if [ -n "${SD_IMG:-}" ]; then
     SD_ARGS="-drive $(_drive sd sd "$SD_IMG") -device virtio-blk-device,drive=sd"
 fi
+
+# The drives of this run, after the instance's own. An array, unlike the words
+# around it, so with none of them there is not even an empty argument.
+DRIVE_ARGS=()
+for _i in "${!DRIVE_SERIALS[@]}"; do
+    if [ "${DRIVE_MODES[$_i]}" = ro ]; then
+        # The image itself, also on a layer: nothing is ever written.
+        _drive_opt="if=none,file=${DRIVE_PATHS[$_i]},format=raw,readonly=on,id=extra$_i"
+    else
+        _drive_opt="$(_drive "drive-${DRIVE_SERIALS[$_i]#qengine-}" "extra$_i" "${DRIVE_PATHS[$_i]}")"
+    fi
+    DRIVE_ARGS+=(-drive "$_drive_opt" -device "virtio-blk-device,drive=extra$_i,serial=${DRIVE_SERIALS[$_i]}")
+done
 
 # GUEST_NETWORK and HOST_SERVICES as pieces of the netdev option. What reaches it
 # is digits, dots and a plain path, so nothing else can ride in. In a function for
@@ -389,6 +445,7 @@ exec "$QEMU_BIN" \
   -drive "$(_drive data data "$DATA_IMG")" \
   -device virtio-blk-device,drive=data \
   $SD_ARGS \
+  "${DRIVE_ARGS[@]}" \
   -netdev "$NETDEV" -device "$NET_DEV",netdev=net0 \
   $DISPLAY_ARGS \
   $SESSION_ARGS \

@@ -60,6 +60,14 @@
 #               launcher then, which is the caller's to arrange, by an overlay.
 #               Recorded, and taken again by --force; --preload-owner qengine
 #               drops it.
+#   --internal-drive  give the guest the internal drive its model has fitted, the
+#               NVMe drive of MPC XL and Live III or the eMMC content partition of
+#               MPC One, One+ and Key 37, as registry/drives.txt lists them; any
+#               other product is refused. Its image, nvme.img or emmc_content.img,
+#               is made only when the instance has none and never replaced, by
+#               --force either: delete it by hand for a blank one. Recorded, and
+#               kept by --force. --no-internal-drive takes the drive away again and
+#               leaves the image, which a later --internal-drive uses.
 #   --dry-run   print the resolved build plan, as instance.env would record it,
 #               and build nothing. The firmware is extracted to look at when the
 #               rootfs would be rebuilt; nothing is locked or written.
@@ -111,6 +119,8 @@ SCRIPT_DIR="$REPO_ROOT/scripts/build_scripts"
 . "$SCRIPT_DIR/build_job.sh"
 # shellcheck source=build_info.sh
 . "$SCRIPT_DIR/build_info.sh"
+# shellcheck source=internal_drive.sh
+. "$SCRIPT_DIR/internal_drive.sh"
 INSTANCES_DIR="$REPO_ROOT/build/instances"
 
 NAME=""
@@ -127,6 +137,7 @@ MODS_ARG_GIVEN=0
 OVERLAY_ARG=""
 NO_OVERLAY=0
 PRELOAD_OWNER_ARG=""
+INTERNAL_DRIVE_ARG=""
 DRY_RUN=0
 AUDIO_CARD_NAME_ARG=""
 BINWALK="${BINWALK:-0}"
@@ -148,6 +159,8 @@ while [ $# -gt 0 ]; do
         --overlay) OVERLAY_ARG="$2"; shift 2 ;;
         --no-overlay) NO_OVERLAY=1; shift ;;
         --preload-owner) PRELOAD_OWNER_ARG="$2"; shift 2 ;;
+        --internal-drive) INTERNAL_DRIVE_ARG=1; shift ;;
+        --no-internal-drive) INTERNAL_DRIVE_ARG=0; shift ;;
         --dry-run) DRY_RUN=1; shift ;;
         --binwalk) BINWALK=1; shift ;;
         --force) FORCE=1; shift ;;
@@ -420,7 +433,7 @@ write_plan() {
                   MONTERO_REQUESTED MONTERO_SOURCE MONTERO MONTERO_UNAVAILABLE GUEST_QT \
                   ENGINE_RELEASE INSTALLED_MODS MONTERO_MODS_DIR MONTERO_MODS_ONLY CI_MODS \
                   HEALTH_PROBES HEALTH_PROBES_REASON SETTINGS_ENTRY SETTINGS_ENTRY_REASON \
-                  OVERLAY OVERLAY_DIGEST PRELOAD_OWNER KEEP_ROOTFS DEPENDENT_LAYERS DEPENDENT_SNAPSHOTS \
+                  OVERLAY OVERLAY_DIGEST PRELOAD_OWNER INTERNAL_DRIVE KEEP_ROOTFS DEPENDENT_LAYERS DEPENDENT_SNAPSHOTS \
                   PLAN_ERROR_CODE PLAN_ERROR; do
             # The reason MONTERO is out of this build, not every reason it
             # could not go into this rootfs.
@@ -471,7 +484,8 @@ DEPENDENT_SNAPSHOTS="$(dependent_names snapshots)"
 DEPENDENT_SNAPSHOTS="${DEPENDENT_SNAPSHOTS% }"
 DEPENDENTS_UNREAD=""
 for _d in "$REPO_ROOT/build"/{layers,snapshots}{,"/$NAME"}; do
-    if [ -e "$_d" ] && { [ ! -r "$_d" ] || [ ! -x "$_d" ]; }; then
+    # A link to a disk that is not mounted hides them just the same.
+    if { [ -L "$_d" ] && [ ! -e "$_d" ]; } || { [ -e "$_d" ] && { [ ! -r "$_d" ] || [ ! -x "$_d" ]; }; }; then
         DEPENDENTS_UNREAD="$_d"
     fi
 done
@@ -489,6 +503,47 @@ dependents_guard() {
     reject_plan
 }
 
+### identity ##################################################################
+# The product code has to survive a rebuild. It is a build-time property baked into
+# the rootfs, so without recording it a --force rebuild of an instance created as
+# JP14 would quietly come back as the builder's JP07 default -- a working guest
+# claiming to be the wrong device, which is exactly the kind of thing that is noticed
+# three debugging steps later.
+if [ -n "$PRODUCT_CODE_ARG" ]; then
+    PRODUCT_CODE="$PRODUCT_CODE_ARG"
+    PRODUCT_CODE_SOURCE=argument
+elif [ -f "$RECORDED" ]; then
+    PRODUCT_CODE="$(sed -n 's/^PRODUCT_CODE=//p' "$RECORDED")"
+    PRODUCT_CODE_SOURCE=instance
+else
+    PRODUCT_CODE=""
+    PRODUCT_CODE_SOURCE=builder_default
+fi
+[ -n "$PRODUCT_CODE" ] || PRODUCT_CODE_SOURCE=builder_default
+# Exported rather than passed as a flag: that is the interface all three builders
+# already have, and it keeps this script out of the business of knowing which
+# defaults belong to which family.
+if [ -n "$PRODUCT_CODE" ]; then export PRODUCT_CODE; fi
+
+# The internal drive, as asked for now or recorded: 1, 0, or empty while neither
+# was ever given. A code without one is refused here, before the firmware is
+# extracted, and the default a missing code stands for once the family is known.
+INTERNAL_DRIVE="${INTERNAL_DRIVE_ARG:-$(recorded INTERNAL_DRIVE)}"
+# check_internal_drive_product <product code> [arch]
+check_internal_drive_product() {
+    [ "$INTERNAL_DRIVE" = 1 ] || return 0
+    _drive_status=0
+    internal_drive_lookup "$@" || _drive_status=$?
+    [ "$_drive_status" != 0 ] || return 0
+    [ "$_drive_status" = 1 ] || exit 1
+    PLAN_ERROR_CODE=internal_drive_unsupported
+    PLAN_ERROR="$(internal_drive_refusal "$@")"
+    [ -n "$INTERNAL_DRIVE_ARG" ] ||
+        PLAN_ERROR="$PLAN_ERROR This instance is recorded with one; pass --no-internal-drive to build it without."
+    reject_plan
+}
+[ -z "$PRODUCT_CODE" ] || check_internal_drive_product "$PRODUCT_CODE"
+
 # A probe extraction of the firmware, made at most once and only if something below
 # actually has to look inside it. Three things might: identifying the family when
 # --device was not given, picking between a family's architectures, and the build
@@ -496,6 +551,12 @@ dependents_guard() {
 # pay for the others. A run that keeps the instance's rootfs looks at that
 # instead, since it is what the instance will be.
 ROOTFS_IMG="$INSTANCE_DIR/rootfs.img"
+# The builders create and resize the image before installing the shim stack, so a
+# build that aborts partway leaves a valid-looking but incomplete ext4 image.
+# Existence alone therefore does not mean "built" — this marker is written only
+# after the builder exits successfully, and an unmarked image is rebuilt rather
+# than trusted. Without this, a failed build yields an instance that boots to a
+# login prompt with none of the shims, which looks like a working instance.
 STAMP="$INSTANCE_DIR/.rootfs.complete"
 KEEP_ROOTFS=0
 if [ -e "$ROOTFS_IMG" ] && [ -e "$STAMP" ] && [ "$FORCE" -ne 1 ]; then
@@ -551,7 +612,7 @@ else
         exit 1; }
 fi
 
-IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK _ <<EOF
+IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK DEFAULT_CODE _ <<EOF
 $DEVICE_ROW
 EOF
 
@@ -571,43 +632,42 @@ WORK_ROOTFS="$WORK/rootfs-$QENGINE_BUILD_ID.img"
 ROOTFS_ARGS=(--firmware "$FIRMWARE" --out "$WORK_ROOTFS")
 [ -n "$SIZE" ] && ROOTFS_ARGS+=(--size "$SIZE")
 
-# The builders create and resize the image before installing the shim stack, so a
-# build that aborts partway leaves a valid-looking but incomplete ext4 image.
-# Existence alone therefore does not mean "built" — this marker is written only
-# after the builder exits successfully, and an unmarked image is rebuilt rather
-# than trusted. Without this, a failed build yields an instance that boots to a
-# login prompt with none of the shims, which looks like a working instance.
-# The product code has to survive a rebuild. It is a build-time property baked into
-# the rootfs, so without recording it a --force rebuild of an instance created as
-# JP14 would quietly come back as the builder's JP07 default -- a working guest
-# claiming to be the wrong device, which is exactly the kind of thing that is noticed
-# three debugging steps later.
-if [ -n "$PRODUCT_CODE_ARG" ]; then
-    PRODUCT_CODE="$PRODUCT_CODE_ARG"
-    PRODUCT_CODE_SOURCE=argument
-elif [ -f "$RECORDED" ]; then
-    PRODUCT_CODE="$(sed -n 's/^PRODUCT_CODE=//p' "$RECORDED")"
-    PRODUCT_CODE_SOURCE=instance
-else
-    PRODUCT_CODE=""
-    PRODUCT_CODE_SOURCE=builder_default
-fi
-[ -n "$PRODUCT_CODE" ] || PRODUCT_CODE_SOURCE=builder_default
-# Exported rather than passed as a flag: that is the interface all three builders
-# already have, and it keeps this script out of the business of knowing which
-# defaults belong to which family.
-if [ -n "$PRODUCT_CODE" ]; then export PRODUCT_CODE; fi
-
 # The drum module row's extra disk is LDMD's SD card. LDMF has none and keeps its
 # content on an eMMC partition instead, which this disk stands in for.
 if [ "$DEVICE" = drummodule ] && [ "${PRODUCT_CODE:-}" = LDMF ]; then
     EXTRA_DISK="drum-content:content.img"
 fi
 
+# An internal drive takes the same place, which no family with a row in drives.txt
+# has anything in. The firmware has to be MPC's, whatever code it is given.
+if [ "$INTERNAL_DRIVE" = 1 ]; then
+    if [ "$DEVICE" != mpc ]; then
+        PLAN_ERROR_CODE=internal_drive_unsupported
+        PLAN_ERROR="--internal-drive is for MPC firmware, and this is $DEVICE."
+        reject_plan
+    fi
+    check_internal_drive_product "${PRODUCT_CODE:-$DEFAULT_CODE}" "$ROW_ARCH"
+    EXTRA_DISK="$DRIVE_LAYOUT:$DRIVE_IMAGE"
+fi
+
 # A writable disk is made again only where it is missing, deleted by hand as
 # INSTANCES.md says, and is then as new to a layer as another rootfs.
-[ -e "$DATA_IMG" ] || dependents_guard "$DATA_NAME"
-[ "$EXTRA_DISK" = - ] || [ -e "$INSTANCE_DIR/${EXTRA_DISK#*:}" ] || dependents_guard "${EXTRA_DISK#*:}"
+#
+# disk_wanted <image>: whether it has to be made. A link that leads nowhere is a
+# disk kept on a drive that is not mounted now. A new one in its place would boot
+# a guest that has lost everything, so it ends the build.
+disk_wanted() {
+    if [ -L "$1" ] && [ ! -e "$1" ]; then
+        PLAN_ERROR_CODE=disk_link_broken
+        PLAN_ERROR="$1 is a link to $(readlink "$1"), which is not there. Mount what holds it, or remove the link for a blank disk."
+        reject_plan
+    fi
+    [ ! -e "$1" ]
+}
+if disk_wanted "$DATA_IMG"; then dependents_guard "$DATA_NAME"; fi
+if [ "$EXTRA_DISK" != - ] && disk_wanted "$INSTANCE_DIR/${EXTRA_DISK#*:}"; then
+    dependents_guard "${EXTRA_DISK#*:}"
+fi
 
 # The row's architecture, for a builder that serves more than one. The single-arch
 # builders ignore it and guard their own.
@@ -727,9 +787,10 @@ fi
 # A kept rootfs has what it was built with. Settings that would put something
 # else in it need it rebuilt, rather than an instance.env that says otherwise.
 if [ "$KEEP_ROOTFS" = 1 ] && [ "$REC_EXISTS" != 1 ] &&
-   { [ -n "$BUILD_PROFILE" ] || [ "$MONTERO" = 1 ] || [ -n "$OVERLAY" ] || [ "$PRELOAD_OWNER" = launcher ]; }; then
+   { [ -n "$BUILD_PROFILE" ] || [ "$MONTERO" = 1 ] || [ -n "$OVERLAY" ] ||
+     [ "$PRELOAD_OWNER" = launcher ] || [ "$INTERNAL_DRIVE" = 1 ]; }; then
     # Nothing says what the kept rootfs was built with, so it cannot be
-    # labelled with a profile, MONTERO or an overlay it may not have.
+    # labelled with a profile, MONTERO, an overlay or a drive it may not have.
     # shellcheck disable=SC2034 # written into the plan by write_plan
     PLAN_ERROR_CODE=rebuild_required
     PLAN_ERROR="the instance's rootfs is kept and no instance.env says what it was built with; pass --force to rebuild it."
@@ -746,6 +807,8 @@ if [ "$KEEP_ROOTFS" = 1 ] && [ "$REC_EXISTS" = 1 ]; then
     [ "$OVERLAY_DIGEST" = "$(recorded OVERLAY_DIGEST)" ] || _changed="$_changed, overlay"
     _rec_owner="$(recorded PRELOAD_OWNER)"
     [ "$PRELOAD_OWNER" = "${_rec_owner:-qengine}" ] || _changed="$_changed, preload owner"
+    _rec_drive="$(recorded INTERNAL_DRIVE)"
+    [ "${INTERNAL_DRIVE:-0}" = "${_rec_drive:-0}" ] || _changed="$_changed, internal drive"
     if [ -n "$_changed" ]; then
         # shellcheck disable=SC2034 # written into the plan by write_plan
         PLAN_ERROR_CODE=rebuild_required
@@ -772,7 +835,7 @@ if [ "$DRY_RUN" = 1 ]; then
 fi
 
 # Exported for the builders, which read these from the environment.
-export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR HEALTH_PROBES PRELOAD_OWNER
+export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR HEALTH_PROBES PRELOAD_OWNER INTERNAL_DRIVE
 if [ "$MONTERO" = 1 ]; then export MONTERO_MODS_LIST; fi
 REQUIRE_UNINSTRUMENTED=0
 [ "$BUILD_PROFILE" != ci-minimal ] || REQUIRE_UNINSTRUMENTED=1
@@ -812,7 +875,8 @@ else
         MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" CI_MODS="$CI_MODS" CI_MODS_GIVEN="$ARG_MODS_GIVEN" \
         HEALTH_PROBES="$HEALTH_PROBES" HEALTH_PROBES_REASON="$HEALTH_PROBES_REASON" \
         SETTINGS_ENTRY="$SETTINGS_ENTRY" SETTINGS_ENTRY_REASON="$SETTINGS_ENTRY_REASON" \
-        OVERLAY_DIGEST="$OVERLAY_DIGEST" PRELOAD_OWNER="$PRELOAD_OWNER"
+        OVERLAY_DIGEST="$OVERLAY_DIGEST" PRELOAD_OWNER="$PRELOAD_OWNER" \
+        INTERNAL_DRIVE="$INTERNAL_DRIVE"
     build_phase rootfs
     build_run "$SCRIPT_DIR/$ROOTFS_BUILDER" "${ROOTFS_ARGS[@]}"
     BUILT_ROOTFS="$WORK_ROOTFS"
@@ -842,6 +906,18 @@ plan_settings() {
     [ "$PRELOAD_OWNER" != launcher ] || printf 'PRELOAD_OWNER=launcher\n'
 }
 
+# What the rootfs is about drives, recorded for every build. INTERNAL_DRIVE only
+# once either option was given. DRIVES_OFFERED says its udev rule lets the
+# application see a drive attached for one run (rootfs_steps/hide_internal_disks.sh),
+# so a kept rootfs has it only if it was recorded for it: running this script over an
+# older one does not change the rule in it.
+DRIVES_OFFERED="$(recorded DRIVES_OFFERED)"
+[ -z "$BUILT_ROOTFS" ] || DRIVES_OFFERED=1
+drive_settings() {
+    [ -z "$INTERNAL_DRIVE" ] || printf 'INTERNAL_DRIVE=%s\n' "$INTERNAL_DRIVE"
+    [ -z "$DRIVES_OFFERED" ] || printf 'DRIVES_OFFERED=%s\n' "$DRIVES_OFFERED"
+}
+
 # Renames into the instance happen with INT and TERM held back, so a cancel
 # arriving meanwhile takes effect between them rather than halfway through one.
 CANCEL_PENDING=""
@@ -853,6 +929,7 @@ commit() {
             printf 'BUILD_ID=%s\nDEVICE=%s\nPRODUCT_CODE=%s\nMONTERO=%s\nAUDIO_CARD_NAME=%s\n' \
                 "$QENGINE_BUILD_ID" "$DEVICE" "$PRODUCT_CODE" "$MONTERO" "$(printf '%q' "$AUDIO_CARD_NAME")"
             plan_settings
+            drive_settings
         } > "$MARKER.$QENGINE_BUILD_ID"
         mv -f "$MARKER.$QENGINE_BUILD_ID" "$MARKER"
         MARKER_WRITTEN=1
@@ -894,7 +971,7 @@ echo "--- rootfs is $DETECTED_FAMILY ---"
 # partition GUIDs are fixed by the guest's mount units, so there is nothing
 # version-specific to regenerate. Delete it by hand for a factory-fresh guest.
 NEW_DATA=""
-if [ -e "$DATA_IMG" ]; then
+if ! disk_wanted "$DATA_IMG"; then
     echo "--- $DATA_NAME exists, keeping it (delete it by hand for a clean /data) ---"
 else
     build_phase data-disk
@@ -907,12 +984,21 @@ SD_IMG=""
 NEW_SD=""
 if [ "$EXTRA_DISK" != - ]; then
     SD_IMG="$INSTANCE_DIR/${EXTRA_DISK#*:}"
-    if [ -e "$SD_IMG" ]; then
-        echo "--- $(basename "$SD_IMG") exists, keeping it (delete it by hand for a blank card) ---"
+    if ! disk_wanted "$SD_IMG"; then
+        echo "--- $(basename "$SD_IMG") exists, keeping it (delete it by hand for a blank one) ---"
     else
         NEW_SD="$WORK/${EXTRA_DISK#*:}"
         build_run "$SCRIPT_DIR/make_disk.sh" --family "${EXTRA_DISK%%:*}" "$NEW_SD"
     fi
+fi
+# An image of an internal drive this build does not attach, after
+# --no-internal-drive or as the other generation, is the user's to delete.
+if [ -n "$INTERNAL_DRIVE" ]; then
+    for _image in $(internal_drive_images); do
+        if [ -e "$INSTANCE_DIR/$_image" ] && [ "$INSTANCE_DIR/$_image" != "$SD_IMG" ]; then
+            echo "--- $_image is left in the instance and not attached (delete it by hand if you do not want it back) ---"
+        fi
+    done
 fi
 
 ### kernel ####################################################################
@@ -940,6 +1026,16 @@ fi
 # The rootfs has passed every check, so it and any new disk go into the instance
 # now, ahead of the kernel: a kernel that fails to build leaves an instance whose
 # rootfs is complete and kept by the next run, as before.
+# Whatever got the name of a new disk since it was looked for is not this build's to
+# replace. Asked before anything of the instance is touched.
+check_new_disks() {
+    if { [ -z "$NEW_DATA" ] || disk_wanted "$DATA_IMG"; } &&
+       { [ -z "$NEW_SD" ] || disk_wanted "$SD_IMG"; }; then
+        return 0
+    fi
+    echo "ERROR: a disk of $NAME appeared while it was being built; run this again to keep it." >&2
+    exit 1
+}
 DEPENDENTS_GONE=()
 commit_disks() {
     # Aside by a rename each, so they go in the same moment as the image under
@@ -968,10 +1064,11 @@ commit_disks() {
         mv -f "$INSTANCE_DIR/.build-info.json.$QENGINE_BUILD_ID" "$INSTANCE_DIR/build-info.json"
         touch "$STAMP"
     fi
-    [ -z "$NEW_DATA" ] || mv -f "$NEW_DATA" "$DATA_IMG"
-    [ -z "$NEW_SD" ] || mv -f "$NEW_SD" "$SD_IMG"
+    [ -z "$NEW_DATA" ] || mv -n "$NEW_DATA" "$DATA_IMG"
+    [ -z "$NEW_SD" ] || mv -n "$NEW_SD" "$SD_IMG"
 }
 build_phase commit
+check_new_disks
 # The stamp goes before .build records the new settings, so a build killed in
 # between leaves the old rootfs without its stamp, which the next run rebuilds,
 # never a stamped rootfs beside settings that are not its own.
@@ -981,6 +1078,25 @@ for _d in ${DEPENDENTS_GONE[@]+"${DEPENDENTS_GONE[@]}"}; do
     echo "--- removing ${_d#"$REPO_ROOT/"}, made over the images this build replaced ---"
     rm -rf "$_d" || echo "WARNING: could not remove $_d." >&2
 done
+
+# A guest's copy of QEngine's old drop-in outlives the rootfs it came with in the
+# data disk of an RK3288 MPC or drum module, and overrides the new one's; see
+# clean_override.sh. Now, when the new rootfs is in and the layers over the disk
+# have gone. The instance is complete without it, so it cannot fail the build. A build
+# stopped before it got here left its marker, and the next one does it instead, unless
+# something has been made over the disk since.
+CLEAN_OVERRIDE="$BUILT_ROOTFS"
+if [ "$RECORDED" = "$MARKER" ] && [ -z "$BUILT_ROOTFS" ]; then
+    CLEAN_OVERRIDE=1
+    for _d in "$REPO_ROOT/build/layers/$NAME"/*/ "$REPO_ROOT/build/snapshots/$NAME"/*/; do
+        [ ! -d "$_d" ] || CLEAN_OVERRIDE=""
+    done
+fi
+if [ -n "$CLEAN_OVERRIDE" ] && [ -z "$NEW_DATA" ] &&
+   [ "$ROOTFS_BUILDER" = build_mpc_rootfs.sh ] && [ "$ROW_ARCH" = armhf ]; then
+    build_run "$SCRIPT_DIR/clean_override.sh" "$DATA_IMG" ||
+        echo "WARNING: $DATA_NAME was not checked for an older build's override.conf in /etc/systemd/system, which would override this build's settings for the application." >&2
+fi
 
 KERNEL_IMG="$REPO_ROOT/build/vmlinuz-generic-$ARCH"
 INITRD_IMG="$REPO_ROOT/build/initrd-generic-$ARCH"
@@ -1044,7 +1160,7 @@ fi
 # QEngine itself chooses.
 # Written beside it and renamed over it, so an instance never has half a file.
 ENV_NEXT="$INSTANCE_DIR/.instance.env.$QENGINE_BUILD_ID"
-PLAN_SETTINGS="$(plan_settings)"
+PLAN_SETTINGS="$(plan_settings; drive_settings)"
 cat > "$ENV_NEXT" <<EOF
 # Generated by new_instance.sh — read by scripts/qemu/run_instance.sh.
 # Edit freely; nothing regenerates this file unless you delete it.

@@ -600,6 +600,11 @@ static const struct dt_remap DT_REMAPS[] = {
     {"/sys/firmware/devicetree/base/dsi@fde30000/panel@0/rotation",  NULL, DT_U32_ZERO, 4},
     {"/sys/firmware/devicetree/base/mipi@ff960000/panel@0/rotation", NULL, DT_U32_ZERO, 4},
     {"/sys/firmware/devicetree/base/edp-panel/rotation",             NULL, DT_U32_ZERO, 4},
+    /* MPC XL's and Live III's flag for the NVMe drive behind /nvme. Without it MPC
+     * 3.10.1 and later has no internal drive and looks for no plugins there. A file,
+     * as emmc-drum-content below is: written only when a build adds the drive. */
+    {"/sys/firmware/devicetree/base/chosen/inmusic,nvme-fitted",
+                                    "/root/fake-dt/chosen/inmusic,nvme-fitted", NULL, 0},
 #elif defined(SOC_RK3566)
     {"/sys/firmware/devicetree/base/inmusic,az07-pcb-rev", NULL, DT_PCB_REV, 0},
     /* The virtual display is already landscape; do not rotate it like AC50's SPI panel. */
@@ -616,6 +621,9 @@ static const struct dt_remap DT_REMAPS[] = {
      * as it does on hardware without the property. */
     {"/sys/firmware/devicetree/base/chosen/inmusic,emmc-drum-content",
                                     "/root/fake-dt/chosen/inmusic,emmc-drum-content", NULL, 0},
+    /* The same for the content partition some Gen 1 MPCs keep at /storage. */
+    {"/sys/firmware/devicetree/base/chosen/inmusic,acvs-emmc-content",
+                                    "/root/fake-dt/chosen/inmusic,acvs-emmc-content", NULL, 0},
 #else
 # error "define SOC_RK3288, SOC_RK3566 or SOC_RK3588 so dtshim knows which properties to serve"
 #endif

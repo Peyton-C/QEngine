@@ -69,4 +69,25 @@ LD_PRELOAD=/root/dtshim.so az0x-info
 
 A login shell does not inherit the application's preload. Gen 2 can still report "No data available" and log an unknown board platform without preventing the interface from starting.
 
-QEngine does not serve the Gen 2 `chosen` flags `acvs-loopback-content`, `emmc-synths` or `nvme-fitted`. Their storage/content/NVMe mounts are skipped; user-content persistence is unverified. Force Gen 2 can warn that storage is almost full. Firmware updates do not include every factory instrument library.
+QEngine does not serve the Gen 2 `chosen` flags `acvs-loopback-content` or `emmc-synths`, and serves the flag for an internal drive only to a build that adds one. Without their flags, the storage, content and NVMe mounts are skipped; user-content persistence is unverified. Force Gen 2 can warn that storage is almost full. Firmware updates do not include every factory instrument library.
+
+## Internal drive
+Pass `--internal-drive` to give the guest the internal drive its model has fitted:
+
+```sh
+scripts/build_scripts/new_instance.sh --name mpc-live3 --internal-drive \
+    --product-code ACVG --firmware /path/to/MPC-3.11.0-Gen2-update.img
+```
+
+| Models | Drive | Image | Mounted at |
+| --- | --- | --- | --- |
+| MPC XL `ACVC`, MPC Live III `ACVG` | NVMe, exFAT, labelled `MPC User` | `nvme.img` | `/nvme` |
+| MPC One `ACVA`, MPC One+ `ACVA2`, MPC Key 37 `ACVR` | eMMC content partition, ext4 | `emmc_content.img` | `/storage` |
+
+QEngine refuses the option for any other product, and for these on the other generation's firmware. It also stops when the firmware has no mount unit for the drive, as older releases do not. The drive is blank: it holds none of the factory content a real one ships with. Its image is 4 GiB, sparse, and is made only when the instance has none, so `--force` keeps what is on it. MPC One+ mounts the partition read-only under an overlay on `/data`, so what its guest writes is in `emmc.img`.
+
+The drive is recorded and a rebuild keeps it. Changing it needs `--force`, because the guest is told of it by files in the rootfs. `--no-internal-drive` takes it away and leaves the image, which a later `--internal-drive` uses again; delete the image for a blank one.
+
+The drive is only in QEMU. `stage_for_pi.sh` does not copy it, and MPC in the Pi's chroot is told of a drive nothing mounts, so stage an instance built without one.
+
+The builder writes the model's flag for `dtshim` to serve. systemd reads the devicetree without `dtshim`, so the builder lifts the flag's condition from the mount's units with drop-ins. On Gen 2, a udev rule gives the partition the PCIe name `nvme.mount` asks for. On Gen 1, `acva-emmc-content-generator` writes the mount, and a wrapper in `/etc/systemd/system-generators` runs it with `dtshim`. The build fails if the generator would not find the flag that way. `registry/drives.txt` lists the products.

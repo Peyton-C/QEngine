@@ -212,6 +212,7 @@ pub mod reason {
     pub const CLOCK_NOT_SET: &str = "clock_not_set";
     pub const ACCEL_UNAVAILABLE: &str = "accel_unavailable";
     pub const ISOLATION_UNCONFIRMED: &str = "isolation_unconfirmed";
+    pub const DRIVE_SWAPPED: &str = "drive_swapped";
 
     /// Whether another attempt could end differently.
     pub fn retried(code: &str) -> bool {

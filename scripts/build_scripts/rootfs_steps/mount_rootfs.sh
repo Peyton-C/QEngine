@@ -2,7 +2,7 @@
 #
 # Attach the image to a loop device and mount it, and take both down again.
 #
-#   mount_rootfs <image path> <mount point>
+#   mount_rootfs <image path> <mount point> [mount options] [losetup arguments]
 #   unmount_rootfs <mount point>
 #
 # Two builds can be in here at once, each in its own container but sharing the
@@ -20,6 +20,10 @@
 #   to the image for good. So once mounted, the device is detached at once, which
 #   for a device in use sets autoclear: the kernel frees it when the mount goes,
 #   by unmount_rootfs or by the container's mount namespace ending.
+#
+# The options and arguments are for a filesystem that is not the whole image or is
+# only to be read: clean_override.sh gives a partition's offset and size, and for its
+# first look ro,noload with losetup's -r.
 #
 # When the build's directory is mounted at /qengine-build, the device, its
 # backing file's inode and device, and the mount are appended to its
@@ -39,11 +43,14 @@ _rootfs_note() {
 mount_rootfs() {
     _img="$1"
     _mnt="$2"
+    _mnt_opts="${3:-}"
+    _loop_args="${4:-}"
     ROOTFS_LOOP=""
     for _try in 1 2 3 4 5 6 7 8 9 10; do
         _loop="$(losetup -f)"
         [ -e "$_loop" ] || mknod "$_loop" b 7 "${_loop##*/loop}" 2>/dev/null || true
-        if losetup "$_loop" "$_img" 2>/dev/null; then
+        # shellcheck disable=SC2086
+        if losetup $_loop_args "$_loop" "$_img" 2>/dev/null; then
             ROOTFS_LOOP="$_loop"
             break
         fi
@@ -60,7 +67,7 @@ mount_rootfs() {
     mkdir -p "$_mnt"
     # extents/64bit are ext4 features even though `file` labels this ext2
     # (no journal) — mount as ext4 so the kernel driver understands them.
-    if ! mount -t ext4 "$ROOTFS_LOOP" "$_mnt"; then
+    if ! mount -t ext4 ${_mnt_opts:+-o "$_mnt_opts"} "$ROOTFS_LOOP" "$_mnt"; then
         losetup -d "$ROOTFS_LOOP" || true
         # shellcheck disable=SC2086
         _rootfs_note loop_released $ROOTFS_LOOP_ID

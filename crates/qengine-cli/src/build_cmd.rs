@@ -66,6 +66,13 @@ pub struct StartArgs {
     /// own launcher does, as EngineX's does. Recorded for later rebuilds
     #[arg(long, value_name = "OWNER", value_parser = ["qengine", "launcher"])]
     pub preload_owner: Option<String>,
+    /// Give an MPC the internal drive its model has fitted: MPC XL, Live III,
+    /// One, One+ and Key 37. Recorded for later rebuilds
+    #[arg(long, conflicts_with = "no_internal_drive")]
+    pub internal_drive: bool,
+    /// Take the internal drive away again, leaving its image in the instance.
+    #[arg(long)]
+    pub no_internal_drive: bool,
     /// Extract with binwalk, unverified.
     #[arg(long)]
     pub binwalk: bool,
@@ -149,6 +156,13 @@ fn start(ctx: &Ctx, a: StartArgs) -> Result<Value> {
         overlay: a.overlay,
         no_overlay: a.no_overlay,
         preload_owner: a.preload_owner,
+        internal_drive: if a.internal_drive {
+            Some(true)
+        } else if a.no_internal_drive {
+            Some(false)
+        } else {
+            None
+        },
         binwalk: a.binwalk,
         force: a.force,
         remove_dependents: a.remove_dependents,

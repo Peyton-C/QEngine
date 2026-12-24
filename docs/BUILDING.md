@@ -41,6 +41,7 @@ The launcher prints the serial, SSH and VNC connection details. Log in as `root`
 | `--mods NAMES` | A `ci` build's mods beside its probe, comma separated; empty for the probe alone |
 | `--overlay DIR` / `--no-overlay` | Copies a directory into the rootfs and records it, or drops a recorded one; see [Overlay](#overlay) |
 | `--preload-owner OWNER` | `qengine`, the default, or `launcher` for a firmware whose own launcher sets Engine's `LD_PRELOAD`; see [Rootfs](#rootfs) |
+| `--internal-drive` / `--no-internal-drive` | Gives MPC the internal drive its model has fitted, or takes it away again; see [Internal drive](../scripts/build_scripts/BUILD_MPC.md#internal-drive) |
 | `--size BYTES` | Sets the rootfs image size, normally 4294967296 bytes, or 4 GiB |
 | `--force` | Rebuilds the rootfs and keeps the writable disks |
 | `--remove-dependents` | Deletes the instance's layers and snapshots when the build replaces a disk under them; without it such a build is refused |
@@ -49,7 +50,7 @@ The launcher prints the serial, SSH and VNC connection details. Log in as `root`
 
 Use a new instance name for another device or firmware version. Use `--force` to apply changed shims, firmware or build options to an existing instance. Without it, QEngine keeps a completed rootfs. `new_instance.sh` refuses an instance that a session, `run_instance.sh` or another build is using, and one whose disks it would replace under [layers or snapshots](CLI.md#dependents). A `--force` rebuild needs room for a second rootfs until it replaces the first.
 
-`new_instance.sh` rewrites `instance.env` when it runs. It carries forward the recorded product code, profile, MONTERO override, mods, overlay and preload owner, but custom launch settings should be saved and reapplied after a rebuild. Pass `--size` again when rebuilding a non-default image size. A run without `--force` that would change what a kept rootfs holds, its profile, MONTERO, mods, overlay or preload owner, is refused with `rebuild_required`, as is one that would give a profile, MONTERO, an overlay or `--preload-owner launcher` to a kept rootfs no `instance.env` describes.
+`new_instance.sh` rewrites `instance.env` when it runs. It carries forward the recorded product code, profile, MONTERO override, mods, overlay, preload owner and internal drive, but custom launch settings should be saved and reapplied after a rebuild. Pass `--size` again when rebuilding a non-default image size. A run without `--force` that would change what a kept rootfs holds, its profile, MONTERO, mods, overlay, preload owner or internal drive, is refused with `rebuild_required`, as is one that would give a profile, MONTERO, an overlay, an internal drive or `--preload-owner launcher` to a kept rootfs no `instance.env` describes.
 
 ## Profiles
 A profile chooses what QEngine adds to the guest beyond the shims every instance gets. Without one, a build is what it was before profiles: MONTERO off unless `--montero` asks for it, and then with every mod in `shims/montero/mods` but QEngine's own `qengine-*` mods.
@@ -136,6 +137,8 @@ The Engine builders put QEngine's settings for the application's unit in a drop-
 
 MPC, Force, MPC Sample and the other products `build_mpc_rootfs.sh` builds use `10-qengine.conf` instead, which sorts first so that a mod's own drop-in takes effect. A mod should add to the unit's `LD_PRELOAD`. If one replaces it, `qengine-preload-generator` puts QEngine's shims back ahead of the mod's library at boot and at each `daemon-reload`. A launcher that sets `LD_PRELOAD` itself, as MPC 3 CE's does, still drops the shims.
 
+QEngine once called that drop-in `override.conf`. On RK3288, a guest that edited it has a copy in the data disk's `/etc` overlay, which `--force` keeps and which overrides the new one. After building a new rootfs for an MPC, Force or drum module there, `new_instance.sh` removes such a copy when it holds only lines QEngine wrote. It keeps any other and warns, and the build's own settings do not apply until you remove the file and install the mod or change it holds again.
+
 A downstream firmware can take Engine's preload over from the unit, as EngineX does by unsetting `LD_PRELOAD` and having its own launcher set it. Pass `--preload-owner launcher` to build one, for Engine images whose own launcher starts Engine, not Legacy Engine or HeadRush: the checks then leave `LD_PRELOAD` and environment files read only at run time to the firmware, still guard `MONTERO_MODS` and `QENGINE_PRELOAD`, and `qengine.conf` carries QEngine's list as `QENGINE_PRELOAD` as well, for the launcher to add. Whether the shims reach Engine is then up to the firmware, so check the running process. The setting is recorded and survives `--force`, and changing it rebuilds the rootfs.
 
 Shared steps live in [rootfs_steps/](../scripts/build_scripts/rootfs_steps/). Builders source them inside the privileged container; they are safe to apply again to the same image. See [Identity](engine/IDENTITY.md), [Display and input](engine/DISPLAY.md) and [Audio and MIDI](engine/AUDIO_MIDI.md) for Engine's shim mechanisms.
@@ -150,7 +153,7 @@ Engine firmware older than glibc 2.34 takes the legacy software-rendering path, 
 Kernel modules need the running kernel's exact build and symbol versions, independently of userspace glibc compatibility. The [experimental AZ04 audio guide](../shims/rk3588/az04-audio/README.md) covers those modules; they are not part of normal Engine playback.
 
 ## Disks
-`make_disk.sh` creates the writable disks with the partition names and GUIDs the firmware's mount units expect. Normal data partitions are formatted by the guest on first boot. The drum module's internal SD image is prepared as ext4 by QEngine.
+`make_disk.sh` creates the writable disks with the partition names and GUIDs the firmware's mount units expect. Normal data partitions are formatted by the guest on first boot. QEngine formats the drum module's disks and MPC's internal drives itself.
 
 | Layout | Instance file | Contents |
 | --- | --- | --- |
@@ -158,6 +161,8 @@ Kernel modules need the running kernel's exact build and symbol versions, indepe
 | `mpc` | `emmc.img` | `az01-internal`, for RK3288 targets, including Engine |
 | `internal-sd` | `sdcard.img` | Internal SD storage for the Prime Drum Module |
 | `drum-content` | `content.img` | eMMC content partition for the Core Drum Module |
+| `nvme-user` | `nvme.img` | exFAT user partition of the NVMe drive in MPC XL and MPC Live III, with `--internal-drive` |
+| `emmc-content` | `emmc_content.img` | ext4 content partition of MPC One, MPC One+ and MPC Key 37, with `--internal-drive` |
 
 Disk-layout names describe platform conventions. Armv7 Engine uses the `mpc` layout. On RK3288, the writable disk also backs `/etc` and `/var` overlays; on RK3588, `/etc` lives on the rootfs. See [Storage](engine/STORAGE.md).
 

@@ -247,7 +247,6 @@ impl S {
             root.path().join("state").display().to_string(),
         );
         env.insert("XDG_RUNTIME_DIR".into(), root.path().join("run").display().to_string());
-        env.insert("FAKE_QEMU_ACCEL".into(), "hvf".into());
         S { root, env }
     }
 

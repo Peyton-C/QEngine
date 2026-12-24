@@ -225,6 +225,8 @@ pub fn report(file: &EnvFile, origin: Origin) -> Value {
         // Who sets Engine's LD_PRELOAD; launcher only when the firmware's own
         // launcher was declared to (new_instance.sh --preload-owner).
         "preload_owner": opt(file, "PRELOAD_OWNER").unwrap_or_else(|| "qengine".into()),
+        // null until --internal-drive or --no-internal-drive was first given.
+        "internal_drive": opt(file, "INTERNAL_DRIVE").map(|v| v == "1"),
         "features": features(file, profile.as_deref(), montero),
         "warnings": warnings,
         "error": error,
@@ -255,7 +257,8 @@ pub fn rejection(file: &EnvFile) -> Option<Error> {
         | "instrumentation_unavailable"
         | "overlay_unsupported"
         | "settings_unsupported"
-        | "preload_owner_unsupported" => Status::Unsupported,
+        | "preload_owner_unsupported"
+        | "internal_drive_unsupported" => Status::Unsupported,
         "rebuild_required" | "dependents_exist" | "dependents_unreadable" => Status::Conflict,
         _ => Status::InvalidRequest,
     };

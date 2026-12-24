@@ -26,6 +26,16 @@ pub enum LayerCmd {
         /// Its name, as given to `start --layer`.
         layer: String,
     },
+    /// Forget a drive that guests on the layer wrote to, with what they wrote.
+    /// The image itself stays as it is.
+    DropDrive {
+        /// The instance the layer is over.
+        instance: String,
+        /// The layer's name.
+        layer: String,
+        /// The drive's serial, as `layer inspect` lists it.
+        serial: String,
+    },
     /// Delete a layer that no session is on.
     Remove {
         /// The instance it is over, which may be gone.
@@ -109,6 +119,16 @@ pub fn layer(ctx: &Ctx, c: LayerCmd) -> Outcome {
             &instance,
             &layer,
             repo.and_then(|repo| store::layer_report(&repo, &instance, &layer)),
+        ),
+        LayerCmd::DropDrive {
+            instance,
+            layer,
+            serial,
+        } => entry(
+            "layer.drop_drive",
+            &instance,
+            &layer,
+            repo.and_then(|repo| store::drop_drive(&repo, &instance, &layer, &serial)),
         ),
         LayerCmd::Remove { instance, layer } => entry(
             "layer.remove",

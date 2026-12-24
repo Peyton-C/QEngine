@@ -148,6 +148,7 @@ def begin(a):
                 "audio_card_name": get("AUDIO_CARD_NAME"),
                 # The firmware's launcher sets Engine's preload (--preload-owner).
                 "preload_owner": "launcher" if get("PRELOAD_OWNER") == "launcher" else None,
+                "internal_drive": {"1": True, "0": False}.get(plan.get("INTERNAL_DRIVE")),
             },
         },
         "features": {

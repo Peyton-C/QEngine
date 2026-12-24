@@ -147,6 +147,7 @@ fn build_runs_detached_and_records_what_it_allocated() {
             "--product-code",
             "JP24",
             "--no-montero",
+            "--internal-drive",
         ],
         &b.s.env,
     );
@@ -166,6 +167,7 @@ fn build_runs_detached_and_records_what_it_allocated() {
     let args = fs::read_to_string(dir.join("args")).unwrap();
     assert!(args.contains("--product-code\nJP24\n--no-montero"), "{args}");
     assert!(args.contains(&format!("--firmware\n{fw}")), "{args}");
+    assert!(args.lines().any(|a| a == "--internal-drive"), "{args}");
     assert!(!dir.join("work").exists(), "a finished build's workspace goes");
     assert!(dir.join("build.log").exists());
 

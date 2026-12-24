@@ -21,7 +21,8 @@
 #   5. Copy them into /root, wire touchbridge_mpc.service ahead of the app's
 #      unit, and preload dtshim into that unit so the app can read a product code.
 #      MPC and MPC Sample also get mpcsurface, a virtual control surface, and VX5
-#      gets vx5surface, its panel and MIDI port.
+#      gets vx5surface, its panel and MIDI port. With INTERNAL_DRIVE=1 the guest is
+#      also told of the drive some MPCs have fitted (install_internal_drive).
 #   6. Blank the root password for passwordless serial-console login, and
 #      disable the tty1 getty so stray keystrokes can't reach a hidden root
 #      shell behind the fullscreen display.
@@ -39,6 +40,9 @@
 #   PRODUCT_CODE  which of this image's device identities to spoof. Default ACV5
 #                 (MPC X) on armhf, ACVA3 (MPC One Gen 2) on arm64, LDMD on a
 #                 drum module, AC50 on MPC Sample and HV03 on VX5.
+#   INTERNAL_DRIVE  1 to have the guest mount the internal drive this product has,
+#                 which registry/drives.txt says. The disk itself is made and attached
+#                 by new_instance.sh.
 #   BINWALK       1 to extract with binwalk instead of QEngine's readers. See
 #                 extract_rootfs.sh.
 #
@@ -66,6 +70,20 @@ esac
 # Left empty when not given: the default depends on which app the rootfs holds,
 # which is only known once it is mounted, so the privileged container resolves it.
 PRODUCT_CODE="${PRODUCT_CODE:-}"
+# Refused before the extraction, as new_instance.sh does, for a build run by hand.
+# The defaults of the other apps this builds have no row either.
+# shellcheck source=internal_drive.sh
+. "$SCRIPT_DIR_SELF/internal_drive.sh"
+DRIVE_FLAG=""
+if [ "${INTERNAL_DRIVE:-0}" = 1 ]; then
+    _drive_status=0
+    internal_drive_lookup "${PRODUCT_CODE:-$MPC_DEFAULT_CODE}" "$ARCH" || _drive_status=$?
+    case "$_drive_status" in
+        0) ;;
+        1) echo "ERROR: $(internal_drive_refusal "${PRODUCT_CODE:-$MPC_DEFAULT_CODE}" "$ARCH")" >&2; exit 1 ;;
+        *) exit 1 ;;
+    esac
+fi
 # The builders mount the whole shims tree read-only, so a shim shared between
 # them is reached at the same path in either: /shims/<name> for the shared ones,
 # /shims/rk3288 or /shims/rk3588 for the two that are genuinely per-SoC. What
@@ -370,7 +388,8 @@ echo "--- app unit $APP_UNIT, product code $PRODUCT_CODE ---"
 
 block_telemetry /mnt/rootfs
 blank_root_password /mnt/rootfs
-hide_internal_disks /mnt/rootfs
+_card=""; [ "$APP_UNIT" != ac50.service ] || _card=card
+hide_internal_disks /mnt/rootfs "$_card"
 
 echo "--- inserting shims into /root ---"
 cp -a /built/dtshim/dtshim_$SHIM_ARCH.so /mnt/rootfs/root/dtshim.so
@@ -384,6 +403,13 @@ chmod 755 /mnt/rootfs/root/dtshim.so
 #
 # PRODUCT_CODE selects which device this pretends to be.
 write_fake_dt /mnt/rootfs "$PRODUCT_CODE"
+
+# The drive MPC XL, Live III, One, One+ and Key 37 have fitted, when the build adds
+# it. After the shim, which the check looks at. A build without it leaves the flag unserved and every unit's condition false.
+if [ -n "$DRIVE_FLAG" ]; then
+    install_internal_drive /mnt/rootfs "$DRIVE_FLAG"
+    check_internal_drive /mnt/rootfs "$DRIVE_FLAG"
+fi
 
 # MPC Sample and VX5 use physical controls rather than touchscreens.
 if [ "$APP_UNIT" != ac50.service ] && [ "$APP_UNIT" != HV03.service ]; then
@@ -425,7 +451,8 @@ echo "--- preloading dtshim into $APP_UNIT ---"
 # and overrode (MPC Remote on ACVG 3.11.0). keep_unit_preload covers a mod that
 # then replaces the list instead of adding to it. On RK3288 an override.conf that
 # an installer edited in the guest stays in /etc's overlay across --force and
-# still wins, with the shims it was written with. systemd
+# still wins, with the shims it was written with; clean_override.sh removes one
+# that holds nothing but QEngine's own lines and names any other. systemd
 # reads drop-ins after the main unit and last assignment wins for a given
 # variable, so this would silently replace an LD_PRELOAD the vendor unit set.
 # Nothing in this firmware sets one; the guard keeps that from becoming a silent
@@ -708,6 +735,7 @@ build_docker_run rootfs --rm --privileged \
     -e LOADER="$LOADER" \
     -e MPC_DEFAULT_CODE="$MPC_DEFAULT_CODE" \
     -e PRODUCT_CODE="$PRODUCT_CODE" \
+    -e DRIVE_FLAG="$DRIVE_FLAG" \
     -v "$OUT_DIR:/out" \
     -v "$SHIMS_DIR:/shims:ro" \
     -v "$SHIM_OUT:/built-host:ro" \

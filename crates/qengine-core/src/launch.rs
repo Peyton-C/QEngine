@@ -17,6 +17,7 @@
 //! The expected QEMU argv is built from the same pieces, in run_qemu.sh's order,
 //! so a test can hold this module and the script to each other.
 
+use crate::drive;
 use crate::envfile::EnvFile;
 use crate::ext4;
 use crate::host::Host;
@@ -79,6 +80,7 @@ pub const LAUNCH_KEYS: &[&str] = &[
     "DIAG_LOG",
     "DISPLAY_MODE",
     "ENGINE_VNC_PORT",
+    "EXTRA_DRIVES",
     "GPU_MAX_OUTPUTS",
     "GUEST_NETWORK",
     "HOSTFWD",
@@ -116,6 +118,7 @@ pub const LAUNCH_KEYS: &[&str] = &[
 /// sourced after the environment is inherited, so its value would win.
 pub const SESSION_KEYS: &[&str] = &[
     "DIAG_LOG",
+    "EXTRA_DRIVES",
     "GUEST_NETWORK",
     "HOSTFWD",
     "HOST_SERVICES",
@@ -137,8 +140,10 @@ pub const SESSION_KEYS: &[&str] = &[
 /// them, apart from printing the firmware name and the recorded UUID.
 pub const RECORD_KEYS: &[&str] = &[
     "AUDIO_CARD_NAME",
+    "DRIVES_OFFERED",
     "FIRMWARE_IMG",
     "INSTANCE_NAME",
+    "INTERNAL_DRIVE",
     "MONTERO",
     "PRODUCT_CODE",
     "ROOT_UUID",
@@ -325,6 +330,76 @@ pub fn drive_id(role: &str) -> &'static str {
     }
 }
 
+/// A raw image attached for this run beside the instance's disks, one entry of
+/// EXTRA_DRIVES.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Drive {
+    /// The virtio serial the guest sees, qengine- and 12 hex digits.
+    pub serial: String,
+    pub read_only: bool,
+    pub path: String,
+    /// QEMU's -drive id, extra and its place in the list.
+    pub drive_id: String,
+    /// The qcow2 it is attached from when LAYER_DIR is set. A read-only one is
+    /// attached from the image itself then too.
+    pub overlay: Option<String>,
+    pub size: Option<u64>,
+}
+
+/// EXTRA_DRIVES as run_qemu.sh takes it apart, or what it says of it.
+fn parse_drives(value: &str, layer_dir: Option<&str>) -> std::result::Result<Vec<Drive>, String> {
+    let mut out: Vec<Drive> = Vec::new();
+    // Before it is split, as there: a tab or a newline ends no entry.
+    if value.contains(|c: char| c.is_ascii_control()) {
+        return Err(format!(
+            "EXTRA_DRIVES must be plain SERIAL:MODE:PATH entries, got {value:?}"
+        ));
+    }
+    for (i, entry) in split_words(value).into_iter().enumerate() {
+        let mut parts = entry.splitn(3, ':');
+        let (serial, mode, path) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        if !drive::is_serial(serial) {
+            return Err(format!(
+                "EXTRA_DRIVES serial '{serial}' is not qengine- and 12 hex digits"
+            ));
+        }
+        if !matches!(mode, "rw" | "ro") {
+            return Err(format!("EXTRA_DRIVES mode '{mode}' is not rw or ro"));
+        }
+        if !drive::path_ok(path) {
+            return Err(format!(
+                "EXTRA_DRIVES needs absolute paths without commas, spaces, quotes or wildcards, got '{path}'"
+            ));
+        }
+        if out.iter().any(|d| d.serial == serial) {
+            return Err(format!("EXTRA_DRIVES gives serial {serial} twice"));
+        }
+        let read_only = mode == "ro";
+        out.push(Drive {
+            serial: serial.into(),
+            read_only,
+            path: path.into(),
+            drive_id: format!("extra{i}"),
+            overlay: layer_dir
+                .filter(|_| !read_only)
+                .map(|d| format!("{d}/{}.qcow2", drive::role_of(serial))),
+            size: std::fs::metadata(path).ok().filter(|m| m.is_file()).map(|m| m.len()),
+        });
+    }
+    if out.len() > drive::MAX {
+        return Err(format!(
+            "EXTRA_DRIVES holds {} drives, and {} is the most",
+            out.len(),
+            drive::MAX
+        ));
+    }
+    Ok(out)
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct Forward {
     pub id: String,
@@ -397,6 +472,8 @@ pub struct LaunchPlan {
     pub layer_dir: Option<String>,
     /// One for each of `disks`, in its order. Empty without layer_dir.
     pub overlays: Vec<Overlay>,
+    /// Attached for this run, after the instance's own.
+    pub drives: Vec<Drive>,
     /// The VM state in the overlays that -loadvm resumes.
     pub loadvm: Option<String>,
     /// Whether the CPUs wait for a monitor's cont, -S.
@@ -1457,6 +1534,13 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         session_args.push("-snapshot".into());
     }
     let layer_dir = input("LAYER_DIR").map(|v| v.value);
+    let drives = parse_drives(&raw("EXTRA_DRIVES"), layer_dir.as_deref()).unwrap_or_else(|why| {
+        problems.push(note("invalid_drives", why));
+        Vec::new()
+    });
+    for d in drives.iter().filter(|d| d.size.is_none()) {
+        problems.push(note("drive_missing", format!("no image file at {}", d.path)));
+    }
     let mut overlays = Vec::new();
     if let Some(dir) = &layer_dir {
         for d in &disks {
@@ -1477,14 +1561,18 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
                 "LAYER_DIR and SNAPSHOT=1 exclude each other: one keeps what the guest writes, the other drops it",
             ));
         } else {
-            for o in &overlays {
-                if !std::fs::metadata(&o.path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+            let of_drives = drives
+                .iter()
+                .filter_map(|d| Some((drive::role_of(&d.serial), d.overlay.clone()?)));
+            for (role, path) in overlays
+                .iter()
+                .map(|o| (o.role.to_string(), o.path.clone()))
+                .chain(of_drives)
+            {
+                if !std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
                     problems.push(note(
                         "overlay_missing",
-                        format!(
-                            "LAYER_DIR has no overlay for the {} disk, or an empty one: {}",
-                            o.role, o.path
-                        ),
+                        format!("LAYER_DIR has no overlay for the {role} disk, or an empty one: {path}"),
                     ));
                 }
             }
@@ -1701,6 +1789,19 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
                 drive("sd", &sd.value)
             )));
         }
+        for d in &drives {
+            let file = match (&d.overlay, d.read_only) {
+                (Some(o), _) => format!("if=none,file={o},format=qcow2,discard=unmap,id={}", d.drive_id),
+                (None, true) => format!("if=none,file={},format=raw,readonly=on,id={}", d.path, d.drive_id),
+                (None, false) => format!("if=none,file={},format=raw,id={}", d.path, d.drive_id),
+            };
+            argv.extend([
+                "-drive".to_string(),
+                file,
+                "-device".into(),
+                format!("virtio-blk-device,drive={},serial={}", d.drive_id, d.serial),
+            ]);
+        }
         argv.extend([
             "-netdev".to_string(),
             netdev.clone(),
@@ -1744,6 +1845,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         disks,
         layer_dir,
         overlays,
+        drives,
         loadvm,
         paused,
         kernel,
@@ -1821,9 +1923,18 @@ pub fn snapshot_support(plan: &LaunchPlan, product: Option<&str>) -> SnapshotSup
     }
     // ACCEL may carry options, as tcg,thread=multi does.
     match plan.qemu.accel.value.split(',').next().unwrap_or("") {
+        // Raspberry Pi 400s on QEMU 10.0.13: JC11S 5.4.0, also while playing, and ACVA
+        // 3.11.0, whose audio watchdog killed nothing in any restore there.
+        "kvm" if arch == "armhf" && matches!(product, Some("JC11S" | "ACVA")) => {}
         "kvm" => found.push((
-            Support::Unsupported,
-            note("kvm", "snapshots of a guest under KVM have not been tried"),
+            Support::Untested,
+            note(
+                "product_untested_kvm",
+                format!(
+                    "under KVM, snapshots have been tried on armv7 JC11S and ACVA, not on {} on {arch}",
+                    product.unwrap_or("an unrecorded product")
+                ),
+            ),
         )),
         "tcg" if matches!(product, Some("ADA2" | "ADA2S")) => found.push((
             Support::Untested,

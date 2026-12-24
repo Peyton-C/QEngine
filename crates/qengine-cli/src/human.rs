@@ -41,6 +41,14 @@ fn entry(r: &Value) {
         );
     }
     println!("size      {}", size(&r["size_bytes"]));
+    for d in r["drives"].as_array().into_iter().flatten() {
+        println!(
+            "drive     {} {}{}",
+            s(&d["serial"]),
+            s(&d["path"]),
+            if d["read_only"] == true { ", read-only" } else { "" }
+        );
+    }
     if let Some(ms) = r["timing"]["paused_ms"].as_u64() {
         println!("paused    {ms} ms, copied by {}", s(&r["timing"]["copy_method"]));
     }
@@ -59,6 +67,7 @@ fn entry(r: &Value) {
     for p in r["problems"].as_array().into_iter().flatten().skip(1) {
         println!("          {}", s(&p["message"]));
     }
+    notes("warning", &r["drive_problems"]);
 }
 
 fn sourced(v: &Value) -> String {
@@ -400,6 +409,14 @@ pub fn print(env: &Envelope) {
             }
         }
         "layer.inspect" | "snapshot.inspect" | "snapshot.create" => entry(r),
+        "layer.drop_drive" => println!(
+            "dropped   {} from layer {} of {}, {} freed; {} is as it was",
+            s(&r["serial"]),
+            s(&r["name"]),
+            s(&r["instance"]),
+            size(&r["freed_bytes"]),
+            s(&r["path"])
+        ),
         "layer.remove" | "snapshot.remove" => println!(
             "removed   {} of {}, {} freed",
             s(&r["name"]),
@@ -529,6 +546,9 @@ fn plan(p: &Value) {
     if p["preload_owner"] == "launcher" {
         println!("preload   left to the firmware's launcher");
     }
+    if let Some(on) = p["internal_drive"].as_bool() {
+        println!("drive     {}", if on { "internal" } else { "no internal" });
+    }
     for f in p["features"].as_array().into_iter().flatten() {
         if f["requested"] == true {
             println!(
@@ -606,6 +626,14 @@ fn instance(r: &Value) {
             }
         );
     }
+    for d in l["drives"].as_array().into_iter().flatten() {
+        println!(
+            "drive     {}, serial {}{}",
+            s(&d["path"]),
+            s(&d["serial"]),
+            if d["read_only"] == true { ", read-only" } else { "" }
+        );
+    }
     for o in l["overlays"].as_array().into_iter().flatten() {
         println!("overlay   {} from {}", s(&o["role"]), s(&o["path"]));
     }
@@ -681,6 +709,16 @@ fn host_services(network: &Value) {
     }
 }
 
+fn writes(drive: &Value) -> &'static str {
+    match drive["writes"].as_str() {
+        Some("file") => ", writes go to the image",
+        Some("layer") => ", writes stay in the layer",
+        Some("copy") => ", writes go with the session",
+        Some("dropped") => ", writes are dropped",
+        _ => ", read-only",
+    }
+}
+
 fn session(r: &Value) {
     println!("session   {} ({})", s(&r["id"]), s(&r["observed"]["effective_state"]));
     let m = &r["summary"];
@@ -702,6 +740,23 @@ fn session(r: &Value) {
         let made = if d["layer_created"] == true { ", made by it" } else { "" };
         println!("layer     {layer}{made}");
     }
+    for d in r["drives"].as_array().into_iter().flatten() {
+        println!("drive     {} is {}{}", s(&d["path"]), s(&d["guest_path"]), writes(d));
+        for f in d["filesystems"].as_array().into_iter().flatten() {
+            println!(
+                "          {}{} {}, {}",
+                f["partition"]
+                    .as_u64()
+                    .map_or(String::new(), |n| format!("partition {n}: ")),
+                f["filesystem"].as_str().unwrap_or("no known filesystem"),
+                f["label"]
+                    .as_str()
+                    .map_or("without a label".into(), |l| format!("\"{l}\"")),
+                size(&f["size_bytes"])
+            );
+        }
+    }
+    notes("warning", &r["drive_warnings"]);
     let network = &r["network"];
     if network["mode"] == "isolated" {
         let from = if network["inherited"] == true {

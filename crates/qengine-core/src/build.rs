@@ -98,6 +98,9 @@ pub struct BuildRequest {
     /// sets Engine's LD_PRELOAD.
     #[serde(default)]
     pub preload_owner: Option<String>,
+    /// Some(true) for --internal-drive, Some(false) for --no-internal-drive.
+    #[serde(default)]
+    pub internal_drive: Option<bool>,
     pub binwalk: bool,
     pub force: bool,
     /// --remove-dependents: delete layers and snapshots over an image the build
@@ -145,6 +148,11 @@ impl BuildRequest {
         if let Some(o) = &self.preload_owner {
             a.push("--preload-owner".into());
             a.push(o.clone());
+        }
+        match self.internal_drive {
+            Some(true) => a.push("--internal-drive".into()),
+            Some(false) => a.push("--no-internal-drive".into()),
+            None => {}
         }
         if self.binwalk {
             a.push("--binwalk".into());
@@ -1402,6 +1410,7 @@ mod tests {
             montero_auto: true,
             mods: Some(String::new()),
             overlay: Some(PathBuf::from("/ov")),
+            internal_drive: Some(true),
             ..Default::default()
         };
         assert_eq!(
@@ -1417,7 +1426,8 @@ mod tests {
                 "--mods",
                 "",
                 "--overlay",
-                "/ov"
+                "/ov",
+                "--internal-drive"
             ]
         );
         // Records from before profiles still read.

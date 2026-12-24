@@ -21,6 +21,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 | `--montero` / `--no-montero` / `--montero-auto` | Overrides the profile's MONTERO choice, or drops the override |
 | `--mods NAMES` | A `ci` build's mods |
 | `--overlay DIR` / `--no-overlay` | Copies a directory into the rootfs, or drops a recorded one |
+| `--internal-drive` / `--no-internal-drive` | Gives MPC the internal drive its model has fitted, or takes it away; see [Internal drive](BUILD_MPC.md#internal-drive) |
 | `--dry-run` | Prints the resolved build plan and builds nothing |
 | `--size BYTES` | Sets rootfs capacity, normally 4 GiB |
 | `--force` | Rebuilds the rootfs while keeping writable disks |
@@ -81,7 +82,9 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `OVERLAY`, `OVERLAY_DIGEST` | The overlay directory and a digest of what went in |
 | `ROOTFS_IMG` | Application rootfs image |
 | `DATA_IMG` | Writable data disk |
-| `SD_IMG` | Extra drum module disk, `sdcard.img` or `content.img`, empty for families without one |
+| `SD_IMG` | Extra disk, a drum module's `sdcard.img` or `content.img` or MPC's internal drive, empty without one |
+| `INTERNAL_DRIVE` | Whether the rootfs has MPC's internal drive, 1 or 0; absent until either option is given |
+| `DRIVES_OFFERED` | 1 when the rootfs lets the application see a drive attached for one run |
 | `ROOT_UUID` | Recorded filesystem UUID; the launcher rereads it from the image |
 | `KERNEL_IMG`, `INITRD_IMG` | Shared kernel and initrd paths |
 | `DISPLAY_MODE` | Persistent display choice |
@@ -91,7 +94,7 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `SMP` | CPU count; the launcher defaults to 4 for armv7 and 8 for arm64, and legacy instances record 4 |
 | `GPU_MAX_OUTPUTS` | Display count; `new_instance.sh` records 3 for JP22 from the product registry |
 
-Changing `PRODUCT_CODE`, `MONTERO` or the build plan's keys in this file does not modify an existing rootfs. Rebuild with the corresponding options. Only builds with a profile, a MONTERO override or an overlay record the keys after `MONTERO`; an unprofiled build writes the file as it did before profiles. `DEVICE` and `ARCH` must agree with the built firmware; use another instance for a different target.
+Changing `PRODUCT_CODE`, `MONTERO` or the build plan's keys in this file does not modify an existing rootfs. Rebuild with the corresponding options. Only builds with a profile, a MONTERO override or an overlay record the keys from `BUILD_PROFILE` to `OVERLAY_DIGEST`. `DEVICE` and `ARCH` must agree with the built firmware; use another instance for a different target.
 
 Pass other QEMU overrides through the environment:
 
@@ -123,7 +126,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
     --firmware /path/to/SYSTEMONE-5.0.4-Update.img --force
 ```
 
-QEngine keeps the recorded product code, profile, MONTERO override, mods and overlay unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
+QEngine keeps the recorded product code, profile, MONTERO override, mods, overlay and internal drive unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img`, `content.img`, `nvme.img` and `emmc_content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
 
 An instance with [layers or snapshots](../../docs/CLI.md#dependents) is not rebuilt until you pass `--remove-dependents`, since they cannot be used over another rootfs. They go only as the new disks go in, so a build that fails first keeps them.
 
@@ -137,6 +140,7 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 | `build/instances/<name>/emmc.img` | Single-partition data disk on RK3288 platforms |
 | `build/instances/<name>/sdcard.img` | Prime Drum Module's internal SD |
 | `build/instances/<name>/content.img` | Core Drum Module's content partition |
+| `build/instances/<name>/nvme.img`, `emmc_content.img` | MPC's internal drive, by generation |
 | `build/instances/<name>/instance.env` | Instance configuration |
 | `build/instances/<name>/build-info.json` | The build's manifest, the same as the guest's `/usr/share/qengine/build-info.json`; see [Identity](../../docs/BUILDING.md#identity) |
 | `build/instances/<name>/.rootfs.complete` | Successful rootfs-build marker |
@@ -145,7 +149,7 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 | `build/builds/<ID>/` | A build's record, log and, after a failure, its files |
 | `build/vmlinuz-generic-<arch>`, `build/initrd-generic-<arch>` | Kernel and initrd shared by architecture |
 
-Back up writable disks before resetting guest state. With the guest stopped, removing its data or SD image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
+Back up writable disks before resetting guest state. With the guest stopped, removing its data, SD or internal drive image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
 
 `qengine instance remove NAME` deletes an instance with its disks, and refuses while a session, a build or `run_instance.sh` is using it, or while it has layers or snapshots, unless you pass `--remove-dependents`. Build records and finished sessions that name it go with `build prune --remove` and `session prune --remove`.
 

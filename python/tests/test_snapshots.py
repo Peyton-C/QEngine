@@ -145,6 +145,16 @@ class ClientTest(FakeTest):
         self.assertIn(["snapshot", "list"], calls)
         self.assertIn(["snapshot", "inspect", "inst", "ready", "--display", "vnc", "--require-usable"], calls)
 
+    def test_drives(self):
+        q = self.q()
+        with self.session(q, layer="base", drive=["a.img", "b.img"], read_only_drive="c.img"):
+            pass
+        q.layer_drop_drive("inst", "base", "qengine-0123456789ab")
+        calls = self.calls()
+        self.assertIn(["start", "--session", "session001", "--layer", "base", "--drive", "a.img", "--drive", "b.img",
+                       "--read-only-drive", "c.img"], calls)
+        self.assertIn(["layer", "drop-drive", "inst", "base", "qengine-0123456789ab"], calls)
+
     def test_restore_options_and_a_forced_stop(self):
         q = self.q()
         with self.session(q, layer="base") as s:

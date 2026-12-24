@@ -5,6 +5,7 @@ pub mod build;
 pub mod collect;
 pub mod compat_record;
 pub mod controls;
+pub mod drive;
 pub mod envelope;
 pub mod envfile;
 pub mod error;

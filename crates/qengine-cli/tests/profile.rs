@@ -523,6 +523,7 @@ const SCRIPTS: &[&str] = &[
     "build_info.py",
     "detect_guest.sh",
     "overlay.py",
+    "internal_drive.sh",
 ];
 
 impl P {
@@ -577,6 +578,29 @@ impl P {
             fs::write(tree.join(format!("usr/lib/libQt5Core.so.{qt}")), b"").unwrap();
             fs::write(tree.join("usr/Engine/Engine"), b"\x7fELF\0\x014.3.4.8e09db28ef\0\x02").unwrap();
         }
+        dir
+    }
+
+    /// An MPC instance of `code` on `arch`, with the given extra instance.env lines.
+    fn mpc(&self, name: &str, code: &str, arch: &str, record: &str) -> PathBuf {
+        self.s.root.add_fixture("mpc-sample", name);
+        let dir = self.s.root.instance_dir(name);
+        let env = dir.join("instance.env");
+        let text = fs::read_to_string(&env)
+            .unwrap()
+            .replace("DEVICE=mpc-sample\n", "DEVICE=mpc\n")
+            .replace("PRODUCT_CODE=AC50\n", &format!("PRODUCT_CODE={code}\n"))
+            .replace("arm64", arch);
+        fs::write(&env, format!("{text}{record}")).unwrap();
+        let tree = dir.join("rootfs.img.tree");
+        let ld = match arch {
+            "arm64" => "ld-linux-aarch64.so.1",
+            _ => "ld-linux-armhf.so.3",
+        };
+        fs::create_dir_all(tree.join("lib")).unwrap();
+        fs::create_dir_all(tree.join("usr/bin")).unwrap();
+        fs::write(tree.join("lib").join(ld), b"").unwrap();
+        fs::write(tree.join("usr/bin/MPC"), b"\x7fELF").unwrap();
         dir
     }
 
@@ -927,9 +951,11 @@ fn a_commit_takes_the_dependents_along() {
 
     let commit = |new_data: &str| {
         let out = Command::new("/bin/bash")
-            .args(["-euc", "eval \"$(sed -n '/^DEPENDENTS_GONE=()/,/^}/p; /^for _d in ..DEPENDENTS_GONE/,/^done/p' \"$1\" | sed 's/^for _d in ..DEPENDENTS_GONE/commit_disks; &/')\"", "sh"])
+            .args(["-euc", "eval \"$(sed -n '/^reject_plan() {/,/^}/p; /^write_plan() {/,/^}/p; /^disk_wanted() {/,/^}/p; /^check_new_disks() {/,/^}/p; /^DEPENDENTS_GONE=()/,/^}/p; /^for _d in ..DEPENDENTS_GONE/,/^done/p' \"$1\" | sed 's/^for _d in ..DEPENDENTS_GONE/check_new_disks; commit_disks; &/')\"", "sh"])
             .arg(repo().join("scripts/build_scripts/new_instance.sh"))
             .env("REPO_ROOT", p.root())
+            .env("PLAN_FILE", p.root().join("plan.env"))
+            .env("DRY_RUN", "0")
             .env("NAME", "dep")
             .env("QENGINE_BUILD_ID", "b1")
             .env("INSTANCE_DIR", &dir)
@@ -937,17 +963,33 @@ fn a_commit_takes_the_dependents_along() {
             .envs([("BUILT_ROOTFS", ""), ("NEW_SD", ""), ("NEW_DATA", new_data)])
             .output()
             .unwrap();
-        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        (out.status.success(), String::from_utf8_lossy(&out.stderr).into_owned())
     };
-    commit("");
+    let (ok, said) = commit("");
+    assert!(ok, "{said}");
     assert!(
         build.join("layers/dep/work/f").exists(),
         "a build that kept every image"
     );
     let new = p.root().join("new.img");
     fs::write(&new, "new").unwrap();
-    commit(new.to_str().unwrap());
-    assert_eq!(fs::read(dir.join("data_disk.img")).unwrap(), b"new");
+    // A disk that got the name meanwhile, and one whose link leads nowhere now,
+    // are not this build's to replace, and cost no layer.
+    let disk = dir.join("data_disk.img");
+    fs::write(&disk, "mine").unwrap();
+    let (ok, said) = commit(new.to_str().unwrap());
+    assert!(!ok && said.contains("appeared"), "{said}");
+    assert_eq!(fs::read(&disk).unwrap(), b"mine");
+    fs::remove_file(&disk).unwrap();
+    std::os::unix::fs::symlink(p.root().join("unmounted/data.img"), &disk).unwrap();
+    let (ok, said) = commit(new.to_str().unwrap());
+    assert!(!ok && said.contains("is a link to"), "{said}");
+    assert!(fs::symlink_metadata(&disk).unwrap().is_symlink());
+    assert!(build.join("layers/dep/work/f").exists());
+    fs::remove_file(&disk).unwrap();
+    let (ok, said) = commit(new.to_str().unwrap());
+    assert!(ok, "{said}");
+    assert_eq!(fs::read(&disk).unwrap(), b"new");
     for d in ["layers/dep", "snapshots/dep"] {
         assert_eq!(fs::read_dir(build.join(d)).unwrap().count(), 0, "{d}");
     }
@@ -1590,4 +1632,360 @@ fn the_preload_owner_is_planned_and_kept() {
 
     let (code, v) = p.plan("ex", &["--preload-owner", "guard"]);
     assert_eq!(code, 2, "{v}");
+}
+
+#[test]
+fn the_internal_drive_is_planned_and_kept() {
+    let p = P::new();
+    for (name, code, arch) in [("xl", "ACVC", "arm64"), ("one", "ACVA2", "armhf")] {
+        let dir = p.mpc(name, code, arch, "");
+        let (code, v) = p.plan(name, &[]);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["result"]["internal_drive"], Value::Null, "never asked for: {v}");
+        // Off is what a rootfs without a record of it has.
+        let (code, v) = p.plan(name, &["--no-internal-drive"]);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["result"]["internal_drive"], false);
+
+        // The guest is told of the drive by files in its rootfs.
+        let before = common::snapshot(&dir);
+        let (code, v) = p.plan(name, &["--internal-drive"]);
+        assert_eq!(code, 4, "{v}");
+        assert_eq!(v["error"]["code"], "rebuild_required");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("internal drive"),
+            "{v}"
+        );
+        assert_eq!(v["error"]["details"]["plan"]["internal_drive"], true);
+        assert_eq!(common::snapshot(&dir), before);
+
+        // Recorded, it is the instance's from then on, and inspect says so.
+        let env = dir.join("instance.env");
+        let text = fs::read_to_string(&env).unwrap();
+        fs::write(&env, format!("{text}INTERNAL_DRIVE=1\nDRIVES_OFFERED=1\n")).unwrap();
+        let (code, v) = p.plan(name, &[]);
+        assert_eq!(code, 0, "{v}");
+        assert_eq!(v["result"]["internal_drive"], true);
+        let (_, i) = p.q(&["inspect", name, "--no-host-probe"]);
+        assert_eq!(i["result"]["build"]["plan"]["internal_drive"], true, "{i}");
+        for key in ["INTERNAL_DRIVE", "DRIVES_OFFERED"] {
+            let config = i["result"]["config"].as_array().unwrap();
+            let k = config.iter().find(|c| c["key"] == key).unwrap();
+            assert_eq!(k["kind"], "record", "{key}");
+        }
+        let (code, v) = p.plan(name, &["--no-internal-drive"]);
+        assert_eq!(code, 4, "{v}");
+        assert_eq!(v["error"]["code"], "rebuild_required");
+        // Another device in the same family would not find it.
+        let (code, v) = p.plan(name, &["--product-code", "ACV8"]);
+        assert_eq!(code, 3, "{v}");
+        assert_eq!(v["error"]["code"], "internal_drive_unsupported");
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("--no-internal-drive"),
+            "{v}"
+        );
+    }
+}
+
+/// A disk kept on a drive that is not mounted now is not a missing one, whether
+/// or not a layer lies on it.
+#[test]
+fn a_disk_behind_a_broken_link_ends_the_plan() {
+    let p = P::new();
+    p.mpc("one", "ACVA", "armhf", "INTERNAL_DRIVE=1\n");
+    let dir = p.root().join("build/instances/one");
+    let away = p.root().join("unmounted/disk.img");
+    for (disk, args) in [("emmc.img", &[][..]), ("emmc_content.img", &["--remove-dependents"])] {
+        let disk = dir.join(disk);
+        let _ = fs::remove_file(&disk);
+        std::os::unix::fs::symlink(&away, &disk).unwrap();
+        let (code, v) = p.plan("one", args);
+        assert_eq!(
+            (code, v["error"]["code"].as_str()),
+            (2, Some("disk_link_broken")),
+            "{v}"
+        );
+        fs::remove_file(&disk).unwrap();
+        fs::write(&disk, "").unwrap();
+    }
+    assert_eq!(p.plan("one", &[]).0, 0);
+    // Layers there may be, as far as anyone can tell now.
+    let layers = p.root().join("build/layers");
+    let _ = fs::remove_dir_all(&layers);
+    std::os::unix::fs::symlink(p.root().join("unmounted"), &layers).unwrap();
+    let (_, v) = p.plan("one", &["--force"]);
+    assert_eq!(v["error"]["code"], "dependents_unreadable", "{v}");
+}
+
+#[test]
+fn an_internal_drive_no_guest_would_find_is_refused() {
+    let p = P::new();
+    p.mpc("live", "ACV8", "armhf", "");
+    p.mpc("gen1", "ACVG", "armhf", "");
+    p.instance("eng", "6.7.2", DESKTOP);
+    for (name, says) in [
+        ("live", "--drive"),
+        ("gen1", "on arm64 firmware only"),
+        ("eng", "no internal drive"),
+    ] {
+        let (code, v) = p.plan(name, &["--internal-drive"]);
+        assert_eq!(code, 3, "{name}: {v}");
+        assert_eq!(v["error"]["code"], "internal_drive_unsupported", "{name}");
+        assert!(v["error"]["message"].as_str().unwrap().contains(says), "{name}: {v}");
+    }
+    // By its code alone, before the firmware, which is not even a container here,
+    // is extracted.
+    let (code, v) = p.plan("fresh", &["--product-code", "ACVB", "--internal-drive"]);
+    assert_eq!(code, 3, "{v}");
+    assert_eq!(v["error"]["code"], "internal_drive_unsupported");
+    // The code has a drive, but this is Engine's firmware.
+    let (code, v) = p.plan("eng", &["--product-code", "ACVG", "--internal-drive"]);
+    assert_eq!(code, 3, "{v}");
+    assert!(v["error"]["message"].as_str().unwrap().contains("MPC firmware"), "{v}");
+    // Both at once is not a request.
+    let (code, _) = p.plan("live", &["--internal-drive", "--no-internal-drive"]);
+    assert_eq!(code, 2);
+}
+
+fn drives(body: &str) -> (bool, String) {
+    drives_of(&repo().join("scripts/build_scripts/internal_drive.sh"), body)
+}
+
+fn drives_of(script: &Path, body: &str) -> (bool, String) {
+    let out = Command::new("/bin/bash")
+        .args(["-c", &format!("set -euo pipefail\n. \"$1\"\n{body}"), "bash"])
+        .arg(script)
+        .output()
+        .unwrap();
+    let text = [out.stdout, out.stderr].concat();
+    (out.status.success(), String::from_utf8(text).unwrap())
+}
+
+#[test]
+fn the_drive_registry_agrees_with_the_products_and_disk_layouts() {
+    let scripts = repo().join("scripts/build_scripts");
+    let rows = |f: &str| -> Vec<Vec<String>> {
+        fs::read_to_string(scripts.join("registry").join(f))
+            .unwrap()
+            .lines()
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.split('|').map(str::to_string).collect())
+            .collect()
+    };
+    let products = rows("products.txt");
+    let make_disk = fs::read_to_string(scripts.join("make_disk.sh")).unwrap();
+    let dtshim = fs::read_to_string(repo().join("shims/dtshim/dtshim.c")).unwrap();
+    for row in rows("drives.txt") {
+        for code in row[0].split(',') {
+            let known = products
+                .iter()
+                .any(|p| p.iter().any(|f| f == code) && p.iter().any(|f| f == "mpc"));
+            assert!(known, "{code} is not an MPC in products.txt");
+            let (ok, said) = drives(&format!("internal_drive_lookup {code} {} && echo $DRIVE_IMAGE", row[1]));
+            assert!(ok && said.trim() == row[5], "{code}: {said}");
+        }
+        assert!(make_disk.contains(&row[4]), "make_disk.sh has no {}", row[4]);
+        assert!(
+            dtshim.contains(&format!("inmusic,{}", row[2])),
+            "dtshim does not serve {}",
+            row[2]
+        );
+    }
+
+    // A file that is not what its header says is an error, not a product without a drive.
+    let t = tempfile::tempdir().unwrap();
+    fs::create_dir(t.path().join("registry")).unwrap();
+    let script = t.path().join("internal_drive.sh");
+    fs::copy(scripts.join("internal_drive.sh"), &script).unwrap();
+    let good = "ACVC,ACVG|arm64|nvme-fitted|/nvme|nvme-user|nvme.img|-\n";
+    for (row, why) in [
+        ("ACVA|armhf|flag|/storage|layout|other.img\n", "7 fields"),
+        ("ACVA|arm|flag|/storage|layout|other.img|-\n", "arch"),
+        ("ACVA, ACVR|armhf|flag|/storage|layout|other.img|-\n", "product code"),
+        ("ACVG|armhf|flag|/storage|layout|other.img|-\n", "another row"),
+        ("ACVA|armhf|flag|/storage|layout|nvme.img|-\n", "this image"),
+        ("ACVA|armhf|flag|/storage|layout|../other.img|-\n", "image name"),
+    ] {
+        fs::write(t.path().join("registry/drives.txt"), format!("{good}{row}")).unwrap();
+        let (_, said) = drives_of(
+            &script,
+            "rc=0; internal_drive_lookup ACVC arm64 || rc=$?; echo \"rc=$rc\"",
+        );
+        assert!(said.contains("rc=2") && said.contains(why), "{row}: {said}");
+    }
+}
+
+/// A rootfs with the units and generator of the firmware's own drives, as far as
+/// the step looks at them.
+fn mpc_rootfs() -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    let units = t.path().join("usr/lib/systemd/system");
+    fs::create_dir_all(units.join("../system-generators")).unwrap();
+    fs::create_dir_all(t.path().join("root")).unwrap();
+    fs::write(
+        units.join("nvme.mount"),
+        "[Unit]\nConditionPathExists=/sys/firmware/devicetree/base/chosen/inmusic,nvme-fitted\n[Mount]\n\
+         What=/dev/disk/by-path/platform-a40000000.pcie-pci-0000:01:00.0-nvme-1-part2\nWhere=/nvme\n",
+    )
+    .unwrap();
+    fs::write(
+        units.join("acvs-content-resize.service"),
+        "[Unit]\nConditionPathExists=/proc/device-tree/chosen/inmusic,acvs-emmc-content\n",
+    )
+    .unwrap();
+    fs::write(
+        units.join("media-acvs\\x2dcontent.mount"),
+        "[Unit]\nConditionPathExists=/storage\n",
+    )
+    .unwrap();
+    fs::write(
+        units.join("../system-generators/acva-emmc-content-generator"),
+        "#!/bin/sh\n# PARTUUID=3857e64c-f4b9-5946-961b-3e20e0089aa1\n",
+    )
+    .unwrap();
+    t
+}
+
+#[test]
+fn the_internal_drive_step_wires_each_generation() {
+    let lifted = "[Unit]\nConditionPathExists=\n";
+    let t = mpc_rootfs();
+    let r = t.path();
+    let etc = r.join("etc/systemd/system");
+    let (ok, said) = steps("install_internal_drive \"$R\" nvme-fitted", r);
+    assert!(ok, "{said}");
+    let once = common::snapshot(r);
+    let (ok, said) = steps("install_internal_drive \"$R\" nvme-fitted", r);
+    assert!(ok, "{said}");
+    assert_eq!(common::snapshot(r).len(), once.len(), "a second run adds nothing");
+    assert!(r.join("root/fake-dt/chosen/inmusic,nvme-fitted").is_file());
+    assert!(!r.join("root/fake-dt/chosen/inmusic,acvs-emmc-content").exists());
+    assert_eq!(
+        fs::read_to_string(etc.join("nvme.mount.d/qengine.conf")).unwrap(),
+        lifted
+    );
+    // The condition on the device unit is lifted too, by its escaped name.
+    let device =
+        "dev-disk-by\\x2dpath-platform\\x2da40000000.pcie\\x2dpci\\x2d0000:01:00.0\\x2dnvme\\x2d1\\x2dpart2.device.d";
+    assert_eq!(
+        fs::read_to_string(etc.join(device).join("qengine.conf")).unwrap(),
+        lifted
+    );
+    // The partition GUID make_disk.sh gives it, under the name nvme.mount wants.
+    let rule = fs::read_to_string(r.join("etc/udev/rules.d/90-qengine-internal-drive.rules")).unwrap();
+    let guid = "5d2a1e5c-0a1b-4c2d-9e3f-51d0c0a1e5d2";
+    assert!(
+        rule.contains(guid) && rule.contains("disk/by-path/platform-a40000000.pcie-pci-0000:01:00.0-nvme-1-part2"),
+        "{rule}"
+    );
+    let make_disk = fs::read_to_string(repo().join("scripts/build_scripts/make_disk.sh")).unwrap();
+    for g in [guid, "3857e64c-f4b9-5946-961b-3e20e0089aa1"] {
+        assert!(make_disk.to_lowercase().contains(g), "make_disk.sh has no {g}");
+    }
+
+    let t = mpc_rootfs();
+    let r = t.path();
+    let etc = r.join("etc/systemd/system");
+    let (ok, said) = steps("install_internal_drive \"$R\" acvs-emmc-content", r);
+    assert!(ok, "{said}");
+    assert!(r.join("root/fake-dt/chosen/inmusic,acvs-emmc-content").is_file());
+    assert_eq!(
+        fs::read_to_string(etc.join("acvs-content-resize.service.d/qengine.conf")).unwrap(),
+        lifted
+    );
+    // It asks for a directory the rootfs has, not for the drive.
+    assert!(!etc.join("media-acvs\\x2dcontent.mount.d").exists());
+    let wrapper = r.join("etc/systemd/system-generators/acva-emmc-content-generator");
+    assert!(fs::metadata(&wrapper).unwrap().permissions().mode() & 0o111 != 0);
+    assert!(
+        fs::read_to_string(&wrapper)
+            .unwrap()
+            .contains("LD_PRELOAD=/root/dtshim.so exec /usr/lib/systemd/system-generators/acva-emmc-content-generator")
+    );
+}
+
+#[test]
+fn firmware_without_the_drives_units_is_refused() {
+    for (flag, file, names) in [
+        ("nvme-fitted", "usr/lib/systemd/system/nvme.mount", "platform-"),
+        (
+            "acvs-emmc-content",
+            "usr/lib/systemd/system-generators/acva-emmc-content-generator",
+            "3857e64c",
+        ),
+    ] {
+        let t = mpc_rootfs();
+        let r = t.path();
+        let f = r.join(file);
+        let refused = |says: &str| {
+            let (ok, said) = steps(&format!("install_internal_drive \"$R\" {flag}"), r);
+            assert!(
+                !ok && said.contains(&format!("/{file}")) && said.contains(says),
+                "{said}"
+            );
+            // MPC is not told of a drive nothing mounts.
+            assert!(!r.join("root/fake-dt").exists(), "{flag}");
+        };
+        let text = fs::read_to_string(&f).unwrap();
+        fs::write(&f, text.replace(names, "other")).unwrap();
+        refused("does not name");
+        fs::remove_file(&f).unwrap();
+        refused("has no");
+    }
+}
+
+#[test]
+fn a_drive_attached_for_one_run_is_not_hidden() {
+    let t = tempfile::tempdir().unwrap();
+    let (ok, said) = steps("hide_internal_disks \"$R\" && hide_internal_disks \"$R\"", t.path());
+    assert!(ok, "{said}");
+    let rule = fs::read_to_string(t.path().join("etc/udev/rules.d/90-qengine-edisks.rules")).unwrap();
+    let rules: Vec<&str> = rule.lines().filter(|l| !l.starts_with('#')).collect();
+    assert_eq!(rules.len(), 1, "{rule}");
+    assert!(rules[0].contains(r#"ENV{ID_SERIAL}!="qengine-*""#), "{rule}");
+}
+
+#[test]
+fn only_an_override_qengine_wrote_is_dropped() {
+    let old = "[Service]\nEnvironment=LD_PRELOAD=/root/dtshim.so:/root/mpcsurface.so:/root/alsashim.so\n\
+        Environment=ALSASHIM_AS=off ALSASHIM_NOPLUG=1 ALSASHIM_BUFFER_SCALE=1 ALSASHIM_MIDI_CARD=-1\n";
+    let run = |text: Option<&str>, mode: &str| {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("system/etc/overlay/systemd/system/acvs.service.d");
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("override.conf");
+        if let Some(text) = text {
+            fs::write(&f, text).unwrap();
+        }
+        let (ok, said) = steps(&format!("drop_stale_override \"$R\" {mode}"), t.path());
+        assert!(ok, "{said}");
+        (said.trim().to_string(), f.exists())
+    };
+    assert_eq!(run(Some(old), "look"), ("stale acvs.service".into(), true));
+    assert_eq!(run(Some(old), "remove"), ("removed acvs.service".into(), false));
+    assert_eq!(run(None, "remove"), (String::new(), false));
+    // Any other line is somebody's: tuning, a library, or a comment.
+    for theirs in [
+        old.replace("BUFFER_SCALE=1", "BUFFER_SCALE=4"),
+        old.replace("alsashim.so", "alsashim.so:/root/mine.so"),
+        format!("{old}# louder\n"),
+        format!("{old}Environment=MINE=1"),
+    ] {
+        assert_eq!(
+            run(Some(&theirs), "remove"),
+            ("foreign acvs.service".into(), true),
+            "{theirs}"
+        );
+    }
+
+    // A link the guest put in the way is not followed out of the disk.
+    let t = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let units = t.path().join("system/etc/overlay/systemd/system");
+    fs::create_dir_all(&units).unwrap();
+    fs::write(outside.path().join("override.conf"), old).unwrap();
+    std::os::unix::fs::symlink(outside.path(), units.join("acvs.service.d")).unwrap();
+    let (ok, said) = steps("drop_stale_override \"$R\" remove", t.path());
+    assert!(ok && said.is_empty(), "{said}");
+    assert!(outside.path().join("override.conf").exists());
 }

@@ -17,19 +17,21 @@ One source covers every SoC. Build with `-DSOC_RK3588`, `-DSOC_RK3566` or `-DSOC
 | `mipi@ff960000/panel@0/rotation` | RK3288 | `0` |
 | `chosen/inmusic,internal-sd-fitted` | RK3288 | `0` |
 | `chosen/inmusic,emmc-drum-content` | RK3288 | `/root/fake-dt`, written for `LDMF` only |
+| `chosen/inmusic,acvs-emmc-content` | RK3288 | `/root/fake-dt`, written with `--internal-drive` only |
+| `chosen/inmusic,nvme-fitted` | RK3588 | `/root/fake-dt`, written with `--internal-drive` only |
 | `/sys/devices/platform/ffb10000.efuse`, `ffb40000.efuse` | RK3288 | `/root/fake-dt`, eFuse fixtures |
 | `/sys/class/power_supply/sbs-3-000b`, `az01-ac-power` | RK3288 | `/root/fake-power`, see Battery |
 | `/dev/mem` | all | `/root/fake-dev-mem`, sparse and zero-filled |
 | `/proc/interrupts` | all | generated at runtime |
 
-Devicetree paths are relative to `/sys/firmware/devicetree/base`. Fixed values are served from memory, so nothing lands on the read-only rootfs. A path served from a file must have that file in the guest, or the read fails with `ENOENT`, so the builders write exactly this set through `rootfs_steps/write_fake_dt.sh`.
+Devicetree paths are relative to `/sys/firmware/devicetree/base`. Fixed values are served from memory, so nothing lands on the read-only rootfs. A path served from a file must have that file in the guest, or the read fails with `ENOENT`, so the builders write exactly this set through `rootfs_steps/write_fake_dt.sh`, and the internal drive's flag through `rootfs_steps/install_internal_drive.sh`.
 
 Rotation is served as 0, unlike the hardware. The real panels are mounted rotated and QEMU's framebuffer is not, so the real value would turn the picture. `serial-number` and the `pcb-rev` properties appear in no shipped devicetree, since u-boot injects them, so `dtshim` makes them up. RK3588 serves no `pcb-rev`, and a real RMZ2's Engine fails that read too.
 
 `/dev/mem` reads zeros, so the anti-clone check that probes physical memory finds nothing. The file is 4400 MiB so that RK3288 register space falls inside it, because a mapping past the end of a file succeeds and then faults with `SIGBUS`.
 
 ## Interposition
-`dtshim` interposes the `open` and `fopen` families, `access` and `faccessat`, and `write`. Existence checks matter because MPC tests a path with `access` and never opens it if that fails. A property served from memory reports readable and nothing else. The stat family is left alone, except `statx` and the time64 calls on RK3288 for the sysfs redirects, because a mistake there breaks every caller.
+`dtshim` interposes the `open` and `fopen` families, `access` and `faccessat`, and `write`. Existence checks matter because MPC tests a path with `access` and never opens it if that fails. A property served from memory reports readable and nothing else. The stat family is left alone, except `statx` and the time64 calls on RK3288 for the sysfs redirects and for the shell that looks for the internal drive's flag, because a mistake there breaks every caller.
 
 ## Interrupts
 Engine aborts unless `/proc/interrupts` names IRQs for `dwc3`, `fe210000.sata`, `fea10000.dma-controller`, `ff0c0000.dwmmc`, `ff0f0000.dwmmc` and `ttyS0`, then sets CPU affinity on each. `dtshim` reads the real file on first open, picks six MSI or edge IRQs that accept an affinity write, and relabels them. Engine sets affinity through `sh -c`, so the shim passes the mapping to the child in `DTSHIM_FAKE_IRQS` and fakes success for affinity writes to those six IRQs.

@@ -3,11 +3,12 @@
 # by the guest itself on first boot, so this only lays down the GPT partitions with the
 # names and GUIDs the guest's own mount units look for.
 #
-# Usage: make_disk.sh --family <engine|mpc|internal-sd|drum-content> [output-path] [--force]
+# Usage: make_disk.sh --family <engine|mpc|internal-sd|drum-content|nvme-user|emmc-content>
+#                     [output-path] [--force]
 #
-# internal-sd and drum-content are the exceptions to the above: the Alesis drum
-# modules' content storage, which no guest unit formats, so both are made with a
-# filesystem on them. See the cases below.
+# The last four are the exceptions to the above: the Alesis drum modules' content
+# storage and the internal drives some MPCs have, which no guest unit formats, so
+# all are made with a filesystem on them. See the cases below.
 #
 # This was two scripts, make_data_disk.sh and make_emmc_disk.sh, differing in 24 lines
 # of 216: the partition table and the wording around it. That table is now the
@@ -73,8 +74,32 @@ case "$FAMILY" in
         DEFAULT_NAME="content.img"
         MKFS_SERVICES=""
         ;;
+    nvme-user)
+        # The NVMe drive in MPC XL and Live III, whose second partition nvme.mount
+        # mounts at /nvme. It is exFAT labelled "MPC User" on the hardware. The first
+        # is factory content for /synths, which no update image carries, so the table
+        # has a partition 2 alone rather than an empty one posing as that content.
+        # nvme.mount names the drive by its PCIe path, which virtio cannot have: the
+        # GUID is QEngine's own, for the udev rule rootfs_steps/install_internal_drive.sh
+        # writes to find the partition by, and must match it.
+        PARTITIONS=()
+        PART_GUID="5d2a1e5c-0a1b-4c2d-9e3f-51d0c0a1e5d2"
+        DEFAULT_NAME="nvme.img"
+        MKFS_SERVICES=""
+        ;;
+    emmc-content)
+        # The eMMC content partition of MPC One, One+ and Key 37, which the vendor's
+        # acva-emmc-content-generator mounts at /storage by this PARTUUID. ext4,
+        # because acvs-content-resize.service runs fsck.ext4 and resize2fs on it and
+        # nothing in the guest formats it.
+        PARTITIONS=(
+            "acvs-content:1MiB:100%:3857e64c-f4b9-5946-961b-3e20e0089aa1"
+        )
+        DEFAULT_NAME="emmc_content.img"
+        MKFS_SERVICES=""
+        ;;
     *)
-        echo "ERROR: --family must be 'engine', 'mpc', 'internal-sd' or 'drum-content' (got '${FAMILY:-}')." >&2
+        echo "ERROR: --family must be 'engine', 'mpc', 'internal-sd', 'drum-content', 'nvme-user' or 'emmc-content' (got '${FAMILY:-}')." >&2
         exit 1 ;;
 esac
 
@@ -122,7 +147,7 @@ PARTED_LINES=""
 SGDISK_ARGS=""
 PART_DESC=""
 _n=0
-for _part in "${PARTITIONS[@]}"; do
+for _part in ${PARTITIONS[@]+"${PARTITIONS[@]}"}; do
     _n=$((_n + 1))
     IFS=':' read -r _name _start _end _guid <<EOF
 $_part
@@ -133,19 +158,47 @@ EOF
     PART_DESC="${PART_DESC:+$PART_DESC, }$_name ($_start-$_end)"
 done
 
-# drum-content is formatted here, since nothing in the guest does. mke2fs writes
-# the filesystem at the partition's offset, with the empty bfd directory in it.
-FORMAT_LINES=""
-if [ "$FAMILY" = drum-content ]; then
-    # Single-quoted on purpose: these lines run in the container, not here.
-    # shellcheck disable=SC2016
-    FORMAT_LINES='echo "--- formatting the content partition ext4, with an empty bfd ---"
-mkdir -p /tmp/content/bfd
-_start=$(sgdisk -i 1 "$IMG" | awk "/First sector/{print \$3}")
-_end=$(sgdisk -i 1 "$IMG" | awk "/Last sector/{print \$3}")
-mke2fs -q -t ext4 -L content -d /tmp/content -E offset=$((_start * 512)) "$IMG" $(( (_end - _start + 1) / 2 ))k
-'
+# parted numbers partitions from 1 and cannot be told otherwise, so a table that
+# starts at 2 is sgdisk's alone. 0700 is Microsoft basic data, as exFAT has.
+if [ "$FAMILY" = nvme-user ]; then
+    SGDISK_ARGS=" --new=2:2048:0 --typecode=2:0700 --change-name=2:'MPC User' --partition-guid=2:$PART_GUID"
+    PART_DESC="partition 2, MPC User (1MiB-100%)"
 fi
+
+# These are formatted here, since nothing in the guest does it.
+FORMAT_LINES=""
+PACKAGES="parted gdisk e2fsprogs"
+# Single-quoted on purpose: these lines run in the container, not here.
+# shellcheck disable=SC2016
+_extent='_start=$(sgdisk -i "$PART" "$IMG" | awk "/First sector/{print \$3}")
+_end=$(sgdisk -i "$PART" "$IMG" | awk "/Last sector/{print \$3}")
+'
+case "$FAMILY" in
+    drum-content|emmc-content)
+        # mke2fs writes the filesystem at the partition's offset, with what is in
+        # /tmp/content in it, drum-content's empty bfd directory.
+        if [ "$FAMILY" = drum-content ]; then _label=content _dir=/tmp/content/bfd
+        else _label=acvs-content _dir=/tmp/content; fi
+        # shellcheck disable=SC2016
+        FORMAT_LINES='echo "--- formatting the content partition ext4 ---"
+PART=1
+mkdir -p '"$_dir"'
+'"$_extent"'mke2fs -q -t ext4 -L '"$_label"' -d /tmp/content -E offset=$((_start * 512)) "$IMG" $(( (_end - _start + 1) / 2 ))k
+' ;;
+    nvme-user)
+        # mkfs.exfat has no offset option, and a loop device would need a privileged
+        # container. So the filesystem is made in a file of the partition's size and
+        # copied to its place, with the holes left as holes in both.
+        PACKAGES="$PACKAGES exfatprogs"
+        # shellcheck disable=SC2016
+        FORMAT_LINES='echo "--- formatting partition 2 exFAT, labelled MPC User ---"
+PART=2
+'"$_extent"'truncate -s $(( (_end - _start + 1) * 512 )) /tmp/exfat.img
+mkfs.exfat -L "MPC User" /tmp/exfat.img >/dev/null
+dd if=/tmp/exfat.img of="$IMG" bs=1M seek=$((_start * 512)) oflag=seek_bytes conv=sparse,notrunc status=none
+rm -f /tmp/exfat.img
+' ;;
+esac
 
 INNER_SCRIPT="$(build_tmp make-disk-inner)"
 
@@ -156,7 +209,7 @@ cat > "$INNER_SCRIPT" <<DOCKER_SCRIPT
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq parted gdisk e2fsprogs >/dev/null 2>&1
+apt-get install -y -qq $PACKAGES >/dev/null 2>&1
 
 IMG=/out/$OUT_NAME
 truncate -s 4G "\$IMG"

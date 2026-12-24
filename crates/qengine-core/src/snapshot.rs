@@ -17,7 +17,7 @@ use crate::instance::Repo;
 use crate::network::{Network, Recorded};
 use crate::process;
 use crate::qmp::Qmp;
-use crate::restore::{Baseline, DiskMode, Operation, SnapshotMade};
+use crate::restore::{Baseline, DiskFile, DiskMode, Disks, Operation, SnapshotMade};
 use crate::session::{self, Paths, Record, SessionState};
 use crate::{guest, store};
 use serde_json::{Value, json};
@@ -172,10 +172,6 @@ fn check(record: Record) -> Result<Ready> {
         )
         .with_details(json!({ "session": r.id, "reasons": support["reasons"] })));
     }
-    // The plan may have allowed for more than one.
-    if r.accel_actual.as_deref() == Some("kvm") {
-        return Err(unsupported("kvm", "the guest runs under KVM, which is untried".into()));
-    }
 
     let pid = r.qemu.as_ref().map_or(0, |q| q.pid);
     let planned: Vec<&str> = r.launch["qemu_argv"]
@@ -245,6 +241,13 @@ fn check(record: Record) -> Result<Ready> {
             facts.machine
         )));
     }
+    // A restore is held to the accelerator recorded here.
+    let planned = r.launch["qemu"]["accel"]["value"].as_str().unwrap_or_default();
+    let planned = planned.split(',').next().unwrap_or_default();
+    let accel = r.accel_actual.as_deref().unwrap_or_default();
+    if accel != planned {
+        return Err(changed(&format!("the accelerator, {accel} and planned as {planned},")));
+    }
     facts.machine = machine.to_string();
     drop(q);
 
@@ -268,6 +271,7 @@ fn check(record: Record) -> Result<Ready> {
             ));
         }
     }
+    session::drives_unchanged(r)?;
     let compat = Compat::of(&r.launch, &facts, build_id, r.summary["product"].as_str())?;
     let state_bytes = resident(pid)
         .unwrap_or(u64::MAX)
@@ -275,7 +279,7 @@ fn check(record: Record) -> Result<Ready> {
         .saturating_add(DEVICE_STATE);
     Ok(Ready {
         _instance: instance,
-        files: disks.files.iter().map(|f| f.path.clone()).collect(),
+        files: overlays(&disks).map(|f| f.path.clone()).collect(),
         qemu_img: store::qemu_img(&r.launch)?,
         base,
         compat,
@@ -283,6 +287,12 @@ fn check(record: Record) -> Result<Ready> {
         dir,
         record,
     })
+}
+
+/// The files that hold what the guest wrote. A read-only drive is the user's own
+/// image, which a snapshot names and does not copy.
+fn overlays(disks: &Disks) -> impl Iterator<Item = &DiskFile> {
+    disks.files.iter().filter(|f| f.base.is_some())
 }
 
 /// Memory a process has, swapped out or not. A guest never writes most of its
@@ -446,7 +456,7 @@ impl Maker {
         for (role, file) in r
             .disks
             .iter()
-            .flat_map(|d| &d.files)
+            .flat_map(overlays)
             .map(|f| (&f.role, new.dir.join(f.path.file_name().unwrap_or_default())))
         {
             self.goes_on()?;
@@ -467,6 +477,9 @@ impl Maker {
             )
             .with_details(json!({ "mismatches": differs })));
         }
+        // Held until it is published, when a start that would write to one finds
+        // the snapshot on it.
+        let _drives = session::drives_unchanged(r)?;
         let file = store::SnapshotFile {
             name: req.name.into(),
             instance: r.instance.clone(),
@@ -496,6 +509,7 @@ impl Maker {
             nic: r.access.as_ref().and_then(|a| a.nic.clone()),
             base: ready.base.clone(),
             disks,
+            drives: r.drives.iter().map(session::SessionDrive::stored).collect(),
             compat: ready.compat.clone(),
             baseline,
             baseline_problem: problem,

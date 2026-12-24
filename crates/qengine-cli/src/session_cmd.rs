@@ -100,6 +100,14 @@ pub struct StartArgs {
     /// which makes those unusable.
     #[arg(long, conflicts_with_all = ["layer", "from"])]
     pub write_base: bool,
+    /// Attach this raw disk image as a drive for this run. The guest writes to
+    /// the image itself, or to the layer with --layer, or to nothing that lasts
+    /// with --ephemeral. Repeatable, four drives at most.
+    #[arg(long, value_name = "PATH", conflicts_with = "from")]
+    pub drive: Vec<std::path::PathBuf>,
+    /// The same, and the guest cannot write to it.
+    #[arg(long, value_name = "PATH", conflicts_with = "from")]
+    pub read_only_drive: Vec<std::path::PathBuf>,
     /// Launch settings for this run: default, or boot, which keeps the guest's
     /// sound card with no host audio device. Never changes what is in the guest.
     #[arg(long, value_name = "PROFILE")]
@@ -308,6 +316,8 @@ fn start_inner(ctx: &Ctx, a: &StartArgs) -> Result<Value> {
         attempts: a.attempts,
         set_clock: a.set_clock,
         write_base: a.write_base,
+        drives: a.drive.clone(),
+        read_only_drives: a.read_only_drive.clone(),
         ..Default::default()
     };
     a.network.apply(&mut options);

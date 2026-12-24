@@ -219,6 +219,34 @@ fn supervisor_loss_is_survivable() {
     assert!(!locked(&s.lock("d")));
 }
 
+/// Nobody is left to end a leased VM, so it goes with its supervisor. One
+/// without a lease stays, as above.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_leased_vm_ends_with_its_supervisor() {
+    let s = S::new();
+    s.instance("leased");
+    s.instance("free");
+    let killed = |args: &[&str]| {
+        let (code, v) = s.q(args);
+        assert_eq!(code, 0, "{v}");
+        let pid = |k: &str| v["result"][k]["pid"].as_i64().unwrap() as i32;
+        unsafe { libc::kill(pid("supervisor"), libc::SIGKILL) };
+        (v["result"]["id"].as_str().unwrap().to_string(), pid("qemu"))
+    };
+    let (free, free_qemu) = killed(&["start", "free", "--audio-backend", "none"]);
+    let (leased, qemu) = killed(&["start", "leased", "--audio-backend", "none", "--lease", "1h"]);
+    let until = Instant::now() + Duration::from_secs(10);
+    while pid_alive(qemu) {
+        assert!(Instant::now() < until, "QEMU outlived the supervisor of its lease");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(record_of(&s, &leased)["observed"]["effective_state"], "lost");
+    assert!(!locked(&s.lock("leased")));
+    assert!(pid_alive(free_qemu) && locked(&s.lock("free")));
+    assert_eq!(record_of(&s, &free)["observed"]["effective_state"], "running");
+}
+
 #[test]
 fn stop_escalates_when_the_guest_ignores_power_off() {
     let s = S::new();

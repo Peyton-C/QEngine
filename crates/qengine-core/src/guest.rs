@@ -36,7 +36,7 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -398,6 +398,105 @@ fn unmark(stderr: &[u8], w: &Wrapped) -> (bool, Option<i32>, Vec<u8>) {
     (started, rc, rest)
 }
 
+/// `unmark` for stderr on its way through. What arrives goes on at once, but
+/// for what may still become a marker's line, and a newline, which may be the
+/// one the wrapper puts before the status.
+struct Forward {
+    start: String,
+    end: String,
+    /// What is held back of the line under way.
+    line: Vec<u8>,
+    /// The line under way is known to be no marker's.
+    plain: bool,
+    newline: bool,
+    started: bool,
+    rc: Option<i32>,
+    /// What came before the start marker, which is ssh's own.
+    tail: Vec<u8>,
+}
+
+impl Forward {
+    fn new(w: &Wrapped) -> Forward {
+        Forward {
+            start: w.start.clone(),
+            end: w.end.clone(),
+            line: Vec::new(),
+            plain: false,
+            newline: false,
+            started: false,
+            rc: None,
+            tail: Vec::new(),
+        }
+    }
+
+    /// Take what arrived and return what to show of it.
+    fn feed(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for part in bytes.split_inclusive(|&b| b == b'\n') {
+            self.line.extend_from_slice(part);
+            let whole = part.ends_with(b"\n");
+            if !self.plain {
+                let hold = if whole { self.marker() } else { self.undecided() };
+                if hold {
+                    continue;
+                }
+            }
+            self.pass(&mut out);
+            self.plain = !whole;
+        }
+        out
+    }
+
+    /// The rest, once nothing more comes.
+    fn finish(&mut self) -> Vec<u8> {
+        let mut out = Vec::new();
+        if !self.line.is_empty() && (self.plain || !self.marker()) {
+            self.pass(&mut out);
+        }
+        if std::mem::take(&mut self.newline) {
+            out.push(b'\n');
+        }
+        out
+    }
+
+    /// Whether the line so far can still be a marker's.
+    fn undecided(&self) -> bool {
+        [&self.start, &self.end]
+            .iter()
+            .any(|m| m.as_bytes().starts_with(&self.line) || self.line.starts_with(m.as_bytes()))
+    }
+
+    /// Whether the complete line is a marker's, and then what it says.
+    fn marker(&mut self) -> bool {
+        let text = String::from_utf8_lossy(&self.line);
+        let text = text.trim_end();
+        if text == self.start {
+            self.started = true;
+        } else if let Some(v) = text.strip_prefix(&self.end) {
+            self.rc = v.trim().parse().ok();
+            self.newline = false;
+        } else {
+            return false;
+        }
+        self.line.clear();
+        true
+    }
+
+    fn pass(&mut self, out: &mut Vec<u8>) {
+        if !self.started {
+            self.tail.extend_from_slice(&self.line);
+        }
+        if std::mem::take(&mut self.newline) {
+            out.push(b'\n');
+        }
+        if self.line.last() == Some(&b'\n') {
+            self.line.pop();
+            self.newline = true;
+        }
+        out.append(&mut self.line);
+    }
+}
+
 fn transport_error(code: &str, r: &Record, detail: &str) -> Error {
     Error::transport(
         code,
@@ -559,45 +658,27 @@ pub fn run_streaming(
     let mut child = c
         .spawn()
         .map_err(|e| Error::transport("ssh_unavailable", format!("running ssh: {e}")))?;
-    let err = child.stderr.take().expect("piped");
-    let (start, end) = (w.start.clone(), w.end.clone());
-    // Forward stderr line by line, holding back the markers. Each line waits
-    // for the next, so the newline the wrapper puts before the status can be
-    // taken off the last one.
+    let mut err = child.stderr.take().expect("piped");
+    let mut filter = Forward::new(&w);
     let t = std::thread::spawn(move || {
-        let mut started = false;
-        let mut rc = None;
-        let mut tail = Vec::new();
-        let mut held: Option<Vec<u8>> = None;
-        let mut r = BufReader::new(err);
-        let mut line = Vec::new();
         let mut stderr = std::io::stderr();
-        while r.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-            let text = String::from_utf8_lossy(&line).trim_end().to_string();
-            if text == start {
-                started = true;
-            } else if let Some(v) = text.strip_prefix(&end) {
-                rc = v.trim().parse::<i32>().ok();
-                if let Some(mut h) = held.take() {
-                    if h.last() == Some(&b'\n') {
-                        h.pop();
-                    }
-                    let _ = stderr.write_all(&h);
-                }
-            } else {
-                if let Some(h) = held.replace(line.clone()) {
-                    let _ = stderr.write_all(&h);
-                }
-                if !started {
-                    tail.extend_from_slice(&line);
-                }
+        // With our own stderr closed, ssh's is still read to its end: the
+        // status comes through it, and ssh would die writing to a closed pipe.
+        let mut open = true;
+        let mut show = |bytes: &[u8]| {
+            open = open && (bytes.is_empty() || stderr.write_all(bytes).and_then(|()| stderr.flush()).is_ok());
+        };
+        let mut chunk = [0u8; 8192];
+        loop {
+            match err.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => show(&filter.feed(&chunk[..n])),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
             }
-            line.clear();
         }
-        if let Some(h) = held {
-            let _ = stderr.write_all(&h);
-        }
-        (started, rc, tail)
+        show(&filter.finish());
+        (filter.started, filter.rc, filter.tail)
     });
     let mut timed_out = false;
     let status = loop {
@@ -2820,6 +2901,92 @@ mod tests {
         assert!(check_unit("a;b").is_err() && check_unit("").is_err());
         assert_eq!(base64ish::encode(b"\xffab"), "/2Fi");
         assert_eq!(base64ish::encode(b"a"), "YQ==");
+    }
+
+    #[test]
+    fn stderr_passes_as_it_comes() {
+        let w = Wrapped {
+            start: "qengine-n-start".into(),
+            end: "qengine-n-status".into(),
+            remote: String::new(),
+        };
+        for (input, shown, started, rc, tail) in [
+            ("qengine-n-start\n\nqengine-n-status 0\n", "", true, Some(0), ""),
+            (
+                "qengine-n-start\none\n\n\nqengine-n-status 3\n",
+                "one\n\n",
+                true,
+                Some(3),
+                "",
+            ),
+            (
+                "qengine-n-start\nno end\nqengine-n-status 4\n",
+                "no end",
+                true,
+                Some(4),
+                "",
+            ),
+            // Nearly a marker, and one that is not on a line of its own.
+            (
+                "qengine-n-start\nqengine-n-sta\nx qengine-n-status 9\nqengine-n-starts\nqengine-n\nqengine-n-status 1\n",
+                "qengine-n-sta\nx qengine-n-status 9\nqengine-n-starts\nqengine-n",
+                true,
+                Some(1),
+                "",
+            ),
+            // ssh's own words before and after, and with no guest at all.
+            (
+                "Warning: x\r\nqengine-n-start\r\nerr\n\nqengine-n-status 0\r\nbye\n",
+                "Warning: x\r\nerr\nbye\n",
+                true,
+                Some(0),
+                "Warning: x\r\n",
+            ),
+            ("refused\nagain", "refused\nagain", false, None, "refused\nagain"),
+            // The connection ended in the middle.
+            (
+                "qengine-n-start\nhalf\nqengine-n-sta",
+                "half\nqengine-n-sta",
+                true,
+                None,
+                "",
+            ),
+            ("qengine-n-start\nhalf\n", "half\n", true, None, ""),
+            ("", "", false, None, ""),
+        ] {
+            let b = input.as_bytes();
+            let (seen, status, rest) = unmark(b, &w);
+            assert_eq!(
+                (seen, status, rest),
+                (started, rc, shown.as_bytes().to_vec()),
+                "{input:?}"
+            );
+            let check = |parts: &[&[u8]]| {
+                let mut f = Forward::new(&w);
+                let mut out: Vec<u8> = parts.iter().flat_map(|p| f.feed(p)).collect();
+                out.extend(f.finish());
+                assert_eq!(String::from_utf8_lossy(&out), shown, "{parts:?}");
+                assert_eq!((f.started, f.rc), (started, rc), "{parts:?}");
+                assert_eq!(String::from_utf8_lossy(&f.tail), tail, "{parts:?}");
+            };
+            check(&b.chunks(1).collect::<Vec<_>>());
+            for i in 0..=b.len() {
+                for j in i..=b.len() {
+                    check(&[&b[..i], &b[i..j], &b[j..]]);
+                }
+            }
+        }
+
+        // Only what may be a marker's waits.
+        let mut f = Forward::new(&w);
+        assert_eq!(f.feed(b"qengine-n-start\n50%"), b"50%");
+        assert_eq!(f.feed(b" 60%\r"), b" 60%\r");
+        assert_eq!(f.feed(b"done\n"), b"done");
+        assert_eq!(f.feed(b"qen"), b"");
+        assert_eq!(f.feed(b"X"), b"\nqenX");
+        assert_eq!(f.feed(b"qengine-n-status 1"), b"qengine-n-status 1");
+        assert_eq!(f.feed(b"\xff\n\n"), b"\xff\n");
+        assert_eq!(f.finish(), b"\n");
     }
 
     #[test]

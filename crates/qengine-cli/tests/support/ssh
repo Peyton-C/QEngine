@@ -9,9 +9,11 @@ host key is, which is held to known_hosts when StrictHostKeyChecking says so.
 """
 import json
 import os
+import re
 import socket
 import sys
 import threading
+import time
 
 args = sys.argv[1:]
 key = port = None
@@ -37,6 +39,24 @@ while i < len(args):
         continue
     i += 1
 command = " ".join(args[i:])
+# Two commands of a live stream, which the guest's stand-in has no way to pass:
+# `fake-cat` gives back its stdin, `fake-linger` says so and stays. Nothing is
+# run for either.
+wrapped = re.match(r"^printf '%s\\n' (\S+) >&2\n\( (fake-cat|fake-linger)\n\)\nrc=.*?\nprintf '\\n%s %s\\n' (\S+) ", command, re.S)
+if wrapped:
+    start, what, end = wrapped.groups()
+    sys.stderr.write(start + "\n")
+    sys.stderr.flush()
+    if what == "fake-linger":
+        os.write(1, b"up\n")
+        time.sleep(600)
+    while True:
+        d = os.read(0, 4096)
+        if not d:
+            break
+        os.write(1, d)
+    sys.stderr.write("\n%s 0\n" % end)
+    sys.exit(0)
 pub = ""
 try:
     with open(key + ".pub") as f:

@@ -17,6 +17,10 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 | `instance list` | Every instance, its state and ports, and port collisions between them |
 | `instance remove NAME [--remove-dependents]` | Deletes an instance and its disks, refused with `instance_busy` while a session, a build or `run_instance.sh` holds it, with `instance_mounted` while anything is mounted in it, and with `dependents_exist` while it has layers or snapshots, unless told to delete them too |
 | `inspect NAME` | An instance's configuration, its build's identity and the launch `run_instance.sh` would make, with the source of every value |
+| `inspect NAME --require-uninstrumented` | Fails unless the instance holds no [instrumentation](#instrumentation) |
+| `host probe [HOST]` | This machine's CPU, memory and space, and which guests [start here](#host), or the same for [another host](#remote-hosts) |
+| `push NAME --host HOST` | Copies an instance [to another host](#push) |
+| `tunnel HOST:ID` | Opens a loopback port here for a remote session's [VNC, SSH or forward](#tunnels) |
 | `reserve NAME` | Reserves a session ID before anything starts and prints only the ID |
 | `start NAME`, `start --session ID` | Starts a detached session, under a reservation's ID when given one |
 | `start NAME --layer LAYER`, `start NAME --from SNAPSHOT` | Starts one that writes to a [layer](#layers), or resumes a copy of a [snapshot](#restoring) |
@@ -48,7 +52,7 @@ The workspace builds `qengine-core` and `qengine-cli` on macOS and Linux. Run `q
 `inspect` takes `--display`, `--gl` and `--no-gl` as the launcher does. It resolves from the current shell's environment, since `run_instance.sh` would; `--ignore-env` resolves as if from a clean one. `--require-ready` fails unless the instance can launch here.
 
 ## Output
-Pass `--json` for one JSON document on stdout per command, success or failure. Diagnostics go to stderr. Every document has `api_version`, `operation`, `id` and `status`, then `result` or `error`. Callers branch on `status` and `error.code`; messages may change.
+Pass `--json` for one JSON document on stdout per command, success or failure. Diagnostics go to stderr. Every document has `api_version`, `operation`, `id` and `status`, then `result` or `error`. Callers branch on `status` and `error.code`; messages may change. A document from [another host](#remote-hosts) also has `host`.
 
 | Status | Exit code |
 | --- | --- |
@@ -72,6 +76,32 @@ Inspect reports the build's identity from the instance's `build-info.json`, as t
 Inspect reports under `snapshot_support` whether that launch can be snapshotted; see [Snapshots](#snapshots).
 
 Inspect runs QEMU's help queries to learn whether it serves virgl and which sound devices it has, as the launcher does. It does not run a QEMU binary that `instance.env` itself chooses through `QEMU_BIN` or `BUILD_DIR`; those answers are reported as unprobed, while `start`, which is about to run that binary, asks it, and so does `snapshot inspect`. `--no-host-probe` skips the queries altogether.
+
+### Instrumentation
+`inspect NAME --require-uninstrumented` fails unless it can show that nothing of MONTERO's reaches Engine. It checks the instance as it is now, not only as it was built, and adds the checks to the result as `uninstrumented`.
+
+| Check | Looks at |
+| --- | --- |
+| `manifest` | `build-info.json` and `instance.env`: built without MONTERO, mods, health probes and the health collector |
+| `kernel_arguments` | No `systemd.setenv` |
+| `preload_owner` | QEngine sets Engine's preload, not the firmware's own launcher |
+| `rootfs_files`, `data_files` | MONTERO's library, mods, the health collector and `/etc/ld.so.preload`, on the rootfs, in the changes to `/etc` kept on the data disk, and in `/data/mods` |
+| `rootfs_units`, `data_units` | Units, drop-ins and the environment files they read: anything that names MONTERO, and any preloaded library that is not one of QEngine's shims. `preloaded` lists what is preloaded |
+
+Each check is `clean`, `found` or `unknown`. If anything is found the command fails with `instance_instrumented`, and if anything is unknown with `instrumentation_unknown`, both with `verdict` and `checks` in the details. An instance built before `build-info.json` is unknown, and so is one that a session is writing, or whose filesystem needs its journal replayed: boot the guest and power it off.
+
+It needs `debugfs`, from e2fsprogs, and opens the images read-only. It speaks for the instance's own images, not for its layers and snapshots, and it does not read the scripts a unit starts.
+
+## Host
+`qengine host probe` reports the CPU, memory, free space, `/dev/kvm`, whether logind ends your processes when you log out, and for each guest architecture and accelerator:
+
+| Field | Says |
+| --- | --- |
+| `starts`, `reason` | Whether QEMU starts with the binary, machine and CPU the launcher would use. The probe starts it for a moment without running a guest |
+| `application`, `application_reason` | `yes`, `no` or `unknown`: whether the guest's application can run on that CPU |
+| `families` | The same answer for each device family |
+
+The two differ on a CPU without LSE atomics, a Raspberry Pi 4's among them. An arm64 guest boots there under KVM, but Engine 5.x, MPC and Force Gen 2, and MPC Sample are built for CPUs that have them and do not run. Put `export ACCEL=tcg` in the instance's `instance.env` for such a guest.
 
 ## Sessions
 `start` takes the instance's `.run.lock`, the lock `run_instance.sh` and builds take, and QEMU holds it until it exits. A session that writes the instance's own images holds it alone: a second start fails with `conflict` and names the running session. Sessions started with `--ephemeral`, `--layer` or `--from` share it with each other, each on ports of its own; see [Sharing an instance](#sharing-an-instance). A start that cannot work, a missing disk, an unknown display mode or a required accelerator this host lacks, fails before anything is created or locked. So does a shell with `QEMU_EXTRA_ARGS` set, since those arguments could add a listener or a process the session cannot follow.
@@ -284,6 +314,8 @@ A guest that reboots after a restore is an ordinary boot from then on: a new `bo
 | `accel_actual`, `qemu_version` | What QEMU reported |
 | `access`, `lease`, `exit`, `failure.code`, `resets` | Guest access, the deadline, how it ended and the guest's resets |
 | `boots`, `applications` | The guest boots and application processes seen |
+| `journal_cut` | When the journal stream reached its limit, and its size then. Absent until that happens |
+| `start_request` | The request of the caller elsewhere that started it, with [`--host`](#remote-hosts) alone |
 | `paths.dir` | The session's directory |
 
 These came with layers and snapshots:
@@ -436,7 +468,7 @@ A failed build keeps its workspace for a look. `build prune --remove` deletes it
 ## Reservations and leases
 `reserve` gives a caller a session ID before launch, so a test that is interrupted mid-start can still find, collect from and stop what it started. A reservation locks nothing and expires unused after `--ttl`, ten minutes by default; `start --session ID` takes it up. `stop` works on a reservation too, and a start after that is refused with `session_stopped`.
 
-`start --lease 15m` hands the session's supervisor a deadline, which covers every attempt of a restore. When it passes, the supervisor stops the VM whether or not any client is still there, records `lease_expired` as the failure, keeps every log and releases the instance. Sessions without `--lease` run until stopped.
+`start --lease 15m` hands the session's supervisor a deadline, which covers every attempt of a restore. When it passes, the supervisor stops the VM whether or not any client is still there, records `lease_expired` as the failure, keeps every log and releases the instance. A change to the host's clock after the start does not move the deadline. On Linux a supervisor that is killed takes the VM of a leased session with it, and the session is reported `lost`. Sessions without `--lease` run until stopped.
 
 `stop` spends its timeout in steps: power-off for the first 60%, QMP `quit` until 80%, then SIGTERM and SIGKILL. Engine OS does not act on the virtual power button, so a graceful stop ends in `quit`. If QEMU survives all of it, `stop` times out and the session stays stopping; run it again. Use `--force` when the disks do not matter, or to cut the power on a layer. `stop` returns once the instance is free again, a snapshot being made of the session included, or says in `steps` what still holds it.
 
@@ -542,9 +574,9 @@ A family with nothing recorded fails `--require-stable-app` and `app-running` wi
 | `attempts/` | A restore's attempts, each with its logs and health report |
 | `collect.json` | What was collected and what was missing, with why |
 
-The journal streams once access is prepared, through a virtio-serial port QEMU writes straight to the session directory. A poweroff takes the guest's network down before the launcher's last lines reach any reader over SSH, and the port keeps them. On a guest without the port the supervisor follows the journal over SSH instead and can lose those lines.
+The journal streams once access is prepared, through a virtio-serial port QEMU writes straight to the session directory. A poweroff takes the guest's network down before the launcher's last lines reach any reader over SSH, and the port keeps them. On a guest without the port the supervisor follows the journal over SSH instead and can lose those lines. The stream ends at 512 MiB for as long as that QEMU runs, also across a guest reboot, and `journal_cut` in the record says when. The guest runs on, and its own journal still covers the boot under way. A supervisor that was killed no longer holds the stream to that size.
 
-Quit reasons come from what the 5.3.0 launcher logs once Engine has exited, "Engine quit with reason: X", and from systemd's lines about the unit. Each exit names the Engine process it most likely ended and says what confirms it: `child_exit_seen` for a later Engine, a later start or stop of the unit or the end of the boot, `launcher_logged_after_exit` on a release whose launcher was reviewed to log only after the exit, 5.3.0 alone so far, `contradicted` when that process is still the live Engine, and otherwise `unconfirmed` or `unattributed`. `coverage.gaps` lists what the record cannot cover, a boot with no journal, a launcher that logs no reasons, a release not reviewed. None of this needs MONTERO, so ci-minimal reports the same. `/tmp/engine-quit-reason` is reported as provisional, since a cancelled prompt can remove it while Engine stays up. A firmware whose launcher logs no reasons is marked unsupported; that includes every Legacy instance, whose unit runs Engine through QEngine's own wrapper, though systemd's lines about the unit still count. On systemd older than 235, which has no restart counter, health counts the unit's starts in this boot's journal instead.
+Quit reasons come from what the 5.3.0 launcher logs once Engine has exited, "Engine quit with reason: X", and from systemd's lines about the unit. Each exit names the Engine process it most likely ended and says what confirms it: `child_exit_seen` for a later Engine, a later start or stop of the unit or the end of the boot, `launcher_logged_after_exit` on a release whose launcher was reviewed to log only after the exit, 5.3.0 alone so far, `contradicted` when that process is still the live Engine, and otherwise `unconfirmed` or `unattributed`. `coverage.gaps` lists what the record cannot cover, a boot with no journal, a stream that ended at its limit, a launcher that logs no reasons, a release not reviewed. None of this needs MONTERO, so ci-minimal reports the same. `/tmp/engine-quit-reason` is reported as provisional, since a cancelled prompt can remove it while Engine stays up. A firmware whose launcher logs no reasons is marked unsupported; that includes every Legacy instance, whose unit runs Engine through QEngine's own wrapper, though systemd's lines about the unit still count. On systemd older than 235, which has no restart counter, health counts the unit's starts in this boot's journal instead.
 
 The launcher's reasons are Engine's alone. For any other family the history is what systemd logged about the unit, with the process under `app_pid`, and `coverage` says so.
 
@@ -653,11 +685,95 @@ So is a splash screen, and Engine's is brighter than the first page after it. To
 
 The result also has `still_ms`, `waited_ms`, `frames`, the display's size, the region watched and `changes`. `changing` lists up to eight areas that kept changing, most often first. A wait that times out fails with `screen_unstable` and the same details, so `changing` is where to look for what to ignore, or with `screen_dark` when the screen was still but not lit enough. Time the guest spends paused does not count as still.
 
+## Remote hosts
+Add `--host HOST` to run a command on another Linux machine over ssh, a Raspberry Pi for its KVM for example. The `qengine` there does the work and owns the locks, records, leases and processes; the one here carries the request over and brings the result and files back. Nothing listens on the host in between, and no daemon runs there.
+
+```sh
+scripts/remote/setup_host.sh pi1
+qengine host probe pi1
+qengine push jp07-test --host pi1
+session=$(qengine reserve jp07-test --host pi1)
+qengine start --session "$session" --lease 15m --require-accel kvm --ephemeral
+qengine access prepare "$session"
+qengine screenshot "$session" build/setup.png
+qengine collect "$session" --out build/boot.1
+qengine stop "$session"
+```
+
+`HOST` is an alias from your ssh config, or `[user@]name`, in letters, digits, `.`, `_` and `-`. Give a port, an IPv6 address or a jump host an alias. QEngine uses your ssh config, keys and known_hosts as they are and never answers a question for you, so connect to a new host once by hand and check its key. It does not forward your agent, X11 or any port. A connection master of yours is used where one is running. It needs OpenSSH 8.7 or later here.
+
+### Setup
+`setup_host.sh HOST...` builds the CLI in Docker as a static binary for the host's architecture and installs it with the launcher scripts and registry in `~/qengine-host`. The host needs QEMU, and neither Rust nor Docker. `qengine host probe` compares `install.json` there, which holds the revision, whether the checkout had changes and the binary's digest, with the binary that answers. Run the script again after an update here: a host whose API or protocol version differs is refused with `remote_cli_incompatible` before anything is copied or started. An update leaves the host's instances, layers, snapshots and sessions alone.
+
+Set `QENGINE_REMOTE_ROOT` for both the script and `qengine` to install somewhere else, as `~/NAME` or `/PATH`. `~/qengine` belongs to the Pi chroot and the test scripts.
+
+### References
+A remote session is named `HOST:ID`. `reserve` prints that, `start` and `session list` show it, and every command that takes a session takes it without `--host`. The connection may go away at any time: a new shell finds its sessions with `qengine session list --host HOST`.
+
+| Works on another host | Local alone |
+| --- | --- |
+| `inspect`, `instance`, `reserve`, `start`, `stop`, `wait`, `session`, `layer`, `snapshot`, `access`, `exec`, `health`, `screenshot`, `input`, `collect` | `version`, `product`, `firmware`, `build`, which refuse `--host` with `host_unsupported` |
+
+Instances, layers and snapshots are named per host, and nothing moves a layer or snapshot between hosts. A remote command differs from a local one in this:
+
+- `start` uses `--profile boot` unless you name a profile, since an ssh login has no display and no PipeWire.
+- Launcher settings in your shell, such as `MEM`, are not passed on. The instance's own are.
+- `--drive`, `--read-only-drive` and `--identity` name files on the host, by absolute path. `--host-service` names a service of the host the guest runs on, so `127.0.0.1` there is the host's loopback and not yours.
+- `collect --out` and `screenshot` write here. The result has your path, and the host's as `host_path`. Other paths in a result are the host's.
+- `start` is refused with `host_kills_sessions` where logind ends your processes at logout. Set `KillUserProcesses=no` there.
+
+### Push
+`push` copies the disks, kernel, its `.info`, initrd and `build-info.json`, and points the copy's `instance.env` at them; the source does not change. It locks the source, so stop a guest that writes to it first. Holes stay holes. Only what the host lacks is sent, 1 MiB at a time, each piece checked by SHA-256 and read back from the host's disk at the end. The instance appears, or changes, once everything is there. After an interruption run `push` again and it goes on from what arrived.
+
+| Refused with | When |
+| --- | --- |
+| `source_busy`, `push_busy` | A guest or build writes to the instance here, or another push of it is under way |
+| `instance_busy` | A session uses it on the host |
+| `dependents_exist` | Layers or snapshots on the host were made over its images, and something would change |
+| `data_changed_on_host` | The data disk, SD card or internal drive changed there since the last push, as any session that writes to the instance changes it. `--keep-data` keeps the host's and updates the rest, `--replace-data` overwrites it. A changed rootfs is always replaced |
+| `disk_missing_on_host`, `path_taken_on_host`, `instance_env_unreadable` | The host's `instance.env` names a disk that is not there, a new image would replace a file that is not the one it names, or it cannot be read. Nothing is replaced that `push` has not compared |
+| `insufficient_space` | The new files do not fit beside the old ones, which stay until the copy is whole |
+| `instance_unsupported_on_host` | The host has no QEMU for the architecture, or the application cannot run there, as arm64 Engine cannot under KVM on a Pi 4 |
+
+Kernels are shared between instances in `build/kernels`, by digest, and stay when an instance is removed.
+
+### Tunnels
+A guest's VNC and forwards listen on the host's loopback. `tunnel HOST:ID` listens on a free port of `127.0.0.1` here, prints it as `endpoint` and carries connections to the session until you stop it or the session ends:
+
+```sh
+qengine tunnel "$session"
+qengine tunnel "$session" --to forward --guest-port 80 --port 8080
+```
+
+`--to` takes `vnc`, `ssh`, `engine-vnc` for Legacy Engine's own server, or `forward`. The key for the guest's SSH stays on the host, so use `exec` for commands. UDP forwards cannot be tunnelled.
+
+### Lost connections
+| Code | Means |
+| --- | --- |
+| `host_unreachable`, `host_auth_failed`, `host_key_refused` | ssh did not get in, and nothing was asked of the host |
+| `remote_cli_missing`, `remote_cli_incompatible` | Run `setup_host.sh` |
+| `host_connection_lost` | The connection ended during the command. `details.request` is `not_sent` or `may_have_run` |
+| `transfer_incomplete` | Some collected files did not arrive. The host keeps them, and the next `collect` brings them under `earlier/`. A file only a newer `qengine` there knows of lands in `other/` |
+
+These are all `transport_failure` or `unsupported`. A guest command's own exit status, 255 included, is in `details.exit_code` of `guest_exit_nonzero` as it is locally.
+
+QEngine never sends a command twice. When `start` loses its connection it asks the host what became of the reservation and reports that with `reconciled: true`, or fails with `details.state`: `reserved` or `not_started`, which are safe to start again, or `unknown`. `exec`, `wait`, `health`, `input` and `screenshot` end on the host when you go away, a drag letting go first, though the guest's own command may run on. `start`, `stop`, `access prepare`, `collect` and the commands that make or remove something run to their end.
+
+A session outlives the connection that started it. Give one that nobody may come back for a `--lease`, which the host enforces by itself. Its diagnostics stay there until `session prune --remove HOST:ID`. A host that restarted reports its sessions as `lost`, and their instances and layers are free again.
+
 ## Python
 `python/` holds a client that runs `qengine` with argument arrays and `--json`, maps statuses and error codes to exceptions, and offers a session context manager that collects and stops even when the body raises. Pass `stop_force=True` where the disks do not matter, since a stop otherwise waits for a power-off inMusic's firmware never makes. `start --from` is `from_snapshot`, `drive` and `read_only_drive` take one image or a list, `Session.snapshot` makes a snapshot, and `RestoreFailed.reason` holds the last attempt's reason. `python/examples/first_slice.py` boots an instance of any family with an application recorded, checks it is stable and takes a screenshot:
 
 ```sh
 uv run --project python python python/examples/first_slice.py api-boot-jp24 --accel hvf --out build/boot.1
+```
+
+`QEngine(host="pi@pi-engine.local")` works on another host over ssh. `push` copies an instance there, with `keep_data=True` or `replace_data=True` where its data disk has changed since, and `host_probe` says what the host can run. A session's `id` is then its reference, `HOST:ID`, and its collected files and screenshots land here, while `drive` and `read_only_drive` name files on the host. `run` never adds the host, `run_on_host` does.
+
+The client never sends a command again. A connection that fails raises `TransportFailure` with a code such as `host_unreachable` or `host_connection_lost`, and `details` says whether the command may have run, so look at the session before repeating one. The session context manager still tries to collect and to stop, once each. With `--host`, `first_slice.py` checks that a `ci-minimal` build is uninstrumented, probes the host, pushes the instance and runs it there:
+
+```sh
+uv run --project python python python/examples/first_slice.py jc11s-5.4.0 --host pi@pi-engine.local --out build/boot.2
 ```
 
 `python/examples/snapshots.py` boots once, snapshots the guest, runs two restores at once, cuts the power on a third and boots its layer again. It removes the layers and the snapshot when it ends:
@@ -702,4 +818,4 @@ uv run --project python python python/examples/host_service.py acvg-3.11.0 --out
 Paths must be absolute, without commas or whitespace. Set the last three in the environment, by hand only: an `instance.env` that assigns them is ignored, and a session takes them from its own options.
 
 ## Tests
-`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, the application's unit, a journal, a display and what input it is sent, so nothing boots. Layer and snapshot tests give it a stand-in `qemu-img` and image format, and a guest that runs qengine's scripts in a real shell behind its console and SSH. Build tests run a stand-in `new_instance.sh` with the real `build_job.sh` and `cancel_build.sh` against a fake `docker` that runs containers as host processes and keeps a loop-device table, so nothing is built. Identity tests run the real `new_instance.sh` with a stand-in extractor and builder, for the manifest's publication, and the collector's ordering and generation rules through its `replay` mode, built with the host's `cc`. Outside the layer and restore tests the stand-in recognises qengine's probes by their shape, so only a real boot checks those scripts, and nothing but a real one checks QEMU saving and loading a guest. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.
+`cargo test` runs the real `run_instance.sh` against a stub QEMU and checks that the argv it execs equals the one `inspect` resolved, for fixture instances and for any in `build/instances`. Session and guest tests start a stand-in QEMU that serves QMP with a small guest behind it, a console, sshd, the application's unit, a journal, a display and what input it is sent, so nothing boots. Layer and snapshot tests give it a stand-in `qemu-img` and image format, and a guest that runs qengine's scripts in a real shell behind its console and SSH. Build tests run a stand-in `new_instance.sh` with the real `build_job.sh` and `cancel_build.sh` against a fake `docker` that runs containers as host processes and keeps a loop-device table, so nothing is built. Identity tests run the real `new_instance.sh` with a stand-in extractor and builder, for the manifest's publication, and the collector's ordering and generation rules through its `replay` mode, built with the host's `cc`. Instrumentation tests read small ext4 images made with the host's `mke2fs`, and are skipped without it. Remote tests put a stand-in `ssh` between two checkouts on this machine and cut it at chosen bytes, so only a real host checks ssh itself. Outside the layer and restore tests the stand-in recognises qengine's probes by their shape, so only a real boot checks those scripts, and nothing but a real one checks QEMU saving and loading a guest. The Python client has its own tests: `uv run --project python python -m unittest discover -s python/tests`. Run `cargo fmt --check` and `cargo clippy --all-targets` too.

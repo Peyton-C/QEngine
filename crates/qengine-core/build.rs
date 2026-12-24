@@ -21,14 +21,25 @@ fn git(root: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn main() {
+    // A build in a container has no repository to ask, so whoever starts it says
+    // (scripts/remote/setup_host.sh).
+    let told = |key: &str| {
+        println!("cargo:rerun-if-env-changed={key}");
+        std::env::var(key).ok()
+    };
+    let (said_rev, said_dirty) = (told("QENGINE_BUILD_REVISION"), told("QENGINE_BUILD_DIRTY"));
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let rev = git(&root, &["rev-parse", "--verify", "HEAD"]).map(|s| s.trim().to_string());
     let dirty = rev
         .as_ref()
         .and_then(|_| git(&root, &["status", "--porcelain", "--untracked-files=normal"]))
         .map(|s| if s.trim().is_empty() { "0" } else { "1" });
+    let (rev, dirty) = match said_rev {
+        Some(rev) => (Some(rev), said_dirty),
+        None => (rev, dirty.map(str::to_string)),
+    };
     println!("cargo:rustc-env=QENGINE_GIT_REVISION={}", rev.unwrap_or_default());
-    println!("cargo:rustc-env=QENGINE_GIT_DIRTY={}", dirty.unwrap_or(""));
+    println!("cargo:rustc-env=QENGINE_GIT_DIRTY={}", dirty.unwrap_or_default());
     // Again when the commit, the index or anything the CLI is made of or runs
     // changes. Git names its own files, since in a worktree .git is a file.
     // build/ is never watched: it is not part of the checkout.

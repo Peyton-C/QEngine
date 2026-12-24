@@ -4,8 +4,10 @@
 #
 # The instance must be booted with boot.sh (or deploy.sh) and have sshd running
 # and a tone image attached. With -H the guest runs on that ssh destination and
-# its capture is checked there, while the taps go from here over VNC. Variables,
-# if given, go through setenv.sh first and the script waits out Engine's restart.
+# its capture is checked there, while the taps go from here over VNC, through an
+# ssh tunnel to the host's loopback. The guest's VNC does not have to listen
+# beyond that, so it can be booted with LISTEN_ADDR=127.0.0.1. Variables, if
+# given, go through setenv.sh first and the script waits out Engine's restart.
 #
 # The coordinates are for Modern Engine's 1280x800 layout with the library
 # showing. Load is by touch because midisurface's load command does nothing on
@@ -13,13 +15,20 @@
 set -eu
 source "$(dirname "$0")/common.sh"
 host=
-if [ "${1:-}" = -H ]; then host=$2; shift 2; fi
+if [ "${1:-}" = -H ]; then
+    host=${2:-}
+    case "$host" in
+        "" | -*) echo "ERROR: -H takes an ssh destination, got '$host'." >&2; exit 2 ;;
+    esac
+    shift 2
+fi
 name=$1; secs=$2; shift 2
 port=$(instance_var "$name" SSH_PORT); display=$(instance_var "$name" VNC_DISPLAY)
 remote="${QENGINE_REMOTE:-qengine}"
 if [ -n "$host" ]; then
     on() { ssh "$host" "cd $remote && $*"; }
-    srv="${host#*@}::$((5900 + display))"
+    vnc_tunnel "$host" $((5900 + display))
+    srv="127.0.0.1::$TUNNEL_PORT"
 else
     on() { (cd "$ROOT" && bash -c "$*"); }
     srv="localhost::$((5900 + display))"

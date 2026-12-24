@@ -16,7 +16,7 @@ Engine's audio is captured with QEMU's wav backend instead of played, so a run n
 | `deploy.sh HOST NAME` | Copies an instance, its kernel, these scripts, the key and `usb.img` to a test host, then boots it and runs `sshd.sh` and `attach.sh` there |
 | `wavcheck.py FILE [--tone] [--last SECONDS]` | Reports gaps, and with `--tone` the pitch per second and any discontinuities |
 | `serial.py PORT 'command' [TIMEOUT]` | Runs one command on a guest's serial console and returns its output and exit code |
-| `common.sh` | Paths, ports and the `guest`, `vnc` and `instance_var` helpers, sourced by the rest |
+| `common.sh` | Paths, ports and the `guest`, `vnc`, `vnc_tunnel` and `instance_var` helpers, sourced by the rest |
 | `fake/check.sh [-H HOST] [NAME ...]` | Runs a stand-in for Engine against the shims inside instances, a few seconds each. See [fake](fake/README.md). |
 
 ## A run on the Mac
@@ -39,7 +39,7 @@ scripts/test/deploy.sh user@host prime4-5.3.0
 scripts/test/trial.sh -H user@host prime4-5.3.0 60
 ```
 
-With `-H`, the taps go from the Mac over VNC and the capture is checked on the host. Only one guest runs on a host at a time, as every guest uses the same serial and monitor ports. Override them with `SERIAL_PORT` and `MONITOR_PORT` to run more.
+With `-H`, the taps go from the Mac over VNC, through an ssh tunnel that `trial.sh` opens and closes itself, and the capture is checked on the host. The guest's VNC does not have to listen beyond the host's loopback any more, so boot it there with `LISTEN_ADDR=127.0.0.1 scripts/test/boot.sh NAME` to keep it off the network. Only one guest runs on a host at a time, as every guest uses the same serial and monitor ports. Override them with `SERIAL_PORT` and `MONITOR_PORT` to run more.
 
 ## Things to know
 - Engine ignores touch for about 90 to 110 s after it starts or restarts. `trial.sh` waits that out after `setenv.sh`, and nowhere else.

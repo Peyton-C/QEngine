@@ -391,10 +391,22 @@ pub struct Record {
     /// What to know about them, each with a code and a message.
     #[serde(default)]
     pub drive_warnings: Vec<Value>,
+    /// When the journal stream reached its cap and ended, for this QEMU's
+    /// lifetime. None while it streams, and in a record from before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub journal_cut: Option<JournalCut>,
     /// Fields a later qengine wrote. Kept, so an update by this one does not
     /// erase them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// Where the journal stream ended while the guest went on.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JournalCut {
+    pub at: String,
+    /// The stream's size then.
+    pub bytes: u64,
 }
 
 const MAX_EVENTS: usize = 64;
@@ -962,6 +974,11 @@ pub fn forward_entry(spec: &str) -> Result<String> {
 }
 
 /// The inputs a session start needs besides the instance name.
+/// Names, in the environment of a start for a caller elsewhere, the request it
+/// is. In the record, a caller that lost the answer tells its own start from
+/// another's of the same reservation.
+pub const START_REQUEST: &str = "QENGINE_START_REQUEST";
+
 pub struct StartRequest<'a> {
     pub repo: &'a Repo,
     pub registry: &'a Registry,
@@ -1390,6 +1407,26 @@ pub fn sweep_reservations(state_root: &Path) -> Vec<String> {
     removed
 }
 
+/// Remove a reservation nobody has taken up or stopped, for whoever made it and
+/// will not use it. Decided under the record's lock: another start may have the
+/// session by now, and then it is that one's.
+pub fn release_reservation(repo: &Repo, id: &str) -> bool {
+    let Ok(r) = find(repo, id) else { return false };
+    let Ok(lock) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(&r.paths.lock)
+    else {
+        return false;
+    };
+    flock(&lock, libc::LOCK_EX).is_ok()
+        && read_record(&r.paths.dir)
+            .is_ok_and(|cur| cur.state == SessionState::Reserved && cur.stop_requested_at.is_none())
+        && fs::remove_dir_all(&r.paths.dir).is_ok()
+}
+
 /// Reserve a session ID for an instance before anything launches, so a caller
 /// holds a handle to stop, inspect or collect from whatever happens next. A
 /// reservation locks nothing; `start --session` takes the instance lock.
@@ -1461,6 +1498,7 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         input_release: false,
         drives: Vec::new(),
         drive_warnings: Vec::new(),
+        journal_cut: None,
         extra: BTreeMap::new(),
     };
     record.event("reserved");
@@ -2597,7 +2635,11 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         input_release: true,
         drives: drives.report(disk_mode, held.as_ref().map_or(&[], |h| &h.added)),
         drive_warnings: Vec::new(),
-        extra: BTreeMap::new(),
+        journal_cut: None,
+        extra: std::env::var(START_REQUEST)
+            .map(|id| ("start_request".to_string(), Value::String(id)))
+            .into_iter()
+            .collect(),
     };
     if !drives.is_empty() && !drives_offered(&report) {
         record.drive_warnings.push(json!({
@@ -2806,20 +2848,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
                     while child.try_wait().ok().flatten().is_none() && Instant::now() < until {
                         std::thread::sleep(Duration::from_millis(20));
                     }
-                    let (code, message) = match &r.failure {
-                        Some(f) => (f.code.clone(), f.message.clone()),
-                        None => (
-                            "start_failed".to_string(),
-                            "the session ended while starting".to_string(),
-                        ),
-                    };
-                    // A restore that was stopped did not fail.
-                    let status = match code.as_str() {
-                        "cancelled" | "lease_expired" if r.kind == Kind::Restore => Status::Cancelled,
-                        _ => Status::GuestFailure,
-                    };
-                    Err(Error::new(status, &code, message)
-                        .with_details(json!({ "session": r.id, "reason": last_reason(&r), "record": r })))
+                    Err(start_failure(&r))
                 }
             };
         }
@@ -2867,6 +2896,23 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         }
         std::thread::sleep(Duration::from_millis(100));
     }
+}
+
+/// What a start says of a session that ended before it ran.
+pub fn start_failure(r: &Record) -> Error {
+    let (code, message) = match &r.failure {
+        Some(f) => (f.code.clone(), f.message.clone()),
+        None => (
+            "start_failed".to_string(),
+            "the session ended while starting".to_string(),
+        ),
+    };
+    // A restore that was stopped did not fail.
+    let status = match code.as_str() {
+        "cancelled" | "lease_expired" if r.kind == Kind::Restore => Status::Cancelled,
+        _ => Status::GuestFailure,
+    };
+    Error::new(status, &code, message).with_details(json!({ "session": r.id, "reason": last_reason(r), "record": r }))
 }
 
 /// The supervisor is this process's child until the caller exits; reap it if
@@ -3056,6 +3102,7 @@ fn on_qmp_event(paths: &Paths, ev: &Value) {
 /// outlives snapshot disks and the VM. Restarted after a reboot or a dropped
 /// connection, from the last cursor when the boot is the same one.
 struct Follower {
+    cap: u64,
     child: Option<Child>,
     reader: Option<std::thread::JoinHandle<()>>,
     /// The boot (as journald writes it, without dashes) and cursor last seen.
@@ -3067,9 +3114,78 @@ struct Follower {
 /// Engine logs at debug level; past this the stream stops growing.
 const JOURNAL_CAP: u64 = 512 << 20;
 
+/// JOURNAL_CAP, or the few bytes a test makes it.
+fn journal_cap() -> u64 {
+    std::env::var("QENGINE_TEST_JOURNAL_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(JOURNAL_CAP)
+}
+
+/// Holds the stream QEMU writes from the diagnostics port to the same cap. QEMU
+/// has no limit for a file chardev, so at the cap the port's end is made the
+/// null one, which keeps taking what the guest sends. That lasts as long as the
+/// QEMU does: neither a guest reset nor `access prepare` emptying the file
+/// opens it again. A journal followed over SSH ends at the cap by itself, and
+/// is recorded here all the same, since it goes into the same file.
+struct StreamCap {
+    cap: u64,
+    next: Instant,
+    /// Set from the first look that found the cap reached. A request that timed
+    /// out may have been carried out, so nothing after this is certain.
+    cut: Option<JournalCut>,
+    ended: bool,
+    recorded: bool,
+    said: bool,
+}
+
+impl StreamCap {
+    fn new() -> StreamCap {
+        StreamCap {
+            cap: journal_cap(),
+            next: Instant::now(),
+            cut: None,
+            ended: false,
+            recorded: false,
+            said: false,
+        }
+    }
+
+    /// Called every round of the supervisor's loop with its own connection to
+    /// the events monitor, since a client can hold the other for long. Returns
+    /// the cut once it is made, until it is recorded: the disk may be full.
+    fn tick(&mut self, paths: &Paths, events: Option<&mut Qmp>) -> Option<JournalCut> {
+        if self.recorded || Instant::now() < self.next {
+            return None;
+        }
+        self.next = Instant::now() + Duration::from_secs(1);
+        if self.cut.is_none() {
+            let bytes = fs::metadata(&paths.diag_log).map_or(0, |m| m.len());
+            if bytes < self.cap {
+                return None;
+            }
+            self.cut = Some(JournalCut { at: now(), bytes });
+        }
+        if !self.ended {
+            let null = json!({ "id": "diag", "backend": { "type": "null", "data": {} } });
+            if let Err(e) = events?.execute("chardev-change", Some(null)) {
+                if !self.said {
+                    log(paths, &format!("ending the journal stream: {}", e.message));
+                    self.said = true;
+                }
+                self.next = Instant::now() + Duration::from_secs(3);
+                return None;
+            }
+            self.ended = true;
+        }
+        self.cut.clone()
+    }
+}
+
 impl Follower {
     fn new() -> Follower {
         Follower {
+            cap: journal_cap(),
             child: None,
             reader: None,
             last: Default::default(),
@@ -3090,7 +3206,7 @@ impl Follower {
             }
             self.next_try = Instant::now() + Duration::from_secs(3);
         }
-        if Instant::now() < self.next_try || self.written.load(Ordering::Relaxed) >= JOURNAL_CAP {
+        if Instant::now() < self.next_try || self.written.load(Ordering::Relaxed) >= self.cap {
             return;
         }
         self.next_try = Instant::now() + Duration::from_secs(3);
@@ -3126,6 +3242,7 @@ impl Follower {
         // The same file the diagnostics port writes, which this only follows
         // into when the guest has no port, so the copy back at exit keeps it.
         let (last, written, file) = (self.last.clone(), self.written.clone(), paths.diag_log.clone());
+        let cap = self.cap;
         self.reader = Some(std::thread::spawn(move || {
             use std::io::BufRead;
             let Ok(mut f) = OpenOptions::new().create(true).append(true).mode(0o600).open(&file) else {
@@ -3133,11 +3250,20 @@ impl Follower {
             };
             let mut r = std::io::BufReader::new(out);
             let mut line = Vec::new();
-            while r.read_until(b'\n', &mut line).unwrap_or(0) > 0 {
-                if written.load(Ordering::Relaxed) >= JOURNAL_CAP {
+            // A line may be as long as the guest likes. One past this is dropped
+            // rather than kept in memory.
+            const LONGEST: u64 = 16 << 20;
+            let mut inside = false;
+            while std::io::Read::take(&mut r, LONGEST)
+                .read_until(b'\n', &mut line)
+                .unwrap_or(0)
+                > 0
+            {
+                if written.load(Ordering::Relaxed) >= cap {
                     break;
                 }
-                if line.ends_with(b"\n") && f.write_all(&line).is_ok() {
+                let rest_of_one = std::mem::replace(&mut inside, !line.ends_with(b"\n"));
+                if !rest_of_one && !inside && f.write_all(&line).is_ok() {
                     written.fetch_add(line.len() as u64, Ordering::Relaxed);
                     if let Ok(v) = serde_json::from_slice::<Value>(&line)
                         && let (Some(b), Some(c)) = (v["_BOOT_ID"].as_str(), v["__CURSOR"].as_str())
@@ -3255,8 +3381,39 @@ struct Supervisor<'a> {
     guest_ran: bool,
     /// The snapshot's, shared, until nothing will copy it again.
     snapshot_lock: Option<store::EntryLock>,
-    lease_at: Option<u64>,
+    /// When the lease ends, by the boot clock.
+    lease_at: Option<Duration>,
     lease_fired: bool,
+}
+
+/// The time since the host booted. Unlike the wall clock it does not jump when
+/// NTP first answers, which on a Pi without an RTC battery can be long after
+/// the start, and on Linux it counts a suspend, which Instant leaves out.
+fn boot_clock() -> Duration {
+    #[cfg(target_os = "linux")]
+    const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+    #[cfg(not(target_os = "linux"))]
+    const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+    // SAFETY: a zeroed timespec is a valid one for the call to fill in, and
+    // both clocks always exist.
+    let t = unsafe {
+        let mut t: libc::timespec = std::mem::zeroed();
+        libc::clock_gettime(CLOCK, &mut t);
+        t
+    };
+    Duration::new(t.tv_sec as u64, t.tv_nsec as u32)
+}
+
+/// The lease's end by the boot clock, given what both clocks say now. Never
+/// further off than the lease is long, should the wall clock have been set back
+/// since `start` read it.
+fn lease_end(l: &Lease, wall: Duration, boot: Duration) -> Duration {
+    let left = Duration::from_secs(l.expires_unix).saturating_sub(wall);
+    boot + left.min(Duration::from_secs(l.seconds))
+}
+
+fn lease_over(at: Option<Duration>) -> bool {
+    at.is_some_and(|at| boot_clock() >= at)
 }
 
 fn reason_of(code: &str, e: &Error) -> Reason {
@@ -3346,7 +3503,11 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
         repo,
         id,
         paths: paths.clone(),
-        lease_at: record.lease.as_ref().map(|l| l.expires_unix),
+        // Once, so nothing later moves it: not the clock, nor the record.
+        lease_at: record.lease.as_ref().map(|l| {
+            let wall = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+            lease_end(l, wall, boot_clock())
+        }),
         lease_fired: false,
         current: r,
         instance_lock,
@@ -3473,7 +3634,7 @@ impl Supervisor<'_> {
                 problems: Vec::new(),
             });
         }
-        if self.lease_at.is_some_and(|at| unix_now() >= at) {
+        if lease_over(self.lease_at) {
             let secs = self.current.lease.as_ref().map_or(0, |l| l.seconds);
             return Some(Reason {
                 code: reason::LEASE_EXPIRED.into(),
@@ -3531,6 +3692,8 @@ impl Supervisor<'_> {
                 r.engines.clear();
                 r.resets = 0;
                 r.guest_shutdown = None;
+                // Its QEMU writes a new stream from the start.
+                r.journal_cut = None;
                 r.event(format!("restore attempt {number} of {attempts}"));
             })?;
             let mut running = false;
@@ -3612,10 +3775,7 @@ impl Supervisor<'_> {
             return Err(why);
         }
         let (dir, lease_at) = (self.paths.dir.clone(), self.lease_at);
-        let cancelled = move || {
-            lease_at.is_some_and(|at| unix_now() >= at)
-                || read_record(&dir).is_ok_and(|r| r.stop_requested_at.is_some())
-        };
+        let cancelled = move || lease_over(lease_at) || read_record(&dir).is_ok_and(|r| r.stop_requested_at.is_some());
         let done = store::copy_files(files, target, &cancelled);
         if last {
             self.snapshot_lock = None;
@@ -3828,7 +3988,7 @@ impl Supervisor<'_> {
     fn commit_running(&mut self) -> std::result::Result<(), Reason> {
         let lease_at = self.lease_at;
         self.update(|r| {
-            if r.stop_requested_at.is_some() || lease_at.is_some_and(|at| unix_now() >= at) {
+            if r.stop_requested_at.is_some() || lease_over(lease_at) {
                 return;
             }
             if let Some(v) = &mut r.restore {
@@ -3917,11 +4077,30 @@ impl Supervisor<'_> {
             .flatten()
             .chain(self.drive_locks.iter().copied())
             .collect();
-        // SAFETY: fcntl is async-signal-safe. QEMU holds the instance and its
-        // disks for as long as it runs, whatever happens to this process.
+        // Nobody is left to end a leased VM once its supervisor is killed, so
+        // the kernel does it, with SIGTERM, on which QEMU still flushes its
+        // images. The setting outlives exec, and the launcher scripts exec all
+        // the way to QEMU. It goes by the thread that forked and not by the
+        // process, so every launch, a restore's attempts too, has to be spawned
+        // from the supervisor's main thread, as run_vm does. Linux alone has it.
+        #[cfg(target_os = "linux")]
+        let leased_to = self.lease_at.map(|_| std::process::id() as i32);
+        // SAFETY: fcntl, prctl and getppid are async-signal-safe. QEMU holds the
+        // instance and its disks for as long as it runs, whatever happens to
+        // this process.
         unsafe {
             use std::os::unix::process::CommandExt;
             cmd.pre_exec(move || {
+                #[cfg(target_os = "linux")]
+                if let Some(supervisor) = leased_to {
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong) < 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    // One that died before that sends nothing any more.
+                    if libc::getppid() != supervisor {
+                        return Err(std::io::Error::from_raw_os_error(libc::ESRCH));
+                    }
+                }
                 for fd in &locks {
                     if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
@@ -3978,6 +4157,7 @@ impl Supervisor<'_> {
         let mut events: Option<Qmp> = None;
         let mut events_retry = Instant::now();
         let mut follower = Follower::new();
+        let mut stream = StreamCap::new();
         let mut releaser = crate::input::Releaser::default();
         let mut clock = attempt.map(|_| crate::collect::ClockTail::new(&paths.diag_log));
         let mut clock_next = Instant::now();
@@ -3991,7 +4171,7 @@ impl Supervisor<'_> {
             }
             // The lease is the supervisor's to enforce, so it holds whatever happened
             // to the client that set it.
-            if !self.lease_fired && self.lease_at.is_some_and(|at| unix_now() >= at) {
+            if !self.lease_fired && lease_over(self.lease_at) {
                 self.lease_fired = true;
                 log(&paths, "lease expired");
                 let _ = self.update(|r| {
@@ -4203,6 +4383,13 @@ impl Supervisor<'_> {
                     crate::snapshot::undo(&paths, &op);
                 }
                 releaser.tick(&paths, &self.current, events.as_mut());
+                if let Some(cut) = stream.tick(&paths, events.as_mut()) {
+                    let done = self.update(|r| {
+                        r.event(format!("journal stream ended at its limit, {} bytes", cut.bytes));
+                        r.journal_cut = Some(cut);
+                    });
+                    stream.recorded = done.is_ok();
+                }
                 if events.as_ref().is_some_and(Qmp::is_lost) {
                     events = None;
                 }
@@ -4831,6 +5018,7 @@ pub fn prune(repo: &Repo, remove: bool, ids: &[String]) -> Result<Value> {
     for r in finished {
         remove_runtime(&r.paths, &r.id);
         fs::remove_dir_all(&r.paths.dir).map_err(|e| Error::io("removing", &r.paths.dir, e))?;
+        crate::remote::serve::remove_outgoing(repo, &r.id);
         removed.push(r.id.clone());
     }
     Ok(json!({
@@ -4953,6 +5141,21 @@ mod tests {
         assert!(!lock.is_current(&dir));
         drop(lock);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_lease_ends_by_the_boot_clock() {
+        let s = Duration::from_secs;
+        let l = Lease {
+            seconds: 900,
+            expires_at: String::new(),
+            expires_unix: 10_900,
+        };
+        assert_eq!(lease_end(&l, s(10_001), s(50)), s(949));
+        assert_eq!(lease_end(&l, s(20_000), s(50)), s(50));
+        assert_eq!(lease_end(&l, s(3), s(50)), s(950));
+        assert!(!lease_over(None) && lease_over(Some(Duration::ZERO)));
+        assert!(!lease_over(Some(boot_clock() + s(60))));
     }
 
     #[test]

@@ -530,6 +530,140 @@ fn reboot_starts_a_new_boot_in_the_same_session() {
     assert_eq!(q["coverage"]["journal"], "none");
 }
 
+/// The diagnostics port's stream ends at the cap, once and for as long as the
+/// QEMU runs, and quit coverage says from when.
+#[test]
+fn the_journal_stream_ends_at_its_cap() {
+    let s = S::new();
+    s.instance("jc");
+    // Refused at first, and tried again.
+    let refuse = s.root.path().join("refuse");
+    std::fs::write(&refuse, "1").unwrap();
+    let env = s.with(&[
+        ("QENGINE_TEST_JOURNAL_CAP", "3000"),
+        ("FAKE_QEMU_CHARDEV", refuse.to_str().unwrap()),
+    ]);
+    let (code, v) = s.q_env(&["start", "jc", "--audio-backend", "none"], &env);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    let r = record(&s, &id);
+    let stream = PathBuf::from(r["paths"]["journal_stream"].as_str().unwrap());
+    let size = || std::fs::metadata(&stream).unwrap().len();
+    let quit = || assert_eq!(s.q(&["exec", &id, "--", "fake-engine-quit", "Bogus"]).0, 0);
+    let gap = |out: &str| {
+        let out = s.root.path().join(out);
+        let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap()]);
+        assert_eq!(code, 0, "{v}");
+        let q: Value = serde_json::from_slice(&std::fs::read(out.join("quit-reasons.json")).unwrap()).unwrap();
+        let gaps = q["coverage"]["gaps"].as_array().unwrap().clone();
+        gaps.iter()
+            .find(|g| g.as_str().unwrap().contains("journal stream ended"))
+            .cloned()
+    };
+    assert!(size() < 3000 && r["journal_cut"].is_null());
+    assert_eq!(gap("before"), None);
+    while size() < 3000 {
+        quit();
+    }
+    wait_for("the cut", 15, || !record(&s, &id)["journal_cut"].is_null());
+    let cut = record(&s, &id)["journal_cut"].clone();
+    let ended = size();
+    assert!(cut["bytes"].as_u64().unwrap() >= 3000, "{cut}");
+    quit();
+    let (code, v) = s.q(&["exec", &id, "--", "reboot"]);
+    assert_eq!(code, 0, "{v}");
+    wait_for("the reset", 10, || record(&s, &id)["resets"] == 1);
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    quit();
+    std::thread::sleep(Duration::from_millis(1500));
+    assert_eq!(size(), ended, "the stream went on");
+    let r = record(&s, &id);
+    assert_eq!(r["journal_cut"], cut);
+    let events = std::fs::read_to_string(r["paths"]["events_log"].as_str().unwrap()).unwrap();
+    assert_eq!(events.matches("FAKE_CHARDEV").count(), 2, "{events}");
+    let text = gap("after").expect("a gap");
+    assert!(text.as_str().unwrap().contains(cut["at"].as_str().unwrap()), "{text}");
+}
+
+/// ssh as a shell that runs what it is given here, so output comes as written.
+fn exec_here(s: &S, id: &str, script: &str) -> std::process::Child {
+    std::process::Command::new(common::qengine())
+        .env_clear()
+        .envs(s.root.base_env())
+        .envs(&s.env)
+        .args([
+            "--root",
+            s.root.path().to_str().unwrap(),
+            "exec",
+            id,
+            "--",
+            "sh",
+            "-c",
+            script,
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+#[test]
+fn exec_shows_stderr_as_it_is_written() {
+    use std::io::Read;
+    let s = S::new();
+    let id = prepared(&s, "st");
+    let made = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\nfor c; do :; done\nexec sh -c "$c"\n' > "$1.new" && chmod 755 "$1.new" && mv "$1.new" "$1""#,
+            "sh",
+        ])
+        .arg(s.root.path().join("bin/ssh"))
+        .status();
+    assert!(made.unwrap().success());
+    let go = s.root.path().join("go");
+    // A prompt without a newline, then nothing until it was seen.
+    let script = format!(
+        "printf 'sure? ' >&2; while [ ! -e {} ]; do sleep 0.05; done; echo yes >&2; exit 3",
+        go.display()
+    );
+    let mut child = exec_here(&s, &id, &script);
+    let mut err = child.stderr.take().unwrap();
+    let mut first = [0u8; 6];
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        err.read_exact(&mut first).unwrap();
+        tx.send(first).unwrap();
+        let mut rest = String::new();
+        err.read_to_string(&mut rest).unwrap();
+        rest
+    });
+    let seen = rx.recv_timeout(Duration::from_secs(20));
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(&seen.expect("the prompt was held back"), b"sure? ");
+    let rest = reader.join().unwrap();
+    assert!(rest.starts_with("yes\nerror[guest_exit_nonzero]"), "{rest}");
+    assert_eq!(child.wait().unwrap().code(), Some(5));
+
+    // Whoever read it left. The command runs on and its status still counts.
+    std::fs::remove_file(&go).unwrap();
+    let done = s.root.path().join("done");
+    let script = format!(
+        "while [ ! -e {} ]; do sleep 0.05; done; for i in 1 2 3; do echo $i >&2; sleep 0.1; done; : > {}; exit 3",
+        go.display(),
+        done.display()
+    );
+    let mut child = exec_here(&s, &id, &script);
+    drop(child.stderr.take());
+    std::fs::write(&go, "").unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(5));
+    assert!(done.exists(), "the command was cut short");
+}
+
 #[test]
 fn collect_works_on_what_exists() {
     let s = S::new();

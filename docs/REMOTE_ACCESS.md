@@ -1,6 +1,8 @@
 # Remote access
 Run QEngine on a build host and reach its serial console through SSH and tmux. Use the instance launcher so disks, ports and display settings come from the instance. [Build](BUILDING.md) covers preparation; [Instances](../scripts/build_scripts/INSTANCES.md) lists launch settings.
 
+To run instances on another Linux machine without logging in to it, use `qengine --host`: it copies the instance there, starts it, and brings screenshots, diagnostics and VNC back over ssh. See [Remote hosts](CLI.md#remote-hosts). What follows is for a host you build on or work at by hand.
+
 ## Console
 From your workstation, connect to the build host and open a persistent tmux session:
 
@@ -26,7 +28,7 @@ The launcher prints the ports. From your workstation, forward the applicable VNC
 ssh -N -L 5991:127.0.0.1:5991 user@build-host
 ```
 
-Connect your VNC viewer to `127.0.0.1:5991`. For legacy firmware, forward the printed Engine VNC port instead. Keep the tunnel open while using the viewer.
+Connect your VNC viewer to `127.0.0.1:5991`. For legacy firmware, forward the printed Engine VNC port instead. Keep the tunnel open while using the viewer. For a session started with `qengine start --host`, `qengine tunnel HOST:ID` does this and picks the ports.
 
 If the guest runs an SSH server, the launcher's printed `ssh -p PORT root@localhost` command works on the build host. From your workstation, forward that port through the build host in the same way. A port forward does not install or start a guest SSH server.
 

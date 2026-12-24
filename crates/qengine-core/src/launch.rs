@@ -534,6 +534,11 @@ fn split_words(s: &str) -> Vec<String> {
     s.split_ascii_whitespace().map(str::to_string).collect()
 }
 
+/// Whether an ACCEL, options and all, runs `-cpu host`, which TCG refuses.
+fn takes_host_cpu(accel: &str) -> bool {
+    matches!(accel.split(',').next(), Some("kvm" | "hvf"))
+}
+
 fn port(s: &str) -> Option<u16> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -593,6 +598,14 @@ pub const MAX_SOCKET_PATH: usize = 103;
 
 /// The highest VNC display, 5900 below the highest TCP port.
 const MAX_VNC_DISPLAY: u16 = u16::MAX - 5900;
+
+/// One of e2fsprogs' tools, where run_qemu.sh looks for dumpe2fs: they are
+/// routinely off PATH.
+pub fn e2fs_tool(host: &dyn Host, name: &str) -> Option<PathBuf> {
+    ["", "/sbin/", "/usr/sbin/", "/opt/homebrew/opt/e2fsprogs/sbin/"]
+        .iter()
+        .find_map(|dir| host.find_executable(&format!("{dir}{name}")))
+}
 
 pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPlan {
     let mut problems = Vec::new();
@@ -940,8 +953,11 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
                         true
                     }
                 };
-            if kvm_ok {
-                accel.get_or_insert_with(|| sourced("kvm".into(), Source::Derived));
+            let accel = accel.get_or_insert_with(|| {
+                let a = if kvm_ok { "kvm" } else { "tcg" };
+                sourced(a.into(), Source::Derived)
+            });
+            if kvm_ok && takes_host_cpu(&accel.value) {
                 let aarch64 = qemu_bin
                     .as_ref()
                     .is_some_and(|b| b.value.rsplit('/').next().unwrap_or("").contains("aarch64"));
@@ -952,7 +968,6 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
                     )
                 });
             } else {
-                accel.get_or_insert_with(|| sourced("tcg".into(), Source::Derived));
                 cpu.get_or_insert_with(|| sourced("cortex-a15".into(), Source::Derived));
             }
         }
@@ -1273,15 +1288,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         None => input("SERIAL").unwrap_or_else(|| sourced("mon:stdio".into(), Source::Default)),
     };
 
-    let dumpe2fs = [
-        "dumpe2fs",
-        "/sbin/dumpe2fs",
-        "/usr/sbin/dumpe2fs",
-        "/opt/homebrew/opt/e2fsprogs/sbin/dumpe2fs",
-    ]
-    .iter()
-    .any(|c| host.find_executable(c).is_some());
-    if !dumpe2fs {
+    if e2fs_tool(host, "dumpe2fs").is_none() {
         problems.push(note(
             "dumpe2fs_missing",
             "dumpe2fs not found, and run_qemu.sh reads the root UUID with it (install e2fsprogs)",
@@ -1310,10 +1317,13 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
             ("Linux", "aarch64" | "arm64") => ("kvm", "host"),
             _ => ("tcg", arch_cpu_default),
         };
-        (
-            accel.unwrap_or_else(|| sourced(a.into(), Source::Derived)),
-            cpu.unwrap_or_else(|| sourced(c.into(), Source::Derived)),
-        )
+        let accel = accel.unwrap_or_else(|| sourced(a.into(), Source::Derived));
+        let c = if takes_host_cpu(&accel.value) {
+            c
+        } else {
+            arch_cpu_default
+        };
+        (accel, cpu.unwrap_or_else(|| sourced(c.into(), Source::Derived)))
     };
 
     // Network.

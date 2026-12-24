@@ -495,6 +495,21 @@ fn gpt_at(disk: &Source, sector: u64, at: u64) -> Option<Vec<Part>> {
     Some(parts)
 }
 
+/// Where partition 1 of a GPT disk lies in the image, as its start and size in
+/// bytes. None when there is no such table or partition.
+pub(crate) fn first_partition(file: &File) -> io::Result<Option<(u64, u64)>> {
+    let source = Source {
+        file,
+        size: file.metadata()?.len(),
+        failed: RefCell::new(None),
+    };
+    let first = gpt(&source).and_then(|parts| parts.into_iter().find(|p| p.number == 1));
+    match source.failed.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(first.map(|p| (p.start, p.size))),
+    }
+}
+
 /// An MBR and the logical partitions behind it. An extended partition itself is
 /// left out, since it only holds the others. A sector that merely ends in 55AA
 /// is one when it has partitions or, on a disk with nothing else, a signature.
@@ -1303,6 +1318,8 @@ pub fn refuse_instance_disk(repo: &Repo, state_root: &Path, image: &Image) -> Re
         (store::root(repo, What::Layer), "the layers"),
         (store::root(repo, What::Snapshot), "the snapshots"),
         (state_root.to_path_buf(), "the sessions"),
+        // A push goes on with the parts it finds and renames them into place.
+        (crate::remote::push::incoming_root(repo), "what is being pushed"),
     ];
     for (root, what) in roots {
         // The image's path is canonical, and build/ is often a link.

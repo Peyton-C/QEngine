@@ -1172,6 +1172,25 @@ fn a_restore_out_of_its_lease_says_so() {
     assert_eq!(r["restore"]["attempts"][0]["reason"]["code"], "lease_expired");
 }
 
+/// `access prepare` empties a restored guest's stream of what its origin sent.
+/// That does not begin one again that reached its cap.
+#[test]
+fn a_restore_does_not_reopen_an_ended_stream() {
+    let (mut s, _) = snapshotted(json!({}));
+    s.env.insert("QENGINE_TEST_JOURNAL_CAP".into(), "100000".into());
+    let r = started(&s, &["--from", "snap"]);
+    let sid = id(&r);
+    let stream = PathBuf::from(r["paths"]["journal_stream"].as_str().unwrap());
+    fs::write(&stream, "x".repeat(100_000)).unwrap();
+    until("the cut", || !record(&s, &sid)["journal_cut"].is_null());
+    let (c, v) = s.q(&["access", "prepare", &sid, "--timeout", "30"]);
+    assert_eq!(c, 0, "{v}");
+    assert_eq!(v["result"]["journal"], "virtio");
+    std::thread::sleep(std::time::Duration::from_millis(1500));
+    assert_eq!(fs::metadata(&stream).unwrap().len(), 0);
+    assert_eq!(record(&s, &sid)["journal_cut"]["bytes"], 100_000);
+}
+
 #[test]
 fn a_stopped_application_has_nothing_to_observe() {
     let s = with_guest(json!({}));

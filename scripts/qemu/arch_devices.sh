@@ -199,7 +199,9 @@ case "$ARCH" in
         #
         # Set here rather than in each launcher's host check, which uses
         # ${ACCEL:-...} defaults and so leaves these in place. Both stay overridable
-        # from the environment.
+        # from the environment. The accelerator is settled first, since TCG
+        # refuses `host` and ACCEL=tcg is what gets a guest going on a core
+        # without AArch32.
         _kvm_ok=0
         if [ "$(uname -s)" = Linux ] &&
            "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm &&
@@ -208,14 +210,16 @@ case "$ARCH" in
         fi
         if [ "$_kvm_ok" = 1 ]; then
             ACCEL="${ACCEL:-kvm}"
-            case "${QEMU_BIN##*/}" in
-                *aarch64*) CPU="${CPU:-host,aarch64=off}" ;;
-                *)         CPU="${CPU:-host}" ;;
+            case "$ACCEL:${QEMU_BIN##*/}" in
+                kvm:*aarch64*|kvm,*:*aarch64*|hvf:*aarch64*|hvf,*:*aarch64*)
+                    CPU="${CPU:-host,aarch64=off}" ;;
+                kvm:*|kvm,*|hvf:*|hvf,*)
+                    CPU="${CPU:-host}" ;;
             esac
         else
             ACCEL="${ACCEL:-tcg}"
-            CPU="${CPU:-cortex-a15}"
         fi
+        CPU="${CPU:-$ARCH_CPU_DEFAULT}"
         # One case this cannot see: an arm64 core that implements no AArch32 at all
         # still advertises KVM, and a 32-bit guest on it fails at startup instead of
         # being caught here. Graviton, Ampere Altra and Apple Silicon are all like

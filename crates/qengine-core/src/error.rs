@@ -4,13 +4,13 @@
 //! which names the specific failure and is stable once published. The message is
 //! for people and may change.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
 
 /// The outcome class of a request. Distinguishes what a caller can do about it:
 /// fix the request, try another host, wait, or report a bug.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
     Ok,

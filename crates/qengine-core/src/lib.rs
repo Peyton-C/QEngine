@@ -20,15 +20,18 @@ pub mod input;
 pub mod instance;
 pub mod launch;
 pub mod network;
+pub mod probe;
 pub mod process;
 pub mod profile;
 pub mod qmp;
 pub mod registry;
+pub mod remote;
 pub mod restore;
 pub mod screen;
 pub mod screenshot;
 pub mod session;
 pub mod snapshot;
 pub mod store;
+pub mod uninstrumented;
 
 pub use error::{Error, Result, Status};

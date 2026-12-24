@@ -1557,6 +1557,11 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
 
 /// Bytes this user can still write to the filesystem.
 pub fn free_bytes(dir: &Path) -> Result<u64> {
+    space(dir).map(|(free, _)| free)
+}
+
+/// Bytes this user can still write to the filesystem, and its size.
+pub fn space(dir: &Path) -> Result<(u64, u64)> {
     let path = CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| Error::invalid("invalid_path", format!("{} holds a NUL", dir.display())))?;
     // SAFETY: statvfs reads a NUL-terminated path and fills a caller-owned
@@ -1568,7 +1573,10 @@ pub fn free_bytes(dir: &Path) -> Result<u64> {
         }
         // Narrower than u64 on macOS.
         #[allow(clippy::unnecessary_cast)]
-        Ok(s.f_bavail as u64 * s.f_frsize as u64)
+        Ok((
+            s.f_bavail as u64 * s.f_frsize as u64,
+            s.f_blocks as u64 * s.f_frsize as u64,
+        ))
     }
 }
 
@@ -1628,7 +1636,13 @@ pub fn reserved_bytes(state_root: &Path, to: &Path) -> u64 {
         .filter_map(|r| r.restore.as_ref())
         .map(|r| r.space.needed_bytes)
         .sum();
-    creates + restores
+    // Pushes to this host, which have no session: build/incoming beside
+    // build/sessions.
+    let pushes = state_root
+        .parent()
+        .filter(|b| device(b) == here)
+        .map_or(0, crate::remote::push::reserved);
+    creates + restores + pushes
 }
 
 /// Whether a session may still copy the snapshot, whose lock it holds until

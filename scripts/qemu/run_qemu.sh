@@ -292,10 +292,17 @@ ROOT_UUID="$($DUMPE2FS -h "$ROOTFS_IMG" 2>/dev/null | awk -F': *' '/Filesystem U
 # -accel kvm/hvf needs a host of the guest's own architecture, and `-cpu host` is
 # accelerator-only, so an x86_64 host can use neither for an ARM guest. arch_devices.sh
 # has already pinned TCG for a 32-bit guest, and ${ACCEL:-...} leaves that in place.
+# The CPU follows the accelerator in use, which with ACCEL set is not the host's own:
+# TCG refuses `-cpu host`.
+_host_cpu=host
 case "$(uname -s):$(uname -m)" in
-    Darwin:arm64)          ACCEL="${ACCEL:-hvf}"; CPU="${CPU:-host}" ;;
-    Linux:aarch64|Linux:arm64) ACCEL="${ACCEL:-kvm}"; CPU="${CPU:-host}" ;;
-    *)                     ACCEL="${ACCEL:-tcg}"; CPU="${CPU:-$ARCH_CPU_DEFAULT}" ;;
+    Darwin:arm64)              ACCEL="${ACCEL:-hvf}" ;;
+    Linux:aarch64|Linux:arm64) ACCEL="${ACCEL:-kvm}" ;;
+    *)                         ACCEL="${ACCEL:-tcg}"; _host_cpu="$ARCH_CPU_DEFAULT" ;;
+esac
+case "$ACCEL" in
+    kvm|kvm,*|hvf|hvf,*) CPU="${CPU:-$_host_cpu}" ;;
+    *)                   CPU="${CPU:-$ARCH_CPU_DEFAULT}" ;;
 esac
 
 # The -drive option for one disk: its raw image, or its overlay in LAYER_DIR.

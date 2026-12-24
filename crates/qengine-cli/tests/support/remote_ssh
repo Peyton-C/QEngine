@@ -1,0 +1,134 @@
+#!/usr/bin/env python3
+"""Stands in for ssh between two qengines in tests/remote.rs.
+
+Each host is a file named after it in FAKE_SSH_HOSTS: {"root": the only root a
+request may name, "env": the login's environment}, or {"code": N, "stderr": s}
+for a host ssh does not get into, or {"hello": {...}} for one that answers as
+another version would, with "frames": [[kind, text], ...] to send whatever is
+asked, or "cut_after": [frames, ...] for what the first connections send before
+they are cut. Nothing is run but ROOT/bin/qengine __remote, whose ROOT
+has to be the host's own, below the test's own directory: a command that says
+anything else fails the test, and no shell sees it.
+
+FAKE_SSH_CUT cuts a connection as a killed ssh does: `up:N` or `down:N` once N
+bytes went to or came from the host, the connection's own, or `time:S`. With
+FAKE_SSH_CUT_FIRST=K only connection K, counted from 1, is cut. FAKE_SSH_HOLD=N:PATH
+stops passing things up after N bytes until PATH exists. What goes up is
+kept in up-N, and every invocation's arguments in log.
+"""
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+
+hosts = os.environ["FAKE_SSH_HOSTS"]
+argv = sys.argv[1:]
+with open(os.path.join(hosts, "log"), "a+") as f:
+    f.write(json.dumps(argv) + "\n")
+n = 1
+while True:
+    try:
+        up_log = open(os.path.join(hosts, f"up-{n}"), "xb", buffering=0)
+        break
+    except FileExistsError:
+        n += 1
+
+dashes = argv.index("--")
+assert all(o == "-o" for o in argv[:dashes:2]), argv
+host, command = argv[dashes + 1 :]
+try:
+    with open(os.path.join(hosts, host)) as f:
+        conf = json.load(f)
+except FileNotFoundError:
+    print(f"ssh: Could not resolve hostname {host}: Name or service not known", file=sys.stderr)
+    sys.exit(255)
+if "code" in conf:
+    print(conf.get("stderr", ""), file=sys.stderr)
+    sys.exit(conf["code"])
+if "hello" in conf:
+    nonce = json.loads(sys.stdin.buffer.readline())["nonce"]
+    body = json.dumps(conf["hello"]).encode()
+    sys.stdout.buffer.write(b"motd\n\nQENGINE-REMOTE " + nonce.encode() + b"\n\x01" + len(body).to_bytes(4, "big") + body)
+    sys.stdout.buffer.flush()
+    cut = conf.get("cut_after", [])
+    for k, text in cut[n - 1] if n <= len(cut) else conf.get("frames", []):
+        body = text.encode()
+        sys.stdout.buffer.write(bytes([k]) + len(body).to_bytes(4, "big") + body)
+    sys.stdout.buffer.flush()
+    if n <= len(cut):
+        # Once the client has asked, so that it is the answer that is lost.
+        os.read(0, 1)
+        os._exit(255)
+    # Whatever is asked after that is a failure of the test.
+    rest = sys.stdin.buffer.read()
+    up_log.write(rest)
+    sys.exit(0)
+
+root = os.path.realpath(conf["root"])
+assert root.startswith("/tmp/qe"), root
+assert command == f"exec {conf['root']}/bin/qengine __remote", command
+kind, at = "none", 0.0
+cut = os.environ.get("FAKE_SSH_CUT")
+if cut and os.environ.get("FAKE_SSH_CUT_FIRST", str(n)) == str(n):
+    kind, _, at = cut.partition(":")
+    at = float(at)
+
+# As sshd starts it: a session of its own, which nothing here signals.
+p = subprocess.Popen(
+    [os.path.join(root, "bin/qengine"), "__remote"],
+    env=conf["env"],
+    cwd=root,
+    stdin=subprocess.PIPE,
+    stdout=subprocess.PIPE,
+    stderr=sys.stderr if conf.get("stderr_through") else subprocess.DEVNULL,
+    start_new_session=True,
+)
+
+
+def gone():
+    os._exit(255)
+
+
+hold_at, _, hold_for = os.environ.get("FAKE_SSH_HOLD", "").partition(":")
+
+
+def relay(src, dst, which, log=None):
+    seen = 0
+    while True:
+        b = os.read(src, 65536)
+        if kind == which and seen + len(b) >= at:
+            b = b[: int(at) - seen]
+            if b:
+                os.write(dst, b)
+            gone()
+        if not b:
+            return
+        seen += len(b)
+        if which == "up" and hold_at and seen > int(hold_at):
+            open(hold_for + ".held", "w").close()
+            while not os.path.exists(hold_for):
+                time.sleep(0.02)
+        if log:
+            log.write(b)
+        while b:
+            b = b[os.write(dst, b) :]
+
+
+def up():
+    try:
+        relay(0, p.stdin.fileno(), "up", up_log)
+        p.stdin.close()
+    except OSError:
+        pass
+
+
+threading.Thread(target=up, daemon=True).start()
+if kind == "time":
+    threading.Thread(target=lambda: (time.sleep(at), gone()), daemon=True).start()
+try:
+    relay(p.stdout.fileno(), 1, "down")
+except OSError:
+    gone()
+os._exit(p.wait() & 0xFF)

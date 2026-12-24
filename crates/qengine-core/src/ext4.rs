@@ -50,6 +50,37 @@ pub fn parse(sb: &[u8]) -> Option<Superblock> {
     Some(Superblock { uuid, label })
 }
 
+/// Whether the files in a filesystem can be read as they are.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition {
+    Clean,
+    /// Its journal holds writes that its files do not show yet.
+    NeedsRecovery,
+    /// Without a journal, still mounted or never unmounted; or errors found.
+    Unclean,
+    /// Not ext2, 3 or 4.
+    Foreign,
+}
+
+/// The condition of the filesystem that starts `offset` bytes into the file.
+pub fn condition(file: &File, offset: u64) -> std::io::Result<Condition> {
+    use std::os::unix::fs::FileExt;
+    let mut sb = [0u8; 256];
+    file.read_exact_at(&mut sb, offset + SUPERBLOCK_OFFSET)?;
+    let state = u16::from_le_bytes([sb[0x3a], sb[0x3b]]);
+    Ok(if sb[MAGIC_OFFSET..MAGIC_OFFSET + 2] != [0x53, 0xef] {
+        Condition::Foreign
+    } else if sb[0x60] & 0x4 != 0 {
+        // s_feature_incompat, INCOMPAT_RECOVER.
+        Condition::NeedsRecovery
+    } else if state & 0x3 != 0x1 {
+        // s_state: VALID_FS set and ERROR_FS not.
+        Condition::Unclean
+    } else {
+        Condition::Clean
+    })
+}
+
 /// A minimal superblock carrying this UUID, for test fixtures.
 pub fn fake_superblock(uuid: &str) -> Vec<u8> {
     let mut img = vec![0u8; 4096];

@@ -325,7 +325,11 @@ pub fn inspect(
             .to_string();
         problems.push(Note {
             code: "build_unfinished",
-            message: format!("build {id} started replacing this instance's files and did not finish; build it again"),
+            message: if id == crate::remote::push::MARK {
+                "a push started replacing this instance's files and did not finish; push it again".into()
+            } else {
+                format!("build {id} started replacing this instance's files and did not finish; build it again")
+            },
         });
     }
     let build_info = crate::identity::read_instance_manifest(&dir);

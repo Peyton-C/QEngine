@@ -187,6 +187,12 @@ pub fn coverage_gaps(
     if !stream {
         gaps.push("no journal stream: exits in boots before the current one are not covered".into());
     }
+    if let Some(c) = &r.journal_cut {
+        gaps.push(format!(
+            "the journal stream ended at {}, at its limit with {} bytes: exits from then on are covered only by the running guest's own journal",
+            c.at, c.bytes
+        ));
+    }
     for b in &r.boots {
         let seen = events
             .iter()
@@ -1229,7 +1235,7 @@ mod tests {
         ] {
             assert!(text.contains(want), "{want} in {text}");
         }
-        assert!(!text.contains("boot b2"));
+        assert!(!text.contains("boot b2") && !text.contains("limit"));
         let gaps = coverage_gaps(&r, true, &ev, "live", true, Some("logs_quit_reasons"), Some("5.1.0"));
         assert_eq!(gaps.len(), 2, "{gaps:?}");
         assert!(gaps[1].contains("5.1.0's launcher has not been reviewed"));
@@ -1245,6 +1251,14 @@ mod tests {
             )
             .is_empty()
         );
+        let mut r = record(&[], &[]);
+        r.journal_cut = Some(session::JournalCut {
+            at: "2026-01-02T03:04:05Z".into(),
+            bytes: 7,
+        });
+        let gaps = coverage_gaps(&r, true, &[], "live", true, Some("logs_quit_reasons"), Some("5.3.0"));
+        assert_eq!(gaps.len(), 1, "{gaps:?}");
+        assert!(gaps[0].contains("ended at 2026-01-02T03:04:05Z"), "{gaps:?}");
     }
 
     /// Another family's exits come from systemd alone, tied to its own process.

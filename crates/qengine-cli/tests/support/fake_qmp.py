@@ -25,6 +25,7 @@ Environment:
                       something where the overlay would be copied to
   FAKE_QEMU_DELVM     a file with how many more delvms are refused, its state left
   FAKE_QEMU_LOADVM    a file with how many more launches fail to load their state
+  FAKE_QEMU_CHARDEV   a file with how many more chardev-changes are refused
   FAKE_QEMU_GUESTFWD  a directory to serve the guestfwd rules through: a file
                       named for each guest port, holding the loopback port to
                       connect to as the guest would
@@ -197,6 +198,7 @@ class Guest:
             f = fields(chardev)
             if f.get("id") == "diag" and not os.environ.get("FAKE_GUEST_NO_DIAG"):
                 self.diag = f["path"]
+        self.diag_open = True
         self.new_boot()
 
     def new_boot(self):
@@ -233,9 +235,13 @@ class Guest:
         else:
             e["_SYSTEMD_UNIT"] = self.unit()
         self.journal.append(e)
-        if self.journal_unit and self.diag:
+        if self.journal_unit:
+            self.to_diag([e])
+
+    def to_diag(self, entries):
+        if self.diag and self.diag_open:
             with open(self.diag, "a") as f:
-                f.write(json.dumps(e) + "\n")
+                f.write("".join(json.dumps(e) + "\n" for e in entries))
 
     def state(self):
         path = os.environ.get("FAKE_GUEST_STATE")
@@ -400,9 +406,7 @@ class Guest:
             if self.diag:
                 if not self.journal_unit:
                     self.journal_unit = True
-                    with open(self.diag, "a") as f:
-                        for e in self.journal:
-                            f.write(json.dumps(e) + "\n")
+                    self.to_diag(self.journal)
                 return "journal=virtio\n", "", 0
             return "journal=ssh\n", "", 0
         if c.startswith("journalctl -b 0 _PID=1 UNIT="):
@@ -647,6 +651,11 @@ class RealGuest:
         out["state.json"] = json.dumps(state).encode()
         return {k: base64.b64encode(v).decode() for k, v in out.items()}
 
+    def end_diag(self):
+        port = self.root + "/dev/virtio-ports/org.qengine.diag"
+        os.symlink("/dev/null", port + ".new")
+        os.rename(port + ".new", port)
+
     def end(self):
         os.killpg(self.p.pid, signal.SIGKILL)
 
@@ -702,6 +711,22 @@ def delvm(tag):
             disk["snapshots"] = keep
             fake_qcow.write(o, disk)
     return "" if found else "Error: Snapshot '%s' not found" % tag
+
+
+def chardev_change(args):
+    """What takes the diagnostics port's output from now on: nothing."""
+    refuse = os.environ.get("FAKE_QEMU_CHARDEV")
+    left = int(open(refuse).read()) if refuse else 0
+    if left or args != {"id": "diag", "backend": {"type": "null", "data": {}}}:
+        if left:
+            with open(refuse, "w") as f:
+                f.write(str(left - 1))
+        return {"error": {"class": "GenericError", "desc": "fake chardev-change failure"}}
+    with lock:
+        guest.diag_open = False
+    if real:
+        real.end_diag()
+    return {"return": {}}
 
 
 for netdev in option("-netdev"):
@@ -910,6 +935,9 @@ def serve(conn):
                 f.write(fake_input.ppm() if fake_input.DIR else
                         b"P6\n4 2\n255\n" + b"".join(bytes(px) for px in FRAME))
             send({"return": {}})
+        elif name == "chardev-change":
+            send(chardev_change(args))
+            emit("FAKE_CHARDEV", {})
         elif name == "set_link":
             send({"return": {}})
             emit("FAKE_LINK", {"name": args["name"], "up": args["up"], "running": vm["running"]})

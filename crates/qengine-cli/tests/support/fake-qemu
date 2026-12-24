@@ -31,6 +31,15 @@ case "$*" in
         printf 'virt-10.0            QEMU ARM Virtual Machine\n'
         exit 0 ;;
 esac
+# Asked only whether it starts, by the host probe and by push: no guest, QMP on
+# stdio, and it is told to quit at once. FAKE_QEMU_REFUSES is why it does not.
+case "$*" in
+    *"-nodefaults"*"-qmp stdio"*)
+        if [ -n "${FAKE_QEMU_REFUSES:-}" ]; then echo "$FAKE_QEMU_REFUSES" >&2; exit 1; fi
+        echo '{"QMP": {"version": {"qemu": {"micro": 0, "minor": 1, "major": 10}, "package": ""}, "capabilities": []}}'
+        for _ in 1 2; do read -r _ && echo '{"return": {}}'; done
+        exit 0 ;;
+esac
 # A session test wants a QEMU that stays up and answers QMP.
 if [ -n "${FAKE_QEMU_SERVE:-}" ]; then
     exec python3 -I "$(dirname "$0")/fake_qmp.py" "$@"

@@ -30,6 +30,14 @@ can be waited for:
         s.wait_screen_stable(min_lit=0.02)
         s.tap(640, 640, observe="screen")
         s.control("play", "press")
+
+With a host, an ssh destination, the instance is copied there and runs there,
+while every call and every file collected stays here:
+
+    q = QEngine(host="pi@pi-engine.local")
+    q.push("jc11s-5.4.0")
+    with q.session("jc11s-5.4.0", out="build/run.2") as s:
+        s.access_prepare()
 """
 
 from __future__ import annotations
@@ -52,6 +60,23 @@ SLOW_MARGIN = 60
 # the guest to have that; killed before then, it leaves the press to the
 # session's supervisor.
 INPUT_MARGIN = 30
+
+# Seconds more for a session on another host. qengine gives a connection 45 s to
+# be made, and one that is made 45 s of silence before it calls it lost. Killed
+# before either, it could not say which, nor whether the command may have run.
+HOST_MARGIN = 90
+
+# Seconds more for collect to bring its files here, after its own timeout ran on
+# the host. Two journals at their cap of 512 MiB are the worst case, and qengine
+# notices a dead connection itself, so this only ends one that crawls. The files
+# it did not bring stay on the host for the next collect.
+TRANSFER_MARGIN = 900
+
+
+def host_margin(session: str) -> int:
+    """HOST_MARGIN for a session reference, HOST:ID, and nothing for a local ID,
+    which never holds a colon."""
+    return HOST_MARGIN if ":" in session else 0
 
 
 class QEngineError(Exception):
@@ -214,15 +239,34 @@ def error_for(envelope: dict) -> QEngineError:
 
 
 class QEngine:
-    """The qengine binary, and the checkout and environment it runs with."""
+    """The qengine binary, and the checkout and environment it runs with.
 
-    def __init__(self, binary: str = "qengine", root: Optional[str] = None, env: Optional[dict] = None):
+    With host, an ssh destination, instances, layers, snapshots and sessions are
+    that host's. Nothing is sent twice: a connection that fails raises
+    TransportFailure with code host_unreachable, host_connection_lost or the
+    like, and details say whether the command may have run."""
+
+    def __init__(self, binary: str = "qengine", root: Optional[str] = None, env: Optional[dict] = None,
+                 host: Optional[str] = None):
         self.binary = binary
         self.root = root
         self.env = env
+        self.host = host
 
     def run(self, *args: Any, timeout: Optional[float] = None) -> Any:
-        """Run one qengine command and return its result."""
+        """Run one qengine command as given and return its result. It never adds
+        the host: a session's reference names its own, and commands such as
+        build and firmware are refused with one."""
+        return self._envelope(*args, timeout=timeout)["result"]
+
+    def run_on_host(self, *args: Any, timeout: Optional[float] = None) -> Any:
+        """run, on the host if there is one."""
+        return self._envelope(*self._host_flags(), *args, timeout=timeout)["result"]
+
+    def _host_flags(self) -> list:
+        return [] if self.host is None else ["--host", self.host]
+
+    def _envelope(self, *args: Any, timeout: Optional[float] = None) -> dict:
         argv = [self.binary, "--json"]
         if self.root:
             argv += ["--root", str(self.root)]
@@ -245,14 +289,31 @@ class QEngine:
             })
         if envelope.get("status") != "ok":
             raise error_for(envelope)
-        return envelope["result"]
+        return envelope
+
+    def host_probe(self) -> dict:
+        """What the host, or this machine without one, can run."""
+        return self.run_on_host("host", "probe")
+
+    def push(self, name: str, keep_data: bool = False, replace_data: bool = False) -> dict:
+        """Copy an instance to the host. Where a guest there changed its data
+        disk since the last push this raises Conflict, unless keep_data keeps the
+        host's disk or replace_data overwrites it. It has no deadline, as an
+        instance is gigabytes; one that was interrupted continues when called
+        again."""
+        return self.run_on_host("push", name, *flags({"keep_data": keep_data, "replace_data": replace_data}))
 
     def inspect(self, instance: str, *flags: str) -> dict:
-        return self.run("inspect", instance, *flags)
+        return self.run_on_host("inspect", instance, *flags)
 
     def reserve(self, instance: str, ttl: Optional[str] = None) -> str:
+        """Reserve a session and return its ID, or its reference, HOST:ID, on a
+        host. Everything that takes a session takes either."""
         args = ["reserve", instance] + (["--ttl", ttl] if ttl else [])
-        return self.run(*args)["id"]
+        envelope = self._envelope(*self._host_flags(), *args)
+        # The result is the host's own and holds its bare ID, which here would
+        # name a local session.
+        return envelope["result"]["id"] if self.host is None else envelope["id"]
 
     def session(self, instance: str, out: str, collect_timeout: int = 60, stop_timeout: int = 30,
                 stop_force: bool = False, **start: Any) -> "Session":
@@ -266,7 +327,8 @@ class QEngine:
         that is not on loopback. no_host_service=True restores a snapshot that
         had services without them. drive="card.img", or a list, attaches raw
         images for the run, and read_only_drive="music.img" ones the guest
-        cannot write to.
+        cannot write to. On a host, both are absolute paths there; out is always
+        here.
 
         stop_force quits QEMU at once on the way out. inMusic's firmware
         ignores the power button, so a stop without it waits out most of
@@ -275,34 +337,35 @@ class QEngine:
         return Session(self, self.reserve(instance), out, start, collect_timeout, stop_timeout, stop_force)
 
     def layer_list(self, instance: Optional[str] = None) -> list:
-        return self.run("layer", "list", *([instance] if instance else []))["layers"]
+        return self.run_on_host("layer", "list", *([instance] if instance else []))["layers"]
 
     def layer_inspect(self, instance: str, name: str) -> dict:
-        return self.run("layer", "inspect", instance, name)
+        return self.run_on_host("layer", "inspect", instance, name)
 
     def layer_drop_drive(self, instance: str, name: str, serial: str) -> dict:
         """Forget a drive guests on the layer wrote to, with what they wrote."""
-        return self.run("layer", "drop-drive", instance, name, serial)
+        return self.run_on_host("layer", "drop-drive", instance, name, serial)
 
     def layer_remove(self, instance: str, name: str) -> dict:
-        return self.run("layer", "remove", instance, name)
+        return self.run_on_host("layer", "remove", instance, name)
 
     def snapshot_create(self, session: str, name: str, timeout: int = 300) -> dict:
         """Snapshot a session on a layer or a restored copy. The guest is
         paused while its memory is written and its disks are copied, and runs
         on afterwards, also when this raises."""
-        return self.run("snapshot", "create", session, name, "--timeout", timeout, timeout=timeout + SLOW_MARGIN)
+        return self.run("snapshot", "create", session, name, "--timeout", timeout,
+                        timeout=timeout + SLOW_MARGIN + host_margin(session))
 
     def snapshot_list(self, instance: Optional[str] = None) -> list:
-        return self.run("snapshot", "list", *([instance] if instance else []))["snapshots"]
+        return self.run_on_host("snapshot", "list", *([instance] if instance else []))["snapshots"]
 
     def snapshot_inspect(self, instance: str, name: str, *flags: str) -> dict:
         """Compare the snapshot with the launch flags name, such as "--display",
         "vnc". With "--require-usable" one that would be refused raises."""
-        return self.run("snapshot", "inspect", instance, name, *flags)
+        return self.run_on_host("snapshot", "inspect", instance, name, *flags)
 
     def snapshot_remove(self, instance: str, name: str) -> dict:
-        return self.run("snapshot", "remove", instance, name)
+        return self.run_on_host("snapshot", "remove", instance, name)
 
 
 # start's flags whose names Python will not take as keyword arguments.
@@ -358,7 +421,8 @@ class Session:
             # knows the copy, so no deadline is guessed here.
             timeout = self.start_options.get("timeout")
             self.started = self.q.run("start", "--session", self.id, *flags(self.start_options),
-                                      timeout=None if timeout is None else timeout + SLOW_MARGIN)
+                                      timeout=None if timeout is None
+                                      else timeout + SLOW_MARGIN + host_margin(self.id))
         except BaseException:
             self._finish()
             raise
@@ -413,7 +477,8 @@ class Session:
         options = {"period": None if period is None else milliseconds(period), "interval": interval,
                    "region": None if region is None else area(region), "ignore": [area(i) for i in ignore],
                    "min_lit": min_lit, "head": head, "timeout": timeout}
-        return self.q.run("wait", self.id, "--until", "screen-stable", *flags(options), timeout=timeout + INPUT_MARGIN)
+        return self.q.run("wait", self.id, "--until", "screen-stable", *flags(options),
+                          timeout=timeout + INPUT_MARGIN + host_margin(self.id))
 
     def _input(self, *args: Any, length: int = 0, observe: Any = None, observe_timeout: Optional[int] = None,
                timeout: Optional[int] = None, **options: Any) -> dict:
@@ -422,7 +487,7 @@ class Session:
         whichever of them that timeout covers."""
         options = {**options, "observe": None if observe is None else area(observe),
                    "observe_timeout": observe_timeout, "timeout": timeout}
-        deadline = (30 if timeout is None else timeout) + length / 1000 + INPUT_MARGIN
+        deadline = (30 if timeout is None else timeout) + length / 1000 + INPUT_MARGIN + host_margin(self.id)
         if observe is not None:
             deadline += 10 if observe_timeout is None else observe_timeout
         return self.q.run("input", self.id, *args, *flags(options), timeout=deadline)
@@ -516,15 +581,18 @@ class Session:
         return self.q.snapshot_create(self.id, name, timeout)
 
     def screenshot(self, path: str, method: str = "auto", head: Optional[int] = None) -> dict:
-        """head picks a display of a guest with more than one, with method "qmp"."""
+        """head picks a display of a guest with more than one, with method "qmp".
+        path is here, also for a guest on a host. There is no deadline here."""
         return self.q.run("screenshot", self.id, path, "--method", method, *flags({"head": head}))
 
     def collect(self, out: Path, timeout: int = 60) -> dict:
-        return self.q.run("collect", self.id, "--out", out, "--timeout", timeout, timeout=timeout + 15)
+        margin = host_margin(self.id)
+        return self.q.run("collect", self.id, "--out", out, "--timeout", timeout,
+                          timeout=timeout + 15 + margin + (TRANSFER_MARGIN if margin else 0))
 
     def stop(self, timeout: int = 30, force: bool = False) -> dict:
         return self.q.run("stop", self.id, "--timeout", timeout, *(["--force"] if force else []),
-                          timeout=timeout + 15)
+                          timeout=timeout + 15 + host_margin(self.id))
 
     def inspect(self) -> dict:
         return self.q.run("session", "inspect", self.id)

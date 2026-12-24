@@ -6,18 +6,22 @@
 
 mod build_cmd;
 mod guest_cmd;
+mod host_cmd;
 mod human;
 mod input_cmd;
 mod layer_cmd;
+mod remote_cmd;
 mod session_cmd;
 
 use clap::{Args, Parser, Subcommand};
+use host_cmd::HostCmd;
 use qengine_core::envelope::{API_VERSION, Envelope, QENGINE_VERSION};
 use qengine_core::host::RealHost;
 use qengine_core::instance::{self, Repo};
 use qengine_core::launch::{LaunchRequest, Virgl};
 use qengine_core::registry::Registry;
-use qengine_core::{Error, Result, firmware};
+use qengine_core::remote::serve;
+use qengine_core::{Error, Result, firmware, uninstrumented};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -32,6 +36,10 @@ struct Cli {
     /// containing the current directory, then the one containing this binary.
     #[arg(long, global = true, value_name = "DIR")]
     root: Option<PathBuf>,
+    /// Do it on this host over ssh, an alias or [user@]name. A session there is
+    /// HOST:ID, with which later commands need no --host.
+    #[arg(long = "host", global = true, value_name = "HOST")]
+    on: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -82,6 +90,14 @@ enum Command {
     Input(input_cmd::InputArgs),
     /// Copy a session's diagnostics into a directory.
     Collect(guest_cmd::CollectArgs),
+    /// This machine or another, and the guests it can run.
+    #[command(subcommand)]
+    Host(HostCmd),
+    /// Copy an instance to --host, sending what that host does not have.
+    Push(remote_cmd::PushArgs),
+    /// Reach a remote session's VNC, SSH or forward at a port of 127.0.0.1
+    /// here, for as long as this runs.
+    Tunnel(remote_cmd::TunnelArgs),
     /// Build an instance with new_instance.sh as a detached job, or list,
     /// inspect, wait for, cancel and prune builds.
     Build(build_cmd::BuildArgs),
@@ -163,6 +179,10 @@ struct InspectArgs {
     /// Fail unless the instance is ready to launch here.
     #[arg(long)]
     require_ready: bool,
+    /// Fail unless the instance's build and its images, read again now, hold
+    /// no MONTERO, mods, health collector or foreign preload.
+    #[arg(long)]
+    require_uninstrumented: bool,
 }
 
 pub struct Ctx {
@@ -252,6 +272,10 @@ fn instance_inspect(ctx: &Ctx, a: &InspectArgs) -> Result<Value> {
     let registry = Registry::load(Some(&repo.root))?;
     let host = RealHost::new(!a.env.no_host_probe);
     let req = launch_request(&repo, &a.launch, &a.env);
+    let held = match a.require_uninstrumented {
+        true => Some(uninstrumented::hold_first(&repo.instance_dir(&a.name)?)),
+        false => None,
+    };
     let report = instance::inspect(&repo, &registry, &a.name, &req, &host)?;
     if a.require_ready && !report.launchable_here {
         let reasons: Vec<String> = report
@@ -266,7 +290,11 @@ fn instance_inspect(ctx: &Ctx, a: &InspectArgs) -> Result<Value> {
         )
         .with_details(json!({ "state": report.state, "problems": reasons })));
     }
-    Ok(to_value(&report))
+    let mut result = to_value(&report);
+    if let Some(held) = &held {
+        result["uninstrumented"] = uninstrumented::require(&report, &host, held)?;
+    }
+    Ok(result)
 }
 
 fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
@@ -340,6 +368,18 @@ fn run(ctx: &Ctx, command: Command, json: bool) -> Outcome {
         Command::Screenshot(a) => guest_cmd::screenshot(ctx, a),
         Command::Input(a) => input_cmd::input(ctx, a),
         Command::Collect(a) => guest_cmd::collect(ctx, a),
+        Command::Host(c) => host_cmd::host(ctx, c),
+        // With a host, both are done before this.
+        Command::Push(a) => Outcome {
+            operation: "instance.push",
+            id: Some(a.instance),
+            result: Err(remote_cmd::push_needs_host()),
+        },
+        Command::Tunnel(a) => Outcome {
+            operation: "tunnel",
+            result: remote_cmd::local_tunnel(ctx.repo(), &a),
+            id: Some(a.session),
+        },
         Command::Build(a) => build_cmd::run(ctx, a),
         Command::BuildSupervise(a) => build_cmd::supervise(ctx, a),
     }
@@ -371,6 +411,47 @@ fn product_value(r: &Registry, p: &qengine_core::registry::Product) -> Value {
     })
 }
 
+/// Where the one result goes.
+struct Delivery {
+    json: bool,
+    /// Set by `__remote`, which passes the envelope on and leaves stdout and
+    /// stderr to the guest.
+    fd: Option<std::fs::File>,
+}
+
+impl Delivery {
+    /// Take the descriptor from the environment, so that nothing this process
+    /// starts, a supervisor or QEMU, holds the pipe open or is told of it.
+    fn new() -> Delivery {
+        use std::os::fd::FromRawFd;
+        let fd = std::env::var(serve::ENVELOPE_FD)
+            .ok()
+            .and_then(|v| v.parse::<i32>().ok())
+            .filter(|fd| *fd > 2);
+        // SAFETY: no thread runs yet, and the descriptor is this process's
+        // alone, made for it by the one that started it.
+        let fd = unsafe {
+            std::env::remove_var(serve::ENVELOPE_FD);
+            fd.filter(|fd| libc::fcntl(*fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0)
+                .map(|fd| std::fs::File::from_raw_fd(fd))
+        };
+        Delivery { json: false, fd }
+    }
+
+    fn give(&self, envelope: &Envelope) {
+        use std::io::Write;
+        if let Some(mut f) = self.fd.as_ref() {
+            let _ = f.write_all(&serde_json::to_vec(envelope).unwrap());
+        } else if self.json {
+            println!("{}", serde_json::to_string(envelope).unwrap());
+        } else if envelope.host.is_some() {
+            human::print(&remote_cmd::for_people(envelope));
+        } else {
+            human::print(envelope);
+        }
+    }
+}
+
 fn main() {
     // A host service's helper writes to the guest whatever it prints, so it is
     // off before anything here can.
@@ -378,22 +459,28 @@ fn main() {
     if raw.get(1).is_some_and(|a| a == qengine_core::network::HELPER_COMMAND) {
         std::process::exit(qengine_core::hostservice::main(&raw));
     }
+    if raw.len() == 2 && raw[1] == serve::COMMAND {
+        remote_cmd::serve_remote();
+    }
     let args: Vec<String> = std::env::args().collect();
+    let mut delivery = Delivery::new();
     let json_requested = args.iter().skip(1).take_while(|a| *a != "--").any(|a| a == "--json");
+    delivery.json = json_requested;
     let cli = match Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(e) => {
             use clap::error::ErrorKind;
+            let structured = json_requested || delivery.fd.is_some();
             if matches!(
                 e.kind(),
                 ErrorKind::DisplayHelp
                     | ErrorKind::DisplayVersion
                     | ErrorKind::DisplayHelpOnMissingArgumentOrSubcommand
-            ) && !json_requested
+            ) && !structured
             {
                 e.exit();
             }
-            if json_requested {
+            if structured {
                 let message = e.render().to_string();
                 eprint!("{message}");
                 let first = message
@@ -403,7 +490,7 @@ fn main() {
                     .trim_start_matches("error: ")
                     .to_string();
                 let env = Envelope::err("cli", None, Error::invalid("invalid_arguments", first));
-                println!("{}", serde_json::to_string(&env).unwrap());
+                delivery.give(&env);
                 std::process::exit(env.exit_code());
             }
             e.exit();
@@ -413,15 +500,33 @@ fn main() {
         root_flag: cli.root.clone(),
     };
     let json = cli.json;
-    let outcome = run(&ctx, cli.command, json);
-    let envelope = match outcome.result {
-        Ok(v) => Envelope::ok(outcome.operation, outcome.id, v),
-        Err(e) => Envelope::err(outcome.operation, outcome.id, e),
+    delivery.json = json;
+    let probed = match &cli.command {
+        Command::Host(HostCmd::Probe { on_host: Some(h) }) => Some(h.clone()),
+        _ => None,
     };
-    if json {
-        println!("{}", serde_json::to_string(&envelope).unwrap());
-    } else {
-        human::print(&envelope);
-    }
+    let target = match (&cli.on, probed) {
+        (Some(a), Some(b)) if *a != b => Err(Error::invalid(
+            "host_mismatch",
+            format!("this names both {a} and {b}; one command is for one host"),
+        )),
+        (a, b) => remote_cmd::target(&args[1..], a.as_deref().or(b.as_deref())),
+    };
+    let envelope = match target {
+        Err(e) => Envelope::err("cli", None, e),
+        Ok(Some(remote)) => match &cli.command {
+            Command::Push(a) => remote.push(ctx.repo(), a),
+            Command::Tunnel(a) => std::process::exit(remote.tunnel(a, &|e| delivery.give(e))),
+            _ => remote.run(json),
+        },
+        Ok(None) => {
+            let outcome = run(&ctx, cli.command, json);
+            match outcome.result {
+                Ok(v) => Envelope::ok(outcome.operation, outcome.id, v),
+                Err(e) => Envelope::err(outcome.operation, outcome.id, e),
+            }
+        }
+    };
+    delivery.give(&envelope);
     std::process::exit(envelope.exit_code());
 }

@@ -3,6 +3,7 @@
 
 use qengine_core::envelope::Envelope;
 use serde_json::Value;
+use std::io::Write;
 
 fn s(v: &Value) -> String {
     match v {
@@ -82,16 +83,19 @@ fn notes(label: &str, list: &Value) {
 
 pub fn print(env: &Envelope) {
     if let Some(err) = &env.error {
-        eprintln!("error[{}]: {}", err.code, err.message);
+        // A closed stderr is no reason to panic, which would change the exit code.
+        let mut to = std::io::stderr();
+        let _ = writeln!(to, "error[{}]: {}", err.code, err.message);
         if let Some(Value::Array(errors)) = err.details.as_ref().and_then(|d| d.get("errors")) {
             for e in errors.iter().skip(1) {
-                eprintln!("  line {}:{}: {}", s(&e["line"]), s(&e["column"]), s(&e["message"]));
+                let _ = writeln!(to, "  line {}:{}: {}", s(&e["line"]), s(&e["column"]), s(&e["message"]));
             }
         }
         // What was sent before it failed may be what the warning is about.
         if let Some(Value::Array(warnings)) = err.details.as_ref().and_then(|d| d.get("warnings")) {
             for w in warnings {
-                eprintln!(
+                let _ = writeln!(
+                    to,
                     "warning   {}",
                     w.as_str().map_or_else(|| s(&w["message"]), str::to_string)
                 );
@@ -102,6 +106,9 @@ pub fn print(env: &Envelope) {
     let Some(r) = &env.result else { return };
     match env.operation.as_str() {
         "version" => println!("qengine {} (API {})", s(&r["qengine_version"]), s(&r["api_version"])),
+        "host.probe" => host_probe(r),
+        "instance.push" => pushed(r),
+        "tunnel" => println!("{} {} at {}", s(&env.id.clone().into()), s(&r["to"]), s(&r["endpoint"])),
         "instance.remove" => println!("removed   {}", s(&r["removed"])),
         "product.list" => {
             for p in r["products"].as_array().into_iter().flatten() {
@@ -198,7 +205,10 @@ pub fn print(env: &Envelope) {
             }
             notes("warning", &r["warnings"]);
         }
-        "instance.inspect" => instance(r),
+        "instance.inspect" => {
+            instance(r);
+            uninstrumented(&r["uninstrumented"]);
+        }
         "session.wait" if r.get("stable").is_some() => println!(
             "stable    {} ms, {}x{} via {}, {} frames, {} changes, {:.0}% lit{}, waited {} ms",
             s(&r["still_ms"]),
@@ -561,6 +571,138 @@ fn plan(p: &Value) {
     }
     for w in p["warnings"].as_array().into_iter().flatten() {
         println!("warning   {}", s(w));
+    }
+}
+
+fn pushed(r: &Value) {
+    println!("instance  {} {}", s(&r["instance"]), s(&r["action"]));
+    println!("directory {}", s(&r["directory"]));
+    for f in r["files"].as_array().into_iter().flatten() {
+        println!(
+            "{:<11} {:<9} {:>10}{}",
+            s(&f["role"]),
+            s(&f["action"]),
+            size(&f["data_bytes"]),
+            if f["changed_on_host"] == true {
+                ", had changed on the host"
+            } else {
+                ""
+            }
+        );
+    }
+    println!(
+        "sent      {} in {:.1} s",
+        size(&r["sent_bytes"]),
+        r["elapsed_ms"].as_f64().unwrap_or(0.0) / 1000.0
+    );
+    for w in r["warnings"].as_array().into_iter().flatten() {
+        println!("warning   {}", s(w));
+    }
+}
+
+fn host_probe(r: &Value) {
+    let (os, cpu, mem) = (&r["os"], &r["cpu"], &r["memory"]);
+    println!(
+        "host      {}, {} {} on {}",
+        s(&r["hostname"]),
+        os["name"].as_str().unwrap_or(""),
+        s(&os["release"]),
+        s(&r["machine"])
+    );
+    let rev = &r["runtime"]["git_revision"];
+    println!(
+        "qengine   {} (API {}), revision {}{}",
+        s(&r["qengine_version"]),
+        s(&r["api_version"]),
+        rev.as_str().map_or("unknown", |r| r.get(..12).unwrap_or(r)),
+        if r["runtime"]["git_dirty"] == true {
+            "-dirty"
+        } else {
+            ""
+        }
+    );
+    let i = &r["install"];
+    if i.is_object() {
+        println!("installed {} in {}", s(&i["installed_at"]), s(&i["root"]));
+        if i["state"] != "complete" || i["binary_matches"] != true {
+            println!("warning   the installation is not whole; run scripts/remote/setup_host.sh again");
+        }
+    }
+    let atomics = cpu["features"].as_array().map(|f| f.iter().any(|f| f == "atomics"));
+    println!(
+        "cpu       {} x {}{}",
+        s(&cpu["count"]),
+        s(&cpu["model"]),
+        match atomics {
+            Some(true) => ", LSE atomics",
+            Some(false) => ", no LSE atomics",
+            None => "",
+        }
+    );
+    println!(
+        "memory    {}, {} available, {} swap",
+        size(&mem["total_bytes"]),
+        size(&mem["available_bytes"]),
+        size(&mem["swap_bytes"])
+    );
+    if let Some(d) = r["disk"].as_object() {
+        println!(
+            "disk      {} free of {} in {}",
+            size(&d["free_bytes"]),
+            size(&d["total_bytes"]),
+            s(&d["path"])
+        );
+    }
+    println!(
+        "kvm       {}",
+        match (&r["kvm"]["present"], &r["kvm"]["accessible"]) {
+            (_, Value::Bool(true)) => "usable",
+            (Value::Bool(true), _) => "present, not accessible to you",
+            _ => "none",
+        }
+    );
+    for tool in ["dumpe2fs", "qemu_img"] {
+        if r[tool] == false {
+            println!("missing   {}", tool.replace('_', "-"));
+        }
+    }
+    if r["kill_user_processes"] == true {
+        println!("warning   logind ends your sessions when you log out, KillUserProcesses=yes");
+    }
+    for g in r["guests"].as_array().into_iter().flatten() {
+        // The other system's accelerator is in the JSON alone.
+        if g["accel"] == if os["sysname"] == "Darwin" { "kvm" } else { "hvf" } {
+            continue;
+        }
+        let what = format!("{:<6} {:<4}", s(&g["arch"]), s(&g["accel"]));
+        if g["starts"] != true {
+            println!("guest     {what} no, {}", s(&g["reason"]));
+            continue;
+        }
+        println!(
+            "guest     {what} starts, QEMU {} -cpu {}, application {}{}",
+            s(&g["qemu_version"]),
+            s(&g["cpu"]),
+            s(&g["application"]),
+            g["application_reason"]
+                .as_str()
+                .map(|w| format!(": {w}"))
+                .unwrap_or_default()
+        );
+    }
+}
+
+fn uninstrumented(u: &Value) {
+    for c in u["checks"].as_array().into_iter().flatten() {
+        println!(
+            "clean     {}{}",
+            s(&c["what"]),
+            c["reason"].as_str().map(|w| format!(": {w}")).unwrap_or_default()
+        );
+        for p in c["preloaded"].as_array().into_iter().flatten() {
+            let libraries: Vec<String> = p["libraries"].as_array().into_iter().flatten().map(s).collect();
+            println!("preloads  {} in {}", libraries.join(":"), s(&p["file"]));
+        }
     }
 }
 

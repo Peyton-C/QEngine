@@ -900,6 +900,64 @@ fn plan(root: &Root, host: &FixedHost, settings: &[(&str, &str)]) -> LaunchPlan 
     launch::resolve(&EnvFile::parse(&text).unwrap(), &request(root), host)
 }
 
+/// TCG refuses `-cpu host`, so ACCEL=tcg on an arm64 host takes the CPU a PC
+/// gives the guest. The scripts are told of the host by a stand-in uname; only
+/// /dev/kvm is this one's.
+#[test]
+fn the_cpu_follows_the_accelerator() {
+    let root = Root::new();
+    root.add_fixture("modern-arm64", "a64");
+    add_as(&root, "legacy-engine-armhf", "a32", "mpc", "ACVA");
+    let uname = root.path().join("bin/uname");
+    let kvm = RealHost::new(false).kvm_accessible();
+    let a32_host = if kvm { "host,aarch64=off" } else { "cortex-a15" };
+    for (machine, a64_host, a32_host) in [("aarch64", "host", a32_host), ("x86_64", "max", a32_host)] {
+        // Written by a child, so no other test's fork holds it open for writing.
+        let script = format!("printf '#!/bin/sh\\ncase $1 in -s) echo Linux ;; *) echo {machine} ;; esac\\n' > \"$1\"");
+        let made = Command::new("sh")
+            .args(["-c", &format!("{script} && chmod 755 \"$1\""), "sh"])
+            .arg(&uname)
+            .status();
+        assert!(made.unwrap().success());
+        let on = FixedHost {
+            os: "Linux".into(),
+            machine: machine.into(),
+            ..host(&root)
+        };
+        for (accel, cpu, a64, a32) in [
+            (None, None, a64_host, a32_host),
+            (Some("tcg"), None, "max", "cortex-a15"),
+            (Some("tcg,thread=multi"), None, "max", "cortex-a15"),
+            (Some("tcg"), Some("cortex-a72"), "cortex-a72", "cortex-a72"),
+            (Some("kvm"), None, a64_host, a32_host),
+            (Some("kvm,dirty-ring-size=1024"), None, a64_host, a32_host),
+            (Some("kvm"), Some("cortex-a72"), "cortex-a72", "cortex-a72"),
+        ] {
+            let settings: Env = [("ACCEL", accel), ("CPU", cpu)]
+                .iter()
+                .filter_map(|(k, v)| v.map(|v| (k.to_string(), v.to_string())))
+                .collect();
+            for (name, want) in [("a64", a64), ("a32", a32)] {
+                let case = format!("{name} on {machine} with {settings:?}");
+                let r = launch(&root, name, &[], &settings);
+                let argv = r.argv.unwrap_or_else(|| panic!("{case}: {}", r.stderr));
+                let of = |argv: &[String], o: &str| argv[argv.iter().position(|a| a == o).unwrap() + 1].clone();
+                assert_eq!(of(&argv, "-cpu"), want, "{case}");
+                let text = fs::read_to_string(root.instance_dir(name).join("instance.env")).unwrap();
+                let req = LaunchRequest {
+                    caller_env: settings.clone(),
+                    ..request(&root)
+                };
+                let plan = launch::resolve(&EnvFile::parse(&text).unwrap(), &req, &on);
+                assert_eq!(plan.qemu_argv[1..], argv[1..], "{case}");
+                if let Some(a) = accel {
+                    assert_eq!(of(&argv, "-accel"), a, "{case}");
+                }
+            }
+        }
+    }
+}
+
 fn found(notes: &[launch::Note]) -> Vec<&'static str> {
     notes.iter().map(|n| n.code).collect()
 }

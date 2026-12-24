@@ -3098,6 +3098,69 @@ fn on_qmp_event(paths: &Paths, ev: &Value) {
     }
 }
 
+/// Puts what a session logs on the disk every few seconds. A Pi that lost its
+/// power 10 s into a session came back with serial.log, journal-stream.jsonl
+/// and qmp-events.jsonl all empty, 22 s old lines included: a filesystem may
+/// hold what was only written for half a minute, and QEMU never flushes these.
+/// The guest's own disks need none of this, since QEMU passes each flush on.
+#[derive(Default)]
+struct LogSync {
+    /// The inode, size and time of change of each file as last flushed.
+    done: BTreeMap<PathBuf, (u64, u64, i64, i64)>,
+}
+
+impl LogSync {
+    const EVERY: Duration = Duration::from_secs(5);
+
+    /// In a thread of its own, for as long as the process lives: a flush waits
+    /// for the disk, on an SD card for seconds, and the supervisor's loop has a
+    /// lease to keep.
+    fn follow(paths: &Paths) {
+        let paths = paths.clone();
+        std::thread::spawn(move || {
+            let mut s = LogSync::default();
+            loop {
+                std::thread::sleep(Self::EVERY);
+                s.round(&paths);
+            }
+        });
+    }
+
+    /// Flush the logs that changed since the last round, and say how many did.
+    fn round(&mut self, p: &Paths) -> usize {
+        let mut flushed = 0;
+        let mut new_file = false;
+        for path in [
+            &p.serial_log,
+            &p.diag_log,
+            &p.events_log,
+            &p.launcher_log,
+            &p.supervisor_log,
+        ] {
+            let Ok(f) = File::open(path) else { continue };
+            let Ok(m) = f.metadata() else { continue };
+            let seen = (m.ino(), m.len(), m.mtime(), m.mtime_nsec());
+            let before = self.done.get(path);
+            if before == Some(&seen) {
+                continue;
+            }
+            // Plain fsync, as for a snapshot's copy: std's also empties the
+            // drive's own cache on macOS, too much for every few seconds.
+            // SAFETY: fsync on a descriptor `f` owns.
+            if unsafe { libc::fsync(f.as_raw_fd()) } != 0 {
+                continue;
+            }
+            new_file |= before.is_none_or(|b| b.0 != seen.0);
+            self.done.insert(path.clone(), seen);
+            flushed += 1;
+        }
+        if new_file && let Ok(d) = File::open(&p.dir) {
+            let _ = d.sync_all();
+        }
+        flushed
+    }
+}
+
 /// The guest journal, followed over SSH into the session directory so it
 /// outlives snapshot disks and the VM. Restarted after a reboot or a dropped
 /// connection, from the last cursor when the boot is the same one.
@@ -3531,6 +3594,7 @@ pub fn supervise(repo: &Repo, id: &str) -> Result<()> {
         let _ = fs::remove_dir_all(&paths.tmp);
         return Ok(());
     }
+    LogSync::follow(&paths);
     let end = match &snapshot {
         Some(dir) => sup.restore(dir),
         None => sup.run_vm(None).map(Some),
@@ -5126,6 +5190,31 @@ pub fn wait(repo: &Repo, id: &str, until: Until, timeout: Duration) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logs_are_flushed_once_for_each_change() {
+        let root = std::env::temp_dir().join(format!("qe-logsync-{}", std::process::id()));
+        let p = Paths::new(&root.join("state"), &root.join("run"), "aaaaaaaaaa");
+        fs::create_dir_all(&p.dir).unwrap();
+        let mut s = LogSync::default();
+        assert_eq!(s.round(&p), 0, "nothing there yet");
+        fs::write(&p.serial_log, "Booting").unwrap();
+        fs::write(&p.events_log, "{}").unwrap();
+        assert_eq!((s.round(&p), s.round(&p)), (2, 0));
+        OpenOptions::new()
+            .append(true)
+            .open(&p.serial_log)
+            .unwrap()
+            .write_all(b" Linux")
+            .unwrap();
+        assert_eq!((s.round(&p), s.round(&p)), (1, 0));
+        // A restore's next attempt writes a new file of the same name.
+        fs::rename(&p.serial_log, p.dir.join("aside")).unwrap();
+        assert_eq!(s.round(&p), 0);
+        fs::write(&p.serial_log, "Booting Linux").unwrap();
+        assert_eq!((s.round(&p), s.round(&p)), (1, 0));
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn a_lock_left_behind_with_its_directory_is_not_current() {

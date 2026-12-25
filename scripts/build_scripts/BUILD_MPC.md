@@ -60,6 +60,9 @@ If MPC reports "No internal audio device could be found!", stop the guest and re
 
 Armv7 MPC instances built before QEngine named card 0 send their output to virtio-sound by name and are silent on HDA; rebuild them with `--force`. Output has additional latency and can tick as the two cards' clocks drift. `QEMU_AUDIO=off` leaves MPC playing to its dummy card without host output. Audio was heard on arm64 `ACVA3`, 3.10.0 through CoreAudio; Gen 1 3.10.0 and 2.11.7 output was recorded through QEMU's WAV backend on a Pi 4 under KVM but not listened to.
 
+## Health probe
+Built with `--profile ci` or `--profile desktop`, MPC and Force carry a preloaded [library](../../shims/qengine-health/README.md) that reports to [`qengine health`](../../docs/CLI.md#health) whether the UI thread still answers. MPC 2.x cannot take it. `--profile ci-minimal` builds the same guest without it, and checks that.
+
 ## Identity and storage
 `dtshim` serves the instance's product code and serial to the application. To inspect what the firmware library reports, run in the guest:
 

@@ -334,8 +334,9 @@ esac
 # internal SD card. It is kept across --force like /data, and recorded in instance.env
 # as SD_IMG for run_qemu.sh to attach.
 #
-# The last two columns, the application's units and executables, are the CLI's alone;
-# the last name in every read below takes whatever columns follow the ones it needs.
+# The last two columns are the application's units and executables. The units are the
+# CLI's alone; the executable is also what MPC's health probe is built for. The last
+# name in every read below takes whatever columns follow the ones it needs.
 #
 # The QEMU command line is not per-row: run_qemu.sh takes the family and the arch
 # from instance.env.
@@ -612,9 +613,10 @@ else
         exit 1; }
 fi
 
-IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK DEFAULT_CODE _ <<EOF
+IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME EXTRA_DISK DEFAULT_CODE _ ROW_EXES <<EOF
 $DEVICE_ROW
 EOF
+HEALTH_PROBE_KIND="$(sed -n "s/^$DEVICE|//p" "$REGISTRY_DIR/probes.txt")"
 
 DATA_IMG="$INSTANCE_DIR/$DATA_NAME"
 
@@ -724,6 +726,7 @@ GUEST_QT=""
 ENGINE_RELEASE=""
 MONTERO_CAPABLE=0
 MONTERO_UNAVAILABLE=""
+APP_PROBE_UNAVAILABLE=""
 OVERLAY=""
 OVERLAY_DIGEST=""
 resolve_build_profile || reject_plan
@@ -734,6 +737,9 @@ if [ "$ENGINE_BUILDER" = 1 ] &&
    { [ "$MONTERO_REQUESTED" = 1 ] || [ -n "$BUILD_PROFILE" ] || [ "$DRY_RUN" = 1 ]; }; then
     ensure_probe
     detect_guest "$PROBE_IMG"
+fi
+if [ "$HEALTH_PROBE_KIND" = app ]; then
+    case "$BUILD_PROFILE" in desktop|ci) ensure_probe; detect_app_probe "$PROBE_IMG" ;; esac
 fi
 [ -z "$PROBE_IMG" ] || [ "$PROBE_IMG" = "$ROOTFS_IMG" ] || rm -f "$PROBE_IMG"
 finish_build_plan || reject_plan
@@ -804,6 +810,12 @@ if [ "$KEEP_ROOTFS" = 1 ] && [ "$REC_EXISTS" = 1 ]; then
        [ "$INSTALLED_MODS" != "$(recorded INSTALLED_MODS)" ]; then
         _changed="$_changed, mods"
     fi
+    # An MPC built as desktop before there was a probe for it has none, and one from
+    # before health probes were recorded says nothing of them.
+    if [ "$HEALTH_PROBE_KIND" = app ] && [ "$HEALTH_PROBES" != "$(recorded HEALTH_PROBES)" ] &&
+       { [ "$HEALTH_PROBES" = effective ] || grep -q '^HEALTH_PROBES=' "$RECORDED"; }; then
+        _changed="$_changed, health probe"
+    fi
     [ "$OVERLAY_DIGEST" = "$(recorded OVERLAY_DIGEST)" ] || _changed="$_changed, overlay"
     _rec_owner="$(recorded PRELOAD_OWNER)"
     [ "$PRELOAD_OWNER" = "${_rec_owner:-qengine}" ] || _changed="$_changed, preload owner"
@@ -836,6 +848,9 @@ fi
 
 # Exported for the builders, which read these from the environment.
 export MONTERO MONTERO_MODS_DIR MONTERO_MODS_ONLY OVERLAY_DIR HEALTH_PROBES PRELOAD_OWNER INTERNAL_DRIVE
+export HEALTH_PROBE_KIND
+# The application the app probe goes into and its collector accepts, whole.
+[ "$HEALTH_PROBE_KIND" != app ] || export APP_EXE="$ROW_EXES"
 if [ "$MONTERO" = 1 ]; then export MONTERO_MODS_LIST; fi
 REQUIRE_UNINSTRUMENTED=0
 [ "$BUILD_PROFILE" != ci-minimal ] || REQUIRE_UNINSTRUMENTED=1
@@ -874,6 +889,7 @@ else
         INSTALLED_MODS="$INSTALLED_MODS" MONTERO_MODS_DIR="$MONTERO_MODS_DIR" \
         MONTERO_MODS_ONLY="$MONTERO_MODS_ONLY" CI_MODS="$CI_MODS" CI_MODS_GIVEN="$ARG_MODS_GIVEN" \
         HEALTH_PROBES="$HEALTH_PROBES" HEALTH_PROBES_REASON="$HEALTH_PROBES_REASON" \
+        HEALTH_PROBE_KIND="$HEALTH_PROBE_KIND" \
         SETTINGS_ENTRY="$SETTINGS_ENTRY" SETTINGS_ENTRY_REASON="$SETTINGS_ENTRY_REASON" \
         OVERLAY_DIGEST="$OVERLAY_DIGEST" PRELOAD_OWNER="$PRELOAD_OWNER" \
         INTERNAL_DRIVE="$INTERNAL_DRIVE"

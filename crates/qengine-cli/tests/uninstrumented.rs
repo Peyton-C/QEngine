@@ -365,3 +365,43 @@ fn a_running_writer_makes_it_unknown() {
     flock(libc::LOCK_SH);
     t.passes();
 }
+
+/// MPC's probe, which is no MONTERO mod.
+#[test]
+fn a_preloaded_health_probe_is_found() {
+    let Some(t) = T::new() else { return };
+    let conf = "etc/systemd/system/acvs.service.d/10-qengine.conf";
+    t.write(
+        "rootfs",
+        conf,
+        "[Service]\nEnvironment=LD_PRELOAD=/root/dtshim.so:/root/mpcsurface.so:/root/alsashim.so\n",
+    );
+    t.make_rootfs();
+    t.passes();
+
+    t.write("rootfs", "root/qengine-health.so", "x");
+    t.make_rootfs();
+    assert!(t.found("rootfs_files").contains("/root/qengine-health.so"));
+    fs::remove_file(t.root.path().join("rootfs/root/qengine-health.so")).unwrap();
+    t.write(
+        "rootfs",
+        conf,
+        "[Service]\nEnvironment=LD_PRELOAD=/root/dtshim.so:/root/qengine-health.so\n",
+    );
+    t.make_rootfs();
+    assert!(t.found("rootfs_units").contains("qengine-health.so"));
+
+    // By what the build says of itself, with nothing left in the rootfs.
+    t.write("rootfs", conf, "[Service]\nEnvironment=LD_PRELOAD=/root/dtshim.so\n");
+    t.make_rootfs();
+    t.passes();
+    let path = t.dir().join("build-info.json");
+    let mut m: Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    m["features"]["health_probes"] = json!({
+        "state": "effective", "kind": "preload",
+        "library": { "path": "/root/qengine-health.so", "sha256": "aa" },
+    });
+    fs::write(&path, m.to_string()).unwrap();
+    let v = t.inspect();
+    assert_eq!(v["error"]["code"], "instance_instrumented", "{v}");
+}

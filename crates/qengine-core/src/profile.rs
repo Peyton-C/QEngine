@@ -133,12 +133,18 @@ fn features(file: &EnvFile, profile: Option<&str>, montero: bool) -> Value {
             ),
             None => ("not_requested".to_string(), None),
         };
+        // One in effect without MONTERO is the library preloaded into MPC, Force or
+        // MPC Sample, which reports the message loop alone.
+        let what = match name {
+            "health_probes" if state == "effective" && !montero => Some("UI heartbeat"),
+            _ => what(name),
+        };
         json!({
             "feature": name,
             "state": state,
             "requested": !matches!(state.as_str(), "not_requested"),
             "effective": state == "effective",
-            "what": what(name),
+            "what": what,
             "reason": reason,
         })
     };
@@ -257,6 +263,7 @@ pub fn rejection(file: &EnvFile) -> Option<Error> {
         | "instrumentation_unavailable"
         | "overlay_unsupported"
         | "settings_unsupported"
+        | "mods_unsupported"
         | "preload_owner_unsupported"
         | "internal_drive_unsupported" => Status::Unsupported,
         "rebuild_required" | "dependents_exist" | "dependents_unreadable" => Status::Conflict,
@@ -311,6 +318,26 @@ mod tests {
         assert_eq!(v["features"][0]["effective"], false);
         assert_eq!(v["features"][1]["feature"], "settings_entry");
         assert_eq!(v["features"][1]["requested"], true);
+    }
+
+    #[test]
+    fn mpcs_probe() {
+        let v = report(
+            &env("MONTERO=0\nBUILD_PROFILE=ci\nMONTERO_OVERRIDE=auto\nHEALTH_PROBES=effective\n"),
+            Origin::Instance,
+        );
+        let f = &v["features"][0];
+        assert_eq!((&f["effective"], &f["what"]), (&json!(true), &json!("UI heartbeat")));
+        // One built before there was one for it, as ever.
+        let v = report(
+            &env("MONTERO=0\nBUILD_PROFILE=desktop\nMONTERO_OVERRIDE=auto\nHEALTH_PROBES=unsupported\n"),
+            Origin::Instance,
+        );
+        let f = &v["features"][0];
+        assert_eq!(
+            (&f["effective"], &f["what"]),
+            (&json!(false), &json!("UI heartbeat and initialization"))
+        );
     }
 
     #[test]

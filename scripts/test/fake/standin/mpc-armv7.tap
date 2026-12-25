@@ -4,6 +4,8 @@ ok loader.mpcsurface.so
 ok loader.mpcsurface.so.symbols
 ok loader.alsashim.so
 ok loader.alsashim.so.symbols
+ok loader.qengine-health.so
+ok loader.qengine-health.so.symbols
 ok identity.product-code.open
 ok identity.product-code.open64
 ok identity.product-code.__open_2 # SKIP
@@ -35,4 +37,7 @@ ok identity.serial-number.exists
 ok devmem.open
 ok devmem.map
 ok devmem.map-registers
-1..37
+ok heartbeat.poll
+ok heartbeat.sent
+ok heartbeat.held
+1..42

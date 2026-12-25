@@ -29,10 +29,13 @@ An emulated control surface for MPC, Force and MPC Sample: pads, buttons, the di
 Loads QML mods into Engine's UI, replacing its own files or adding new ones beside them. Built into Qt 6 Engine rootfs images, arm64 or armv7, with `new_instance.sh --montero` or a profile that includes it. It logs each mod it registers with Engine's PID, start time and the mod's SHA-256. QEngine's own mods are `qengine-health`, a read-only probe that sends a heartbeat and Engine's initialization state to `healthcollector`, and `qengine-settings`, a QEngine section on Engine's About page.
 
 ## healthcollector
-Receives `qengine-health`'s datagrams in the guest, accepts only the live Engine's by its kernel credentials, and keeps the latest sample per Engine process for `qengine health`. Run by `qengine-health.service` in builds with the probe.
+Receives the datagrams of `qengine-health`, Engine's mod or MPC's library, in the guest, accepts only the live application's by its kernel credentials, and keeps the latest sample per process for `qengine health`. Run by `qengine-health.service` in builds with the probe.
 
 ## pcmhold
 Gives the kernel's loopback sound card the channel counts of the card it stands in for, by holding its partner device open. Sheeran Looper X uses 8 out and 2 in.
+
+## qengine-health
+Sends a heartbeat from the UI thread of MPC, Force and MPC Sample to `healthcollector`, each time it goes back to its message queue. Preloaded by the `ci` and `desktop` profiles. See [qengine-health](qengine-health/README.md).
 
 ## qmlrotate
 Rotates a Qt Quick window's content by `QMLROTATE` degrees. HeadRush and early SC5000 builds use it to turn their UI, rotated for a sideways portrait panel, back to landscape. `QMLROTATE_SWAP=1` also gives the root the panel's portrait size, which HeadRush lays out from.

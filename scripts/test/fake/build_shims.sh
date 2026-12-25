@@ -56,6 +56,11 @@ build() {
             gcc -shared -fPIC -O2 -Wall -o $o/quitshim.so /shims/quitshim/quitshim.c -ldl -lpthread
             gcc -shared -fPIC -O2 -Wall -o $o/mpcsurface.so /shims/mpcsurface/mpcsurface.c -ldl -lpthread
             gcc -O2 -Wall -o $o/midisurface /shims/midisurface/midisurface.c -lasound
+            # For the fake and not for MPC, or it would do nothing there: it sends
+            # only from the executable it was built for.
+            gcc -shared -fPIC -O2 -Wall -fvisibility=hidden -Wl,-z,now \
+                -DAPP_EXE="\"/run/qengine-fake/Engine\"" -DBUILD_ID="\"fake\"" \
+                -o $o/qengine-health.so /shims/qengine-health/qengine-health.c -ldl -lpthread
             if [ $arch = arm64 ]; then
                 gcc -shared -fPIC -O2 -Wall -o $o/teeshim.so /shims/teeshim/teeshim.c
             fi

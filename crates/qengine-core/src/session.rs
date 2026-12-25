@@ -3822,6 +3822,7 @@ impl Supervisor<'_> {
                 v.rekeyed_at = None;
                 v.manifest = Value::Null;
                 v.resume_uptime_ns = None;
+                v.resume_uptime_max_ns = None;
                 v.journal_cursor = None;
                 v.verified_at = None;
                 v.clock = Default::default();

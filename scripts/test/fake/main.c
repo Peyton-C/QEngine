@@ -70,6 +70,8 @@ static int any_app(void) { return 1; }
 static int engine(void) { return strcmp(cfg.app, "engine") == 0; }
 /* dtshim's RK3566 table exists for MPC Sample and HeadRush VX5, not Engine. */
 static int engine_or_rk3566(void) { return engine() || strcmp(cfg.soc, "rk3566") == 0; }
+/* The applications qengine-health is preloaded into. */
+static int mpc(void) { return strcmp(cfg.app, "mpc") == 0 || strcmp(cfg.app, "mpc-sample") == 0; }
 static int rk3288(void) { return strcmp(cfg.soc, "rk3288") == 0; }
 
 static const struct probe PROBES[] = {
@@ -86,6 +88,7 @@ static const struct probe PROBES[] = {
     {"alsa", "card name, plug routing, ring depth and playback", probe_alsa, engine},
     {"midi", "control surface found, numbered and answering the inquiry", probe_midi, engine},
     {"quit", "SIGTERM becomes QCoreApplication::quit, and the splash client", probe_quit, engine},
+    {"heartbeat", "qengine-health passes poll on and sends from the UI thread's loop alone", probe_heartbeat, mpc},
 };
 #define NPROBES (sizeof(PROBES) / sizeof(PROBES[0]))
 
@@ -231,7 +234,8 @@ int main(int argc, char **argv) {
             for (size_t p = 0; p < NPROBES; p++)
                 printf("%-11s %s%s\n", PROBES[p].name, PROBES[p].what,
                        PROBES[p].applies == engine ? " (Engine)"
-                       : PROBES[p].applies == engine_or_rk3566 ? " (Engine, RK3566)" : "");
+                       : PROBES[p].applies == engine_or_rk3566 ? " (Engine, RK3566)"
+                       : PROBES[p].applies == mpc ? " (MPC, MPC Sample)" : "");
             return 0;
         } else if (!strcmp(a, "--app") && v) { cfg.app = v; i++; }
         else if (!strcmp(a, "--soc") && v) { cfg.soc = v; i++; }

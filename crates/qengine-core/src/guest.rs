@@ -2006,7 +2006,7 @@ fn prepare_restored(r: &Record, req: &PrepareRequest, started: Instant, deadline
     let journal = start_journal(r, &target, &boot, cursor.as_deref(), deadline);
 
     let look = clock_look(r, &target, deadline)?;
-    let resume = resume_uptime(r, &look);
+    let (resume, resume_max) = (resume_uptime(r, &look), resume_uptime_max(r, &look));
     let configured_nic = nic.is_some();
     let access = access_of(&target, method, Some(boot.clone()), &journal, nic.or(before));
     let (a, b, origin) = (access.clone(), boot.clone(), restore.origin_session.clone());
@@ -2034,6 +2034,7 @@ fn prepare_restored(r: &Record, req: &PrepareRequest, started: Instant, deadline
             v.manifest = manifest;
             v.journal_cursor = cursor;
             v.resume_uptime_ns = resume;
+            v.resume_uptime_max_ns = resume_max;
             note_offset(&mut v.clock, &snapshots, look.offset_ms, &session::now());
         }
     })?;
@@ -2093,8 +2094,10 @@ pub fn journal_from(r: &Record) -> Option<String> {
 /// The guest's clocks at one moment.
 struct ClockLook {
     uptime_ns: u64,
-    /// The host's wall clock then.
+    /// The host's wall clock then, when the answer had arrived.
     host_ms: i64,
+    /// And before it was asked.
+    asked_ms: i64,
     /// The guest's wall clock less the host's.
     offset_ms: i64,
 }
@@ -2117,11 +2120,12 @@ fn uptime_ns(s: &str) -> Option<u64> {
 }
 
 /// WALL_CLOCK's line, with the host's clock when it had arrived.
-fn parse_wall(text: &str, host_ms: i64) -> Option<ClockLook> {
+fn parse_wall(text: &str, asked_ms: i64, host_ms: i64) -> Option<ClockLook> {
     let (w, t) = text.lines().find_map(|l| l.strip_prefix("wall="))?.split_once(' ')?;
     Some(ClockLook {
         uptime_ns: uptime_ns(t)?,
         host_ms,
+        asked_ms,
         offset_ms: w.parse::<i64>().ok()? * 1000 - host_ms,
     })
 }
@@ -2130,8 +2134,9 @@ fn parse_wall(text: &str, host_ms: i64) -> Option<ClockLook> {
 /// the guest takes a second or more under TCG and the answer comes at once.
 fn clock_look(r: &Record, t: &SshTarget, deadline: Instant) -> Result<ClockLook> {
     retried(deadline, || {
+        let asked = unix_ms();
         let o = run(r, t, WALL_CLOCK, soon(deadline, 20), 4096)?;
-        parse_wall(&o.stdout, unix_ms()).ok_or_else(|| {
+        parse_wall(&o.stdout, asked, unix_ms()).ok_or_else(|| {
             Error::new(
                 Status::GuestFailure,
                 "clock_unread",
@@ -2144,11 +2149,21 @@ fn clock_look(r: &Record, t: &SshTarget, deadline: Instant) -> Result<ClockLook>
 /// The guest's uptime when it resumed. Never before the snapshot's own look at
 /// it, whatever the host's clock has done since.
 fn resume_uptime(r: &Record, now: &ClockLook) -> Option<u64> {
+    resume_uptime_at(r, now, now.host_ms)
+}
+
+/// The latest it can have resumed at. The guest read its clock at some point while
+/// it was being asked, so counting back from before that is never early.
+fn resume_uptime_max(r: &Record, now: &ClockLook) -> Option<u64> {
+    resume_uptime_at(r, now, now.asked_ms)
+}
+
+fn resume_uptime_at(r: &Record, now: &ClockLook, host_ms: i64) -> Option<u64> {
     let v = r.restored()?;
     let before = v.baseline.as_ref().map(|b| b.uptime_ns);
     let since = v
         .resumed_unix_ms
-        .map(|m| (now.host_ms - m as i64).max(0) as u64 * 1_000_000);
+        .map(|m| (host_ms - m as i64).max(0) as u64 * 1_000_000);
     since
         .map(|s| now.uptime_ns.saturating_sub(s))
         .into_iter()
@@ -2825,7 +2840,8 @@ impl GuestLook {
 /// program, and an idle MPC has 49 threads and a dozen or more substreams. On
 /// SC5000 5.4.0 under TCG (armv7, still loading its interface), a `cat` and a
 /// `sed` per process and a second `systemctl show` took a look past its limit.
-fn look_script(unit: Option<&str>, app: &GuestApp, full: bool) -> String {
+/// `collector` says the build has a health collector, or may.
+fn look_script(unit: Option<&str>, app: &GuestApp, full: bool, collector: bool) -> String {
     let mut s = match (unit, &app.application) {
         (Some(u), _) => format!("u={}\n", shell_quote(u)),
         (None, Some(a)) => format!(
@@ -2853,7 +2869,7 @@ echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
     }
     s += "grep -E '^(closed|state|owner_pid|trigger_time|hw_ptr)' /proc/asound/card*/pcm*/sub*/status /dev/null 2>/dev/null\n";
     if full {
-        if app.is_engine() {
+        if collector {
             s += &format!(
                 "[ ! -x {c} ] || echo \"snapshot=$({c} snapshot | tr -d '\\n')\"\n",
                 c = identity::COLLECTOR
@@ -2914,7 +2930,7 @@ pub(crate) fn parse_look(text: &str, host_ms: i64) -> Result<GuestLook> {
         pcms,
         cursor: get("cursor").unwrap_or("").to_string(),
         collector: get("snapshot").and_then(|v| serde_json::from_str(v).ok()),
-        wall: parse_wall(text, host_ms),
+        wall: parse_wall(text, host_ms, host_ms),
     })
 }
 
@@ -2961,7 +2977,9 @@ fn look_at(
     full: bool,
     deadline: Instant,
 ) -> Result<GuestLook> {
-    let o = run(r, t, &look_script(unit, app, full), deadline, 4 << 20)?;
+    let build = identity::session_manifest(r);
+    let collector = app.is_engine() || identity::has_preloaded_probe(identity::manifest_of(&build));
+    let o = run(r, t, &look_script(unit, app, full, collector), deadline, 4 << 20)?;
     let host_ms = unix_ms();
     if o.exit_code != 0 {
         return Err(Error::new(
@@ -3384,7 +3402,7 @@ mod tests {
     fn the_unit_probe_quotes_its_newlines() {
         for s in [
             unit_probe_script("engine.service"),
-            look_script(None, &engine_app(), true),
+            look_script(None, &engine_app(), true, true),
         ] {
             for body in s.split("${").skip(1) {
                 let body = &body[..body.find('}').unwrap()];
@@ -3594,7 +3612,7 @@ mod tests {
                     ..engine_app()
                 },
             ] {
-                let s = look_script(None, &app, full);
+                let s = look_script(None, &app, full, app.is_engine());
                 assert!(Command::new("sh").args(["-nc", &s]).status().unwrap().success(), "{s}");
             }
         }

@@ -15,8 +15,9 @@
 #                          the rootfs states. Written as build-info.json, which
 #                          rootfs_steps/write_build_info.sh copies into the guest.
 #   build_info_check       new_instance.sh, after the builder: the guest's copy is
-#                          the job's, byte for byte, and every mod in the rootfs
-#                          has the digest the manifest gives it.
+#                          the job's, byte for byte, and every mod in the rootfs,
+#                          and the health probe's library, has the digest the
+#                          manifest gives it.
 # new_instance.sh then publishes the job's copy beside the instance's rootfs.
 
 _BUILD_INFO_DIR_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,7 +42,9 @@ build_info_ensure_draft() {
     [ ! -s "$(build_info_draft)" ] || return 0
     build_info_begin "$FIRMWARE_IMG" BUILDER="$(basename "$0")" PRODUCT_CODE="${PRODUCT_CODE:-}" \
         ARCH="${SHIM_ARCH:-}" \
-        HEALTH_PROBES="$([ "${HEALTH_PROBES:-}" = effective ] && [ "${MONTERO:-0}" = 1 ] && echo effective)" \
+        HEALTH_PROBES="$([ "${HEALTH_PROBES:-}" = effective ] &&
+            { [ "${MONTERO:-0}" = 1 ] || [ "${HEALTH_PROBE_KIND:-}" = app ]; } && echo effective)" \
+        HEALTH_PROBE_KIND="${HEALTH_PROBE_KIND:-}" \
         MONTERO="${MONTERO:-0}" \
         MONTERO_MODS_DIR="$([ "${MONTERO:-0}" != 1 ] || echo "${MONTERO_MODS_DIR:-/root/montero/mods}")" \
         MONTERO_MODS_ONLY="${MONTERO_MODS_ONLY:-0}" PRELOAD_OWNER="${PRELOAD_OWNER:-qengine}" >&2
@@ -56,12 +59,13 @@ build_info_display() {
     printf '%s\n' "$_bi_stage/qengine-display.js"
 }
 
-# build_info_finalize ROOTFS_IMAGE [STAGE MODS_DEST COLLECTOR]
+# build_info_finalize ROOTFS_IMAGE [STAGE MODS_DEST COLLECTOR [PROBE_LIBRARY]]
 build_info_finalize() {
     _bi_img="$1"
     _bi_stage="${2:-}"
     _bi_dest="${3:-/root/montero/mods}"
     _bi_collector="${4:-0}"
+    _bi_probe="${5:-}"
     build_info_ensure_draft
     # shellcheck source=detect_guest.sh
     . "$_BUILD_INFO_DIR_SELF/detect_guest.sh"
@@ -74,12 +78,12 @@ build_info_finalize() {
     python3 -I "$_BUILD_INFO_DIR_SELF/build_info.py" finalize --draft "$(build_info_draft)" \
         --out "$(build_info_file)" --qt "$GUEST_QT" --release "$ENGINE_RELEASE" \
         ${FIRMWARE_IMG:+--firmware "$FIRMWARE_IMG"} \
-        --collector "$_bi_collector" ${_bi_mods[@]+"${_bi_mods[@]}"}
+        --collector "$_bi_collector" ${_bi_probe:+--probe "$_bi_probe"} ${_bi_mods[@]+"${_bi_mods[@]}"}
     echo "--- build-info.json for build $QENGINE_BUILD_ID: release ${ENGINE_RELEASE:-unknown}, Qt ${GUEST_QT:-none} ---"
 }
 
 # build_info_check ROOTFS_IMAGE DEBUGFS: fails unless the rootfs holds this
-# build's manifest and the mods it lists, as they are listed.
+# build's manifest and the mods and probe library it lists, as they are listed.
 build_info_check() {
     _bi_img="$1"
     _bi_fs="$2"
@@ -102,6 +106,9 @@ if d.get("build_id") != sys.argv[2] or d.get("draft"):
 for m in d["features"].get("mods") or []:
     for f in m["files"]:
         print(f["sha256"], f["path"])
+lib = (d["features"].get("health_probes") or {}).get("library")
+if lib:
+    print(lib["sha256"], lib["path"])
 EOF
     while read -r _bi_sum _bi_path; do
         rm -f "$_bi_guest"

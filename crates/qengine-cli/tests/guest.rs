@@ -1091,6 +1091,18 @@ fn legacy_engine_vnc() {
 
 /// A session of another family, on the same small guest.
 fn family(s: &S, name: &str, device: &str, arch: &str, state: &str) -> (String, PathBuf) {
+    family_with(s, name, device, arch, state, None)
+}
+
+/// The same, of a build with this manifest.
+fn family_with(
+    s: &S,
+    name: &str,
+    device: &str,
+    arch: &str,
+    state: &str,
+    manifest: Option<&Value>,
+) -> (String, PathBuf) {
     let path = s.root.path().join(format!("{name}-state.json"));
     std::fs::write(&path, state).unwrap();
     s.instance(name);
@@ -1103,6 +1115,9 @@ fn family(s: &S, name: &str, device: &str, arch: &str, state: &str) -> (String, 
         .replace("PRODUCT_CODE=JP24", "PRODUCT_CODE=")
         .replace("MONTERO=1", "MONTERO=0");
     std::fs::write(conf, text).unwrap();
+    if let Some(m) = manifest {
+        std::fs::write(s.root.instance_dir(name).join("build-info.json"), m.to_string()).unwrap();
+    }
     let env = s.with(&[("FAKE_GUEST_STATE", path.to_str().unwrap())]);
     let (code, v) = s.q_env(&["start", name, "--audio-backend", "none"], &env);
     assert_eq!(code, 0, "{v}");
@@ -1289,6 +1304,176 @@ fn an_unstable_application_fails() {
     // The wrapper alone, its unit active, is not the application running.
     let (code, v) = s.q(&["wait", &id, "--until", "app-running", "--timeout", "2"]);
     assert_eq!((code, v["error"]["code"].as_str()), (7, Some("wait_timeout")), "{v}");
+}
+
+/// The probe preloaded into MPC Sample, by what its collector and the guest say.
+#[test]
+fn a_preloaded_probe_is_reported() {
+    let s = S::new();
+    let sha = "ab".repeat(32);
+    let manifest = |state: &str| {
+        let on = state == "effective";
+        json!({
+            "schema": "qengine.build-info", "schema_version": 1, "build_id": "b1",
+            "firmware": { "product_code": "AC50", "architecture": "arm64" },
+            "build": { "profile": if on { "ci" } else { "ci-minimal" } },
+            "features": {
+                "montero": { "effective": false }, "mods": [],
+                "health_probes": {
+                    "state": state, "kind": "preload", "reason": if on { Value::Null } else { json!("not here") },
+                    "library": if on { json!({ "path": "/root/qengine-health.so", "sha256": sha }) } else { Value::Null },
+                },
+            },
+        })
+    };
+    let guest = |name: &str, m: &Value, collector: Value, library: Value| {
+        let path = s.root.path().join(format!("{name}-manifest.json"));
+        std::fs::write(&path, m.to_string()).unwrap();
+        json!({
+            "unit": "ac50.service", "procs": ["534 3100 /usr/bin/MPC Sample"], "engine_pid": 534, "engine_start": 3100,
+            "guest_manifest": path, "collector": collector, "library": library,
+        })
+        .to_string()
+    };
+    let m = manifest("effective");
+    let live = json!({ "app": true });
+    let (id, state) = family_with(
+        &s,
+        "probed",
+        "mpc-sample",
+        "arm64",
+        &guest("probed", &m, live.clone(), json!(sha)),
+        Some(&m),
+    );
+    prepare(&s, &id);
+    let health = |id: &str| s.q(&["health", id, "--observe", "2", "--interval-ms", "500"]);
+    let (code, v) = health(&id);
+    assert_eq!(code, 0, "{v}");
+    let ui = observation(&v["result"], "ui_responsiveness");
+    assert_eq!(
+        (&ui["status"], &ui["source"]),
+        (&json!("ok"), &json!("app_probe")),
+        "{ui}"
+    );
+    assert!(ui["detail"]["advanced_by"].as_i64() >= Some(2), "{ui}");
+    assert_eq!(ui["detail"]["application"]["pid"], 534);
+    let init = observation(&v["result"], "initialization");
+    assert_eq!(init["status"], "unsupported");
+    let b = observation(&v["result"], "build_identity");
+    assert_eq!(
+        (&b["status"], &b["detail"]["probe"]["state"]),
+        (&json!("ok"), &json!("match")),
+        "{b}"
+    );
+    assert_eq!(observation(&v["result"], "mods")["status"], "unsupported");
+
+    // The UI held, the collector stopped, and another library than the build's.
+    for (collector, library, name, status) in [
+        (
+            json!({ "app": true, "last_rx_age_ms": 9_000, "seq": 5 }),
+            json!(sha),
+            "ui_responsiveness",
+            "stale",
+        ),
+        (
+            json!({ "stopped": true }),
+            json!(sha),
+            "health_collector",
+            "unavailable",
+        ),
+        (
+            json!({ "stopped": true }),
+            json!(sha),
+            "ui_responsiveness",
+            "unavailable",
+        ),
+        (live.clone(), json!("cd".repeat(32)), "build_identity", "failed"),
+        (live.clone(), Value::Null, "build_identity", "failed"),
+    ] {
+        std::fs::write(&state, guest("probed", &m, collector.clone(), library)).unwrap();
+        let (_, v) = health(&id);
+        let r = if v["status"] == "ok" {
+            &v["result"]
+        } else {
+            &v["error"]["details"]
+        };
+        assert_eq!(observation(r, name)["status"], status, "{collector}: {v}");
+    }
+
+    // A look at the unit that fails, as a slow guest's does, is not an application
+    // that is gone. One that is gone is said to be.
+    for (key, value, reason) in [
+        ("unit_fails", json!(true), "application_not_observed"),
+        ("procs_incomplete", json!(true), "application_not_observed"),
+        ("procs", json!([]), "no_live_application"),
+        ("active", json!(false), "no_live_application"),
+    ] {
+        let mut g: Value = serde_json::from_str(&guest("probed", &m, live.clone(), json!(sha))).unwrap();
+        // MPC is not among those that could be read.
+        if key == "procs_incomplete" {
+            g["procs"] = json!([]);
+        }
+        g[key] = value;
+        std::fs::write(&state, g.to_string()).unwrap();
+        let (_, v) = health(&id);
+        let r = if v["status"] == "ok" {
+            &v["result"]
+        } else {
+            &v["error"]["details"]
+        };
+        let ui = observation(r, "ui_responsiveness");
+        assert_eq!(
+            (&ui["status"], &ui["detail"]["reason"]),
+            (&json!("unavailable"), &json!(reason)),
+            "{v}"
+        );
+        assert_eq!(observation(r, "health_collector")["status"], "ok");
+        // A collection says the same.
+        let out = s.root.path().join(format!("out-{key}"));
+        s.q(&["collect", &id, "--out", out.to_str().unwrap(), "--timeout", "20"]);
+        let said: Value = serde_json::from_slice(&std::fs::read(out.join("identity.json")).unwrap()).unwrap();
+        let ui = &said["guest"]["ui_responsiveness"];
+        assert_eq!(ui["status"], "unavailable", "{key}: {said}");
+        assert_eq!(ui["detail"]["reason"], reason, "{key}: {said}");
+    }
+
+    // One built without it.
+    let m = manifest("not_requested");
+    let bare = guest("bare", &m, Value::Null, Value::Null);
+    let (id, bare_state) = family_with(&s, "bare", "mpc-sample", "arm64", &bare, Some(&m));
+    prepare(&s, &id);
+    let (code, v) = health(&id);
+    assert_eq!(code, 0, "{v}");
+    for name in ["ui_responsiveness", "health_collector", "initialization"] {
+        let o = observation(&v["result"], name);
+        assert_eq!(
+            (&o["status"], &o["detail"]["reason"]),
+            (&json!("unsupported"), &json!("not here"))
+        );
+    }
+    assert_eq!(
+        observation(&v["result"], "build_identity")["detail"]["probe"]["state"],
+        "absent"
+    );
+    // The manifest here says that much, whatever becomes of the look at the guest.
+    let mut g: Value = serde_json::from_str(&bare).unwrap();
+    g["identity_fails"] = json!(true);
+    std::fs::write(&bare_state, g.to_string()).unwrap();
+    let (_, v) = health(&id);
+    let r = if v["status"] == "ok" {
+        &v["result"]
+    } else {
+        &v["error"]["details"]
+    };
+    assert_eq!(observation(r, "build_identity")["status"], "unavailable", "{v}");
+    for name in ["ui_responsiveness", "health_collector", "initialization"] {
+        let o = observation(r, name);
+        assert_eq!(
+            (&o["status"], &o["detail"]["reason"]),
+            (&json!("unsupported"), &json!("not here")),
+            "{name}: {v}"
+        );
+    }
 }
 
 /// Forms that mean Engine are refused on another family, and say what to use.

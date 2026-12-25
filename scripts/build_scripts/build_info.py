@@ -5,6 +5,7 @@
     build_info.py display --draft DRAFT --out display.js
     build_info.py finalize --draft DRAFT --out FINAL [--qt X] [--release Y]
                            [--mods STAGED --mods-dest DIR --mods-root SRC] [--collector 0|1]
+                           [--probe LIBRARY]
 
 begin runs first, in new_instance.sh as soon as the plan is resolved, or in a
 rootfs builder run by hand that finds no draft: the build ID is already
@@ -20,8 +21,8 @@ dirty marker, profile, build date and build ID. Nothing else of the manifest
 goes into a mod, so the mods can be hashed afterwards without a cycle.
 
 finalize runs in the builder once the mods are built and before the rootfs is
-assembled: it hashes the staged .rcc files, which are the ones the builder
-copies in, adds the release and Qt the rootfs states, and writes the manifest
+assembled: it hashes the staged .rcc files and the health probe's library, which
+are the ones the builder copies in, adds the release and Qt the rootfs states, and writes the manifest
 the builder puts in the guest and new_instance.sh publishes beside
 instance.env. Its output is written whole and renamed into place.
 
@@ -44,6 +45,8 @@ SCHEMA_VERSION = 1
 # The mods that are QEngine's own instrumentation, as opposed to mods a user
 # or a profile adds for what they do in Engine.
 QENGINE_MODS = ("qengine-health", "qengine-settings")
+# Where build_mpc_rootfs.sh puts shims/qengine-health.
+PROBE_PATH = "/root/qengine-health.so"
 
 
 def write_json(path, value):
@@ -180,6 +183,15 @@ def begin(a):
         },
         "draft": True,
     }
+    if get("HEALTH_PROBE_KIND") == "app":
+        # A library preloaded into the application, which reports its message loop
+        # alone. Said whether or not this build has it, so one without can be told
+        # from a build made before there was one.
+        hp = draft["features"]["health_probes"]
+        hp["kind"] = "preload"
+        hp["library"] = None
+        if hp["state"] == "effective":
+            hp["what"] = "UI heartbeat"
     write_json(a.out, draft)
 
 
@@ -267,7 +279,10 @@ def finalize(a):
         sys.exit("build_info.py: the build staged mods %s, and the plan installs %s" % (built, installed))
     feats["mods"] = mods
     # A feature the manifest calls effective must have its mod in the build.
+    preloaded = feats["health_probes"].get("kind") == "preload"
     for feature, mod in (("health_probes", "qengine-health"), ("settings_entry", "qengine-settings")):
+        if feature == "health_probes" and preloaded:
+            continue
         if feats[feature]["state"] == "effective" and mod not in built:
             sys.exit("build_info.py: %s is effective and the build staged no %s" % (feature, mod))
     feats["collector"] = {
@@ -278,6 +293,12 @@ def finalize(a):
     if (feats["health_probes"]["state"] == "effective") != (a.collector == "1"):
         sys.exit("build_info.py: the health probes are %s and the collector is %s"
                  % (feats["health_probes"]["state"], "in" if a.collector == "1" else "out"))
+    if preloaded and feats["health_probes"]["state"] == "effective":
+        if not a.probe:
+            sys.exit("build_info.py: the health probe is effective and the build has no library of it")
+        feats["health_probes"]["library"] = {"path": PROBE_PATH, "sha256": sha256_file(a.probe)}
+    elif a.probe:
+        sys.exit("build_info.py: the build has a health probe's library and the plan none")
     d.pop("draft", None)
     write_json(a.out, d)
 
@@ -303,6 +324,7 @@ def main():
     f.add_argument("--mods-dest", default="/root/montero/mods")
     f.add_argument("--mods-root")
     f.add_argument("--collector", default="0")
+    f.add_argument("--probe")
     f.add_argument("--firmware")
     a = p.parse_args()
     {"begin": begin, "display": display, "finalize": finalize}[a.cmd](a)

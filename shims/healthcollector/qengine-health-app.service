@@ -1,0 +1,18 @@
+# QEngine's health collector where the probe is the library preloaded into the
+# application (shims/qengine-health): MPC, Force and MPC Sample. Installed as
+# qengine-health.service by build_mpc_rootfs.sh, which puts in the application's unit
+# and executable. Started before the application so the first samples are heard.
+# MONTERO_SESSION, when the session gives one on the kernel command line, reaches
+# it and the application from the service manager's environment.
+[Unit]
+Description=QEngine health collector
+Before=@UNIT@
+
+[Service]
+RuntimeDirectory=qengine-health
+ExecStart=/root/healthcollector serve --app --unit @UNIT@ --exe "@EXE@"
+Restart=on-failure
+RestartSec=1
+
+[Install]
+WantedBy=multi-user.target

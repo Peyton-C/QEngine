@@ -1,10 +1,11 @@
-/* healthcollector: QEngine's guest-side collector for the MONTERO health probe
- * (shims/montero/mods/qengine-health).
+/* healthcollector: QEngine's guest-side collector for its health probes, MONTERO's
+ * mod in Engine (shims/montero/mods/qengine-health) and the library preloaded into
+ * MPC, Force and MPC Sample (shims/qengine-health).
  *
  *   healthcollector serve [--unit engine.service] [--exe /usr/Engine/Engine]
- *                         [--state /run/qengine-health/health.json]
+ *                         [--state /run/qengine-health/health.json] [--app]
  *   healthcollector snapshot [--state ...]
- *   healthcollector replay
+ *   healthcollector replay [--unit ...] [--exe ...] [--app]
  *
  * serve binds the abstract datagram socket the probe sends to,
  * @montero/<MONTERO_SESSION>/qengine/health, or @montero/qengine/health without
@@ -36,9 +37,22 @@
  * sending: a heartbeat that has gone quiet means nothing on its own. Stopped
  * cleanly, it removes the file.
  *
+ * --app is for the preloaded library, whose message, QEA, has none of Engine's
+ * objects and says which build it is from, when it was sent and how often it cut
+ * a sleep short; without it only Engine's, QEH, is taken, and everything here is
+ * as it was before there was another. When a heartbeat was sent is kept beside
+ * when it was received, both on CLOCK_MONOTONIC: one that waited while this was
+ * stopped, or while its guest was a snapshot, is as old as its sending. For the
+ * same reason the state says when this last came back from a pause of its own. A
+ * second process of the application never displaces a live first, which would
+ * otherwise be the old generation for good.
+ *
  * replay reads datagrams from stdin instead, one a line, with what the kernel
  * and /proc would have said about the sender, and prints the state after the
  * last: "<mono_ms> <cred pid or -> <exe> <in unit 0|1> <start ticks> <payload>".
+ * With --app a tab separates the fields, since MPC Sample's executable has a
+ * space, and before the payload comes whether the process whose generation is
+ * held still lives, 0 or 1.
  * QEngine's fast tests run the same rules through it on the host, which is why
  * everything Linux-only is kept to serve.
  */
@@ -70,10 +84,17 @@
  * already wrong. */
 #define RETIRED 64
 #define MAX_DECKS 64
+/* The collector's loop turns every 500 ms. Longer than this between two turns and
+ * it was stopped, or its guest was. */
+#define PAUSE_NS 1500000000LL
 
 static const char *unit = "engine.service";
 static const char *exe_path = "/usr/Engine/Engine";
 static const char *state_path = "/run/qengine-health/health.json";
+static int app_mode;
+
+/* serve's last turn of its loop. */
+static long long last_turn;
 
 /* Replay's clock, when it is replaying. */
 static long long replay_now = -1;
@@ -157,6 +178,10 @@ struct generation {
     long long first_rx_ns, last_rx_ns;
     unsigned long long accepted, gaps, missed;
     int root, window, visible, planck, decks;
+    /* --app */
+    char build[65];
+    long long last_sent_ns;
+    unsigned long long slices;
 };
 
 static struct {
@@ -168,13 +193,56 @@ static struct {
     unsigned long long received, generations;
     unsigned long long no_credentials, not_engine, outside_unit, identity_mismatch, malformed,
         old_generation, out_of_order;
+    /* --app: datagrams from a second process of the application, and when this
+     * last came back from a pause. */
+    unsigned long long other_process;
+    long long resumed_ns;
     struct generation g;
     /* Earlier probes of the current generation's process, oldest first. */
     char retired[RETIRED][33];
     int n_retired;
 } st;
 
+/* The time, noting a pause since this was last asked: a guest can be stopped
+ * between any two lines of the loop. */
+static long long turn(void) {
+    long long now = mono_ns();
+    if (now - last_turn > PAUSE_NS) st.resumed_ns = now;
+    last_turn = now;
+    return now;
+}
+
+static void print_app_state(FILE *f) {
+    /* The time it says it was written is one a pause before it is known by. */
+    long long now = replay_now >= 0 ? replay_now : turn();
+    fprintf(f,
+            "{\"v\":%d,\"collector\":{\"pid\":%d,\"start_ticks\":%llu,\"boot_id\":\"%s\","
+            "\"channel\":\"@%s\",\"unit\":\"%s\",\"probe\":\"app\",\"started_mono_ns\":%lld,"
+            "\"resumed_mono_ns\":%lld,\"written_mono_ns\":%lld},"
+            "\"received\":%llu,\"generations\":%llu,"
+            "\"rejected\":{\"no_credentials\":%llu,\"not_application\":%llu,\"outside_unit\":%llu,"
+            "\"identity_mismatch\":%llu,\"malformed\":%llu,\"other_process\":%llu,\"old_generation\":%llu,"
+            "\"out_of_order\":%llu},\"generation\":",
+            STATE_VERSION, st.pid, st.start, st.boot_id, st.channel, unit, st.started_ns, st.resumed_ns, now,
+            st.received, st.generations, st.no_credentials, st.not_engine, st.outside_unit, st.identity_mismatch,
+            st.malformed, st.other_process, st.old_generation, st.out_of_order);
+    if (!st.g.active) {
+        fputs("null}\n", f);
+        return;
+    }
+    fprintf(f,
+            "{\"pid\":%d,\"start_ticks\":%llu,\"gen\":\"%s\",\"build\":\"%s\",\"first_seq\":%lld,"
+            "\"last_seq\":%lld,\"first_rx_mono_ns\":%lld,\"last_rx_mono_ns\":%lld,\"last_sent_mono_ns\":%lld,"
+            "\"accepted\":%llu,\"gaps\":%llu,\"missed\":%llu,\"slices\":%llu}}\n",
+            st.g.pid, st.g.start, st.g.gen, st.g.build, st.g.first_seq, st.g.last_seq, st.g.first_rx_ns,
+            st.g.last_rx_ns, st.g.last_sent_ns, st.g.accepted, st.g.gaps, st.g.missed, st.g.slices);
+}
+
 static void print_state(FILE *f) {
+    if (app_mode) {
+        print_app_state(f);
+        return;
+    }
     long long now = mono_ns();
     fprintf(f,
             "{\"v\":%d,\"collector\":{\"pid\":%d,\"start_ticks\":%llu,\"boot_id\":\"%s\","
@@ -220,7 +288,59 @@ struct sample {
     unsigned long long start;
     char gen[33];
     int root, window, visible, planck, decks;
+    char build[65];
+    long long sent_ms, slices;
 };
+
+/* "QEA 1 key=value ...", by the same rules as QEH's below. */
+static int parse_app(char *msg, struct sample *s) {
+    char *save = NULL;
+    char *tok = strtok_r(msg, " \n", &save);
+    if (!tok || strcmp(tok, "QEA") != 0) return 0;
+    tok = strtok_r(NULL, " \n", &save);
+    if (!tok || strcmp(tok, "1") != 0) return 0;
+    unsigned seen = 0;
+    memset(s, 0, sizeof(*s));
+    while ((tok = strtok_r(NULL, " \n", &save)) != NULL) {
+        char *v = strchr(tok, '=');
+        if (!v) return 0;
+        *v++ = '\0';
+        size_t len = strlen(v);
+        if (strcmp(tok, "gen") == 0) {
+            if (len == 0 || len >= sizeof(s->gen) || strspn(v, "0123456789abcdef") != len) return 0;
+            strcpy(s->gen, v);
+            seen |= 1;
+            continue;
+        }
+        if (strcmp(tok, "build") == 0) {
+            /* It goes into the state file's JSON, so nothing that needs escaping. */
+            if (len == 0 || len >= sizeof(s->build) ||
+                strspn(v, "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != len)
+                return 0;
+            strcpy(s->build, v);
+            seen |= 2;
+            continue;
+        }
+        static const char *numeric[] = {"seq", "pid", "start", "sent", "slices", NULL};
+        int i = 0;
+        while (numeric[i] && strcmp(tok, numeric[i]) != 0) i++;
+        if (!numeric[i]) continue;
+        char *end = NULL;
+        errno = 0;
+        long long n = strtoll(v, &end, 10);
+        if (!*v || *end || n < 0 || errno == ERANGE || n > MAX_SEQ) return 0;
+        switch (i) {
+            case 0: s->seq = n; break;
+            case 1: if (n > INT_MAX) return 0; s->pid = (int)n; break;
+            case 2: s->start = (unsigned long long)n; break;
+            case 3: s->sent_ms = n; break;
+            default: s->slices = n; break;
+        }
+        seen |= 4u << i;
+    }
+    /* Sent on this same clock, so never after now. */
+    return seen == 127 && s->seq > 0 && s->sent_ms <= mono_ns() / 1000000LL;
+}
 
 /* "QEH 1 key=value ...". Every key the format has must be there; unknown keys
  * are skipped, so a later probe can add some without a new version. */
@@ -276,6 +396,8 @@ struct sender {
     int is_engine;
     int in_unit;
     unsigned long long start;
+    /* --app: whether the process whose generation is held still lives. */
+    int held_lives;
 };
 
 static void take(char *msg, const struct sender *from) {
@@ -284,12 +406,13 @@ static void take(char *msg, const struct sender *from) {
     if (!from->is_engine) { st.not_engine++; return; }
     if (!from->in_unit) { st.outside_unit++; return; }
     struct sample s;
-    if (!parse(msg, &s)) { st.malformed++; return; }
+    if (!(app_mode ? parse_app : parse)(msg, &s)) { st.malformed++; return; }
     if (s.pid != from->pid || from->start == 0 || s.start != from->start) { st.identity_mismatch++; return; }
 
     long long now = mono_ns();
     struct generation *g = &st.g;
     int same_process = g->active && g->pid == s.pid && g->start == s.start;
+    if (app_mode && g->active && !same_process && from->held_lives) { st.other_process++; return; }
     if (g->active && !same_process && s.start < g->start) { st.old_generation++; return; }
     if (same_process) {
         for (int i = 0; i < st.n_retired; i++)
@@ -327,11 +450,43 @@ static void take(char *msg, const struct sender *from) {
     g->visible = s.visible;
     g->planck = s.planck;
     g->decks = s.decks;
+    strcpy(g->build, s.build);
+    g->last_sent_ns = s.sent_ms * 1000000LL;
+    g->slices = (unsigned long long)s.slices;
 }
 
 #ifdef __linux__
 static volatile sig_atomic_t stopping;
 static void on_signal(int sig) { (void)sig; stopping = 1; }
+
+/* Take one datagram, 0 when there is none. */
+static int receive(int fd) {
+    char buf[2048];
+    char ctl[CMSG_SPACE(sizeof(struct ucred))];
+    struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf) - 1};
+    struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl)};
+    ssize_t n = recvmsg(fd, &m, MSG_DONTWAIT);
+    if (n < 0) return 0;
+    buf[n] = '\0';
+    struct ucred cred = {0};
+    int has = 0;
+    for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
+        if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
+            memcpy(&cred, CMSG_DATA(c), sizeof(cred));
+            has = 1;
+        }
+    }
+    struct sender from = {.has_cred = has && !(m.msg_flags & MSG_TRUNC), .pid = cred.pid};
+    if (from.has_cred) {
+        from.is_engine = exe_is(cred.pid, exe_path);
+        from.in_unit = in_unit(cred.pid);
+        from.start = start_ticks_of(cred.pid);
+        from.held_lives = app_mode && st.g.active && start_ticks_of(st.g.pid) == st.g.start &&
+                          exe_is(st.g.pid, exe_path);
+    }
+    take(buf, &from);
+    return 1;
+}
 
 static int serve(void) {
     const char *session = getenv("MONTERO_SESSION");
@@ -366,35 +521,19 @@ static int serve(void) {
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     fprintf(stderr, "healthcollector: listening on @%s for %s in %s\n", st.channel, exe_path, unit);
+    last_turn = mono_ns();
     write_state();
 
     long long last_write = mono_ns();
     while (!stopping) {
         struct pollfd p = {.fd = fd, .events = POLLIN};
         int r = poll(&p, 1, 500);
+        turn();
         if (r > 0 && (p.revents & POLLIN)) {
-            char buf[2048];
-            char ctl[CMSG_SPACE(sizeof(struct ucred))];
-            struct iovec iov = {.iov_base = buf, .iov_len = sizeof(buf) - 1};
-            struct msghdr m = {.msg_iov = &iov, .msg_iovlen = 1, .msg_control = ctl, .msg_controllen = sizeof(ctl)};
-            ssize_t n = recvmsg(fd, &m, MSG_DONTWAIT);
-            if (n >= 0) {
-                buf[n] = '\0';
-                struct ucred cred = {0};
-                int has = 0;
-                for (struct cmsghdr *c = CMSG_FIRSTHDR(&m); c; c = CMSG_NXTHDR(&m, c)) {
-                    if (c->cmsg_level == SOL_SOCKET && c->cmsg_type == SCM_CREDENTIALS) {
-                        memcpy(&cred, CMSG_DATA(c), sizeof(cred));
-                        has = 1;
-                    }
-                }
-                struct sender from = {.has_cred = has && !(m.msg_flags & MSG_TRUNC), .pid = cred.pid};
-                if (from.has_cred) {
-                    from.is_engine = exe_is(cred.pid, exe_path);
-                    from.in_unit = in_unit(cred.pid);
-                    from.start = start_ticks_of(cred.pid);
-                }
-                take(buf, &from);
+            /* The application's samples say when they were sent, so a state written
+             * with later ones still queued would have it staler than it is. More
+             * than the queue holds is a sender that never stops. */
+            for (int i = 0; receive(fd) && app_mode && i < 1024; i++) {
             }
         }
         long long now = mono_ns();
@@ -413,6 +552,24 @@ static int serve(void) {
 }
 #endif
 
+/* A line of --app's replay: its fields up to the payload, each ended by a tab. */
+static int replay_app_line(char *line, long long *ms, struct sender *from, char **payload) {
+    char *f[6];
+    for (int i = 0; i < 6; i++) {
+        char *tab = strchr(line, '\t');
+        if (!tab) return 0;
+        *tab = '\0';
+        f[i] = line;
+        line = tab + 1;
+    }
+    *ms = atoll(f[0]);
+    *from = (struct sender){.has_cred = strcmp(f[1], "-") != 0, .pid = atoi(f[1]),
+                            .is_engine = strcmp(f[2], exe_path) == 0, .in_unit = atoi(f[3]),
+                            .start = strtoull(f[4], NULL, 10), .held_lives = atoi(f[5])};
+    *payload = line;
+    return 1;
+}
+
 static int replay(void) {
     char line[4096];
     snprintf(st.channel, sizeof(st.channel), "montero/qengine/health");
@@ -420,6 +577,14 @@ static int replay(void) {
     replay_now = 0;
     while (fgets(line, sizeof(line), stdin)) {
         long long ms;
+        if (app_mode) {
+            struct sender from;
+            char *payload;
+            if (!replay_app_line(line, &ms, &from, &payload)) continue;
+            replay_now = ms * 1000000LL;
+            take(payload, &from);
+            continue;
+        }
         char pid[32], exe[4096];
         int unit_ok, off = 0;
         unsigned long long start;
@@ -456,10 +621,12 @@ static int snapshot(void) {
 
 int main(int argc, char **argv) {
     if (argc < 2) {
-        fprintf(stderr, "usage: healthcollector serve|snapshot [--unit U] [--exe PATH] [--state PATH]\n");
+        fprintf(stderr, "usage: healthcollector serve|snapshot [--unit U] [--exe PATH] [--state PATH] [--app]\n");
         return 2;
     }
-    for (int i = 2; i + 1 < argc; i += 2) {
+    for (int i = 2; i < argc; i += 2) {
+        if (strcmp(argv[i], "--app") == 0) { app_mode = 1; i--; continue; }
+        if (i + 1 == argc) break;
         if (strcmp(argv[i], "--unit") == 0) unit = argv[i + 1];
         else if (strcmp(argv[i], "--exe") == 0) exe_path = argv[i + 1];
         else if (strcmp(argv[i], "--state") == 0) state_path = argv[i + 1];

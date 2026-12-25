@@ -14,7 +14,7 @@
 # application to read imports from, so every libc entry point counts as one the
 # application might use. There is no sound card or sequencer, and the IRQs are
 # the runner's, so only the probes that depend on none of that run: loader,
-# identity, devmem, devicetree, efuse, battery, tee and quit. And a distribution's
+# identity, devmem, devicetree, efuse, battery, tee, quit and heartbeat. And a distribution's
 # glibc is only close to the firmware's, 2.24 for SC5000's 2.22 to 2.25. A
 # shim that passes here can still be refused by a real guest, which is what
 # check.sh against instances is for.
@@ -39,9 +39,9 @@ modern-arm64|linux/arm64|ubuntu:24.04|engine|rk3588|JP24|arm64-rk3588|dtshim drm
 modern-armv7|linux/arm/v7|ubuntu:24.04|engine|rk3288|JC11|armhf-rk3288|dtshim drmatomic alsashim quitshim
 classic-armv7|linux/arm/v7|debian:bookworm|engine|rk3288|JP11|armhf-rk3288|dtshim drmatomic alsashim quitshim
 legacy-armv7|linux/arm/v7|debian/eol:stretch|engine|rk3288|JP07|guest|dtshim alsashim
-mpc-armv7|linux/arm/v7|debian:bookworm|mpc|rk3288|ACV5|armhf-rk3288|dtshim mpcsurface alsashim
-mpc-arm64|linux/arm64|ubuntu:24.04|mpc|rk3588|ACVA3|arm64-rk3588|dtshim mpcsurface alsashim
-sample-arm64|linux/arm64|ubuntu:24.04|mpc-sample|rk3566|AC50|arm64-rk3566|dtshim mpcsurface alsashim
+mpc-armv7|linux/arm/v7|debian:bookworm|mpc|rk3288|ACV5|armhf-rk3288|dtshim mpcsurface alsashim qengine-health
+mpc-arm64|linux/arm64|ubuntu:24.04|mpc|rk3588|ACVA3|arm64-rk3588|dtshim mpcsurface alsashim qengine-health
+sample-arm64|linux/arm64|ubuntu:24.04|mpc-sample|rk3566|AC50|arm64-rk3566|dtshim mpcsurface alsashim qengine-health
 vx5-arm64|linux/arm64|ubuntu:24.04|headrush|rk3566|HV03|arm64-rk3566|dtshim alsashim
 mpc2-armv7|linux/arm/v7|debian/eol:buster|mpc|rk3288|ACV5|guest|dtshim mpcsurface alsashim"
 
@@ -81,6 +81,7 @@ for name in "$@"; do
     if [ "$device" != engine ]; then
         probes=loader,identity,devmem; fixtures_soc=
         [ "$soc" != rk3566 ] || probes=$probes,devicetree
+        case "$preload" in *qengine-health*) probes=$probes,heartbeat ;; esac
     fi
     echo "--- $name ---" >&2
     docker pull -q --platform "$platform" "$image" >/dev/null

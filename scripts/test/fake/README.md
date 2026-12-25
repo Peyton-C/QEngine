@@ -32,7 +32,7 @@ With `-g` it runs in a guest brought up with `boot.sh` and `sshd.sh`, where the 
 Armv7 rootfs images run in a chroot on a 64-bit Pi 4 or Pi 5, and armv7 guests need a Pi 4 for KVM.
 
 ## Working-tree shims
-`-s` runs `build_shims.sh`, which compiles the shims as the rootfs builders do and puts each one the unit preloads under `/run` in the guest, with `LD_PRELOAD` pointing there. Firmware older than glibc 2.34 gets shims linked against its own libc, which `check.sh` copies out of the instance first. `qmlrotate`, MONTERO, `maliwindow` and `qt55vnc` stay as installed.
+`-s` runs `build_shims.sh`, which compiles the shims as the rootfs builders do and puts each one the unit preloads under `/run` in the guest, with `LD_PRELOAD` pointing there. Firmware older than glibc 2.34 gets shims linked against its own libc, which `check.sh` copies out of the instance first. `qmlrotate`, MONTERO, `maliwindow` and `qt55vnc` stay as installed. `qengine-health` is built for the fake, since it sends only from the executable it was built for; an installed one is checked for passing its calls on.
 
 `build_shims.sh` holds copies of the builders' compiler lines. Change a builder's and change it there.
 
@@ -51,8 +51,9 @@ Armv7 rootfs images run in a chroot on a 64-bit Pi 4 or Pi 5, and armv7 guests n
 | `alsa` | Accepts the card by name, opens `hw:N`, sets a 256-frame ring of 128-frame periods at 44100 Hz and plays a second of tone | `alsashim` |
 | `midi` | Finds the surface, requires a card number, sends a Device Inquiry and takes a note | `alsashim`, `midisurface` |
 | `quit` | Gets `QCoreApplication::quit` on SIGTERM, and a splash client | `quitshim` |
+| `heartbeat` | As MPC, waits on its message queue for its whole time, then stays away from it | `qengine-health` |
 
-`loader`, `identity` and `devmem` run for every application, `devicetree` also for the RK3566 ones, MPC Sample and HeadRush VX5, and `drumcontent` for every RK3288 one. The rest run for Engine. `surface` prints, as comments, which of each shim's exports the real application imports.
+`loader`, `identity` and `devmem` run for every application, `devicetree` also for the RK3566 ones, MPC Sample and HeadRush VX5, `drumcontent` for every RK3288 one, and `heartbeat` for MPC and MPC Sample. The rest run for Engine. `surface` prints, as comments, which of each shim's exports the real application imports.
 
 `drmatomic`, `cursorshim`, `qmlrotate`, MONTERO and the touch bridges are checked by `loader` only.
 

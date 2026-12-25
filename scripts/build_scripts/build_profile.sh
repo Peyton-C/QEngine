@@ -20,7 +20,15 @@
 # them. Both need MONTERO, so turning it off turns them off. The probe goes
 # wherever MONTERO can; the entry only into a release in SETTINGS_RELEASES,
 # since it finds its place in Engine's own Settings pages at run time and
-# those differ between releases. Each is reported as effective, disabled (the
+# those differ between releases.
+#
+# MPC, Force and MPC Sample take no MONTERO. Their probe is a library preloaded
+# into the application itself (shims/qengine-health, the families marked app in
+# registry/probes.txt), which desktop and ci include and the others do not. So a
+# ci build of theirs is instrumented without MONTERO, and turning MONTERO off
+# changes nothing; --mods, which are MONTERO's, are refused.
+#
+# Each is reported as effective, disabled (the
 # profile wants it and MONTERO is overridden off), unsupported (the target
 # cannot take it) or not_requested, with the reason.
 #
@@ -53,6 +61,9 @@
 #   ENGINE_BUILDER      1 when the builder is one of the two Engine builders
 #   ENGINE_RELEASE      the target's release, from detect_guest, for the
 #                       Settings entry
+#   HEALTH_PROBE_KIND   the family's probe: app, or montero, the default
+#   APP_PROBE_UNAVAILABLE  why the app probe cannot go into this rootfs, from
+#                       detect_app_probe; empty when it can
 
 BUILD_PROFILES="minimal desktop ci ci-minimal"
 # Build-owned: written by the builder, never by Engine or a user, and outside
@@ -205,8 +216,11 @@ resolve_build_profile() {
                 _plan_fail ci_minimal_instrumented "ci-minimal is the uninstrumented reference and builds without MONTERO, but MONTERO_OVERRIDE is on (from $MONTERO_OVERRIDE_SOURCE). Pass --montero-auto or --no-montero." || return 1
             fi ;;
         ci)
-            if [ "$MONTERO_OVERRIDE" = off ]; then
+            if [ "$MONTERO_OVERRIDE" = off ] && [ "${HEALTH_PROBE_KIND:-montero}" != app ]; then
                 _plan_fail ci_needs_montero "a ci build is instrumented through MONTERO, but MONTERO_OVERRIDE is off (from $MONTERO_OVERRIDE_SOURCE). Pass --montero-auto, or build ci-minimal." || return 1
+            fi
+            if [ -n "$CI_MODS" ] && [ "${HEALTH_PROBE_KIND:-montero}" = app ]; then
+                _plan_fail mods_unsupported "--mods asks for $CI_MODS, and mods need MONTERO, which loads into Engine alone. This firmware's ci build has QEngine's health probe without it; leave --mods out, or pass it empty to drop the recorded ones." || return 1
             fi ;;
     esac
     return 0
@@ -230,9 +244,9 @@ finish_build_plan() {
             MONTERO=1
         elif [ "$MONTERO_OVERRIDE" = on ]; then
             _plan_fail montero_unsupported "MONTERO was asked for (override on, from $MONTERO_OVERRIDE_SOURCE), but $MONTERO_UNAVAILABLE_REASON." || return 1
-        elif [ "$BUILD_PROFILE" = ci ]; then
+        elif [ "$BUILD_PROFILE" = ci ] && [ "${HEALTH_PROBE_KIND:-montero}" != app ]; then
             _plan_fail instrumentation_unavailable "a ci build needs MONTERO for its instrumentation, but $MONTERO_UNAVAILABLE_REASON. Build ci-minimal for this target." || return 1
-        else
+        elif [ "$BUILD_PROFILE" != ci ]; then
             _plan_warn "MONTERO is left out: $MONTERO_UNAVAILABLE_REASON."
         fi
     fi
@@ -248,7 +262,18 @@ finish_build_plan() {
         desktop|ci)
             _feature_state
             HEALTH_PROBES="$_fs_state"
-            HEALTH_PROBES_REASON="$_fs_reason" ;;
+            HEALTH_PROBES_REASON="$_fs_reason"
+            if [ "${HEALTH_PROBE_KIND:-montero}" = app ]; then
+                HEALTH_PROBES=effective
+                HEALTH_PROBES_REASON=""
+                if [ -n "${APP_PROBE_UNAVAILABLE:-}" ]; then
+                    [ "$BUILD_PROFILE" != ci ] ||
+                        _plan_fail instrumentation_unavailable "a ci build needs QEngine's health probe, and $APP_PROBE_UNAVAILABLE. Build ci-minimal for this target." || return 1
+                    HEALTH_PROBES=unsupported
+                    HEALTH_PROBES_REASON="$APP_PROBE_UNAVAILABLE"
+                    _plan_warn "The health probe is left out: $APP_PROBE_UNAVAILABLE."
+                fi
+            fi ;;
         ci-minimal)
             HEALTH_PROBES_REASON="ci-minimal is the uninstrumented reference" ;;
         minimal)

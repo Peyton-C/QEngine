@@ -282,6 +282,9 @@ pub struct Restore {
     pub manifest: Value,
     /// Guest uptime when it resumed. History at or before it is the origin's.
     pub resume_uptime_ns: Option<u64>,
+    /// The latest that can have been, None for a restore from before it was kept.
+    #[serde(default)]
+    pub resume_uptime_max_ns: Option<u64>,
     /// Where the journal sent to the host starts.
     pub journal_cursor: Option<String>,
     /// When the application first passed the restore checks.

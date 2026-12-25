@@ -80,15 +80,15 @@ Inspect reports under `snapshot_support` whether that launch can be snapshotted;
 Inspect runs QEMU's help queries to learn whether it serves virgl and which sound devices it has, as the launcher does. It does not run a QEMU binary that `instance.env` itself chooses through `QEMU_BIN` or `BUILD_DIR`; those answers are reported as unprobed, while `start`, which is about to run that binary, asks it, and so does `snapshot inspect`. `--no-host-probe` skips the queries altogether.
 
 ### Instrumentation
-`inspect NAME --require-uninstrumented` fails unless it can show that nothing of MONTERO's reaches Engine. It checks the instance as it is now, not only as it was built, and adds the checks to the result as `uninstrumented`.
+`inspect NAME --require-uninstrumented` fails unless it can show that nothing of MONTERO's or of QEngine's health probes reaches the application. It checks the instance as it is now, not only as it was built, and adds the checks to the result as `uninstrumented`.
 
 | Check | Looks at |
 | --- | --- |
 | `manifest` | `build-info.json` and `instance.env`: built without MONTERO, mods, health probes and the health collector |
 | `kernel_arguments` | No `systemd.setenv` |
-| `preload_owner` | QEngine sets Engine's preload, not the firmware's own launcher |
-| `rootfs_files`, `data_files` | MONTERO's library, mods, the health collector and `/etc/ld.so.preload`, on the rootfs, in the changes to `/etc` kept on the data disk, and in `/data/mods` |
-| `rootfs_units`, `data_units` | Units, drop-ins and the environment files they read: anything that names MONTERO, and any preloaded library that is not one of QEngine's shims. `preloaded` lists what is preloaded |
+| `preload_owner` | QEngine sets the application's preload, not the firmware's own launcher |
+| `rootfs_files`, `data_files` | MONTERO's library, mods, MPC's preloaded health probe, the health collector and `/etc/ld.so.preload`, on the rootfs, in the changes to `/etc` kept on the data disk, and in `/data/mods` |
+| `rootfs_units`, `data_units` | Units, drop-ins and the environment files they read: anything that names MONTERO or a health probe, and any preloaded library that is not one of QEngine's shims. `preloaded` lists what is preloaded |
 
 Each check is `clean`, `found` or `unknown`. If anything is found the command fails with `instance_instrumented`, and if anything is unknown with `instrumentation_unknown`, both with `verdict` and `checks` in the details. An instance built before `build-info.json` is unknown, and so is one that a session is writing, or whose filesystem needs its journal replayed: boot the guest and power it off.
 
@@ -455,10 +455,11 @@ The record, `build.log` and `supervisor.log` stay in `build/builds/ID` beside th
 | Refused plan | Status | Code |
 | --- | --- | --- |
 | MONTERO asked for on a target without Qt 6 or a stated release | `unsupported` | `montero_unsupported` |
-| `ci` where MONTERO cannot go in | `unsupported` | `instrumentation_unavailable` |
+| `ci` where neither MONTERO nor MPC's health probe can go in | `unsupported` | `instrumentation_unavailable` |
 | `ci-minimal` with MONTERO's override on | `invalid_request` | `ci_minimal_instrumented` |
-| `ci` with MONTERO's override off | `invalid_request` | `ci_needs_montero` |
+| Engine's `ci` with MONTERO's override off | `invalid_request` | `ci_needs_montero` |
 | `--mods` without `ci`, or a mod that does not exist | `invalid_request` | `mods_need_ci`, `unknown_mod` |
+| `--mods` for MPC, Force or MPC Sample, which MONTERO does not load into | `unsupported` | `mods_unsupported` |
 | `ci` asking for `qengine-settings` on a release it is not fitted to | `unsupported` | `settings_unsupported` |
 | An overlay with something it may not replace | `invalid_request` | `overlay_refused` |
 | `--preload-owner launcher` for a firmware without Engine | `unsupported` | `preload_owner_unsupported` |
@@ -550,17 +551,17 @@ A family with nothing recorded fails `--require-stable-app` and `app-running` wi
 | `engine_process` | systemd and the unit's cgroup | The same on Engine; unsupported elsewhere |
 | `restored_app` | The snapshot's baseline | After a restore, whether the application is the same process, with no restart, no thread lost and its audio streams still open and moving. A guest found in another boot than the snapshot's fails it. A stream that restarts or stalls for one sample is reported and does not fail it; one that does not move between any two looks in the later half of the window does. `unavailable` without a baseline |
 | `quit_history` | Journal | The application's exits logged in this boot, after a restore those since it. `unavailable` with `journal_incomplete` when the journal could not be read to its end |
-| `build_identity` | The guest's manifest | `ok` when it is the instance's; `failed` for another build's (`stale_build_id`), the same build ID with other contents (`mismatch`) or none in the guest |
+| `build_identity` | The guest's manifest | `ok` when it is the instance's; `failed` for another build's (`stale_build_id`), the same build ID with other contents (`mismatch`) or none in the guest. On MPC, Force and MPC Sample also `failed` for a preloaded health probe that is not the build's, by digest or by the ID it sends |
 | `mods` | MONTERO's log | `ok` when every mod the manifest lists was registered by the live Engine with its digest, or a build without MONTERO shows none in Engine's mappings; `failed` for another digest, a failed or unlisted registration; `unavailable` when it cannot be checked |
 | `health_collector` | The collector | Whether it runs and keeps writing, and after a restore listens on the snapshot's channel |
-| `ui_responsiveness` | The probe's heartbeat | `ok` while the live Engine's QML timer keeps sending and the sequence advances across the window |
-| `initialization` | The probe | `ok` when Engine's main view, its window, shown, and its deck properties are up |
+| `ui_responsiveness` | The probe's heartbeat | `ok` while the live application's UI thread keeps sending: on Engine a QML timer, whose sequence has to advance across the window, on MPC, Force and MPC Sample the message loop each time it returns to its queue |
+| `initialization` | The probe | `ok` when Engine's main view, its window, shown, and its deck properties are up. `unsupported` elsewhere |
 | `visible_ui` | Screenshot | Not observed here; take one and classify it |
 | `deck_activity`, `audio_output` | None yet | Unsupported |
 
-`mods` and the probe's observations are `unsupported` on any family but Engine. The probe's are too in a build without it, ci-minimal and every build before manifests among them, and `disabled` where the profile wanted it and MONTERO was turned off. `awaiting_first_sample` means the collector runs and has nothing from the live Engine yet: samples from an Engine that has since restarted are discarded, never reported for the new one. `stale` means the last sample is older than `--stale-after`, three seconds by default and at least one, or the sequence did not advance. A collector that has stopped or stopped writing leaves both `unavailable` with that reason, since a heartbeat gone quiet cannot tell a stalled UI from a stopped collector. Every age comes from the collector's clock in the guest; the host's clock is never compared with it. Reports carry counts and flags, never track names, paths or library contents.
+`mods` is `unsupported` on any family but Engine. The probe's observations are `unsupported` on HeadRush and the Alesis drum modules, and in a build without a probe, ci-minimal and every build before manifests among them, and `disabled` where the profile wanted Engine's and MONTERO was turned off. `awaiting_first_sample` means the collector runs and has nothing from the live application yet: samples from a process that has since restarted are discarded, never reported for the new one. MPC sends its first once its UI thread is up, some 12 seconds after it starts on a fast host and over a minute in an armv7 guest under TCG, and `process_age_ms` says how long it has had. A collector that started after MPC, by `collector_age_ms`, has not seen what MPC sent before, so an MPC that hung earlier stays at `awaiting_first_sample`. `stale` means the last sample is older than `--stale-after`, three seconds by default and at least one, or on Engine that the sequence did not advance. MPC can keep its UI thread that long while it starts, loads or makes a project, or first draws a plugin's screen, so for one moment of `stale` ask again before calling it stalled. `shortened_sleeps` is how often nothing woke MPC's UI thread for half a second. It stays at or near 0, and one that keeps rising means MPC's timers have stopped, although the thread still answers and reads `ok`. After a restore the counts of a process from the snapshot are null, since they are the origin's too. A collector that has stopped or stopped writing leaves both `unavailable` with that reason, since a heartbeat gone quiet cannot tell a stalled UI from a stopped collector. `probe_not_loaded` is an MPC running without the library its build has. `application_not_observed` means the look at MPC's processes failed, as it can on a very busy host, and says nothing about MPC. Every age comes from the collector's clock in the guest; the host's clock is never compared with it. Reports carry counts and flags, never track names, paths or library contents.
 
-`--require NAME`, repeatable, fails the request with `requirement_unmet` unless that observation is `ok`. Nothing required, a stable application included, is accepted from a guest whose manifest is not the session's build. Each observation carries its age. A stable process proves neither a responsive UI nor playback, and a responsive timer proves neither initialization nor playback.
+`--require NAME`, repeatable, fails the request with `requirement_unmet` unless that observation is `ok`. Nothing required, a stable application included, is accepted from a guest whose manifest is not the session's build. Each observation carries its age. A stable process proves neither a responsive UI nor playback, and a responsive UI thread proves neither initialization, what is on the screen, nor playback.
 
 ## Screenshots and diagnostics
 `screenshot` reads Legacy Engine's own VNC server where the instance has one, the frame from QEMU's VNC server under `egl-vnc`, and QMP `screendump` otherwise; `--method` picks one. It asks Legacy Engine's server for 32-bit pixels and takes its cursor, since on Qt 5.9 and 5.12 that server crashes Engine for a client that keeps its announced pixel format or leaves without the cursor. QEMU VNC shows only head 0, so take another head of a multi-head GPU with `--method qmp --head N`; a head the GPU lacks is refused, since QEMU 10.0 aborts on one. The result includes simple measures, the non-black fraction and the number of distinct colours sampled, for telling Engine's screen from a console.

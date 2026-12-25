@@ -15,6 +15,12 @@
 //!   mods and digests the manifest lists, and which of them initialized;
 //! - the probe's observations, on the collector's clock alone, told apart from
 //!   a collector that stopped.
+//!
+//! Engine's probe is a MONTERO mod. That of MPC, Force and MPC Sample is a library
+//! preloaded into the application (shims/qengine-health), whose file and live
+//! mapping are checked in place of registrations. Whether a build has it is in its
+//! manifest, never in its family: one from before there was such a probe says
+//! nothing of it, and is asked nothing more.
 
 use crate::envelope::QENGINE_VERSION;
 use crate::error::Result;
@@ -82,7 +88,7 @@ pub fn summary(m: &Value) -> Value {
     let f = &m["firmware"];
     let b = &m["build"];
     let feat = &m["features"];
-    json!({
+    let mut v = json!({
         "build_id": m["build_id"],
         "product_code": f["product_code"],
         "architecture": f["architecture"],
@@ -97,7 +103,12 @@ pub fn summary(m: &Value) -> Value {
         "mods": feat["mods"].as_array().map(|a| a.iter().map(|m| m["id"].clone()).collect::<Vec<_>>()),
         "health_probes": feat["health_probes"]["state"],
         "settings_entry": feat["settings_entry"]["state"],
-    })
+    });
+    let library = &feat["health_probes"]["library"];
+    if !library.is_null() {
+        v["health_probe_library"] = library.clone();
+    }
+    v
 }
 
 /// The instance's manifest, as inspect reports it: present, unknown for an
@@ -180,6 +191,49 @@ pub struct GuestIdentity {
     /// The given application PID's start time and executable as this probe found
     /// them, None when no PID was given or it has gone.
     pub engine_check: Option<(u64, String)>,
+    /// The preloaded probe's library as the guest has it, None when not asked.
+    pub library: Option<GuestLibrary>,
+}
+
+/// shims/qengine-health in the guest.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct GuestLibrary {
+    pub present: bool,
+    /// None when it could not be read, or the guest has no sha256sum.
+    pub sha256: Option<String>,
+    /// The application process asked about.
+    pub pid: Option<i32>,
+    /// Its mappings in that process, None when unknown.
+    pub maps: Option<u32>,
+}
+
+/// Where build_mpc_rootfs.sh puts the preloaded probe.
+pub const LIBRARY: &str = "/root/qengine-health.so";
+
+/// Whether the build is of a family whose probe is preloaded, with or without it,
+/// and from after there was one.
+pub fn preloads_probe(manifest: Option<&Value>) -> bool {
+    manifest.is_some_and(|m| m["features"]["health_probes"]["kind"] == "preload")
+}
+
+/// Whether the build has a collector for health to ask twice.
+pub fn has_preloaded_probe(manifest: Option<&Value>) -> bool {
+    preloads_probe(manifest) && manifest.is_some_and(|m| m["features"]["health_probes"]["state"] == "effective")
+}
+
+/// What initialization is for a build whose probe is preloaded.
+pub fn preloaded_initialization(manifest: Option<&Value>, app: &str) -> (&'static str, Value) {
+    let hp = manifest.map(|m| &m["features"]["health_probes"]);
+    match hp {
+        Some(hp) if hp["state"] == "disabled" => ("disabled", json!({ "reason": hp["reason"] })),
+        Some(hp) if hp["state"] != "effective" && hp["reason"].is_string() => {
+            ("unsupported", json!({ "reason": hp["reason"] }))
+        }
+        _ => (
+            "unsupported",
+            json!({ "reason": format!("the probe reports {app}'s message loop alone") }),
+        ),
+    }
 }
 
 impl GuestIdentity {
@@ -200,7 +254,7 @@ impl GuestIdentity {
 /// tools Engine OS ships. The manifest is JSON text and goes as it is, between
 /// two marker lines: BusyBox's od on 5.3.0 has neither -A nor -t, so a hex
 /// dump would need a tool not every release has.
-pub fn guest_script(engine_pid: Option<i32>) -> String {
+pub fn guest_script(engine_pid: Option<i32>, library: bool) -> String {
     let mut s = format!(
         "m={}\nc={}\nu={}\n",
         guest::shell_quote(GUEST_MANIFEST),
@@ -222,6 +276,19 @@ if [ -x "$c" ]; then
   echo "collector_unit=$(systemctl show "$u" -p ActiveState -p SubState -p MainPID -p NRestarts | tr '\n' ' ')"
 else echo collector=absent; fi
 "#;
+    // Before engine_check, so a process that was ending while its mappings were read,
+    // and had none left, is not one that is still there.
+    if library {
+        s += &format!(
+            "p={}\nif [ -e \"$p\" ]; then echo \"library=$(sha256sum \"$p\" 2>/dev/null | cut -d' ' -f1)\"; else echo library=missing; fi\n",
+            guest::shell_quote(LIBRARY)
+        );
+        if let Some(pid) = engine_pid {
+            s += &format!(
+                "if [ -r /proc/{pid}/maps ]; then echo \"maps_library=$(grep -c -e \" $p\\$\" -e \" $p (deleted)\\$\" /proc/{pid}/maps)\"; fi\n"
+            );
+        }
+    }
     if let Some(pid) = engine_pid {
         s += &format!(
             "if [ -r /proc/{pid}/maps ]; then echo \"maps_montero=$(grep -c '/montero\\.so' /proc/{pid}/maps)\"; fi\n\
@@ -243,6 +310,7 @@ pub fn parse_guest(text: &str) -> GuestIdentity {
         snapshot: None,
         collector_unit: None,
         engine_check: None,
+        library: None,
     };
     let mut lines = Vec::new();
     let mut log_seen = false;
@@ -279,6 +347,12 @@ pub fn parse_guest(text: &str) -> GuestIdentity {
                 }
                 g.collector_unit = Some(Value::Object(o));
             }
+            "library" => {
+                let l = g.library.get_or_insert_default();
+                l.present = v != "missing";
+                l.sha256 = Some(v.trim().to_string()).filter(|h| h.len() == 64);
+            }
+            "maps_library" => g.library.get_or_insert_default().maps = v.trim().parse().ok(),
             "maps_montero" => g.maps_montero = v.trim().parse().ok(),
             "engine_check" => {
                 if let Some((s, e)) = v.split_once(' ')
@@ -298,7 +372,8 @@ pub fn parse_guest(text: &str) -> GuestIdentity {
 
 /// Read the guest's side of identity over guest access.
 pub fn probe(r: &Record, t: &SshTarget, engine_pid: Option<i32>, deadline: Instant) -> Result<GuestIdentity> {
-    let out = guest::run(r, t, &guest_script(engine_pid), deadline, 4 << 20)?;
+    let library = preloads_probe(manifest_of(&session_manifest(r)));
+    let out = guest::run(r, t, &guest_script(engine_pid, library), deadline, 4 << 20)?;
     if out.exit_code != 0 {
         return Err(crate::Error::new(
             crate::Status::GuestFailure,
@@ -306,7 +381,11 @@ pub fn probe(r: &Record, t: &SshTarget, engine_pid: Option<i32>, deadline: Insta
             format!("the identity probe exited {}: {}", out.exit_code, out.stderr.trim()),
         ));
     }
-    Ok(parse_guest(&out.stdout))
+    let mut g = parse_guest(&out.stdout);
+    if let Some(l) = &mut g.library {
+        l.pid = engine_pid;
+    }
+    Ok(g)
 }
 
 // ---- the guest's manifest --------------------------------------------------
@@ -419,6 +498,56 @@ pub fn manifest_check(instance: &Value, guest: &GuestFile, session_build_id: Opt
         }
     }
     v
+}
+
+/// The guest's copy of the preloaded probe against the manifest, for a build that
+/// can have one. The check's status becomes mismatch where the guest's library is
+/// not the build's, there when it should not be, gone when it should be, or where
+/// the live application runs one from another build.
+pub fn check_library(check: &mut Value, manifest: Option<&Value>, guest: &GuestIdentity) {
+    let (true, Some(m), Some(l)) = (preloads_probe(manifest), manifest, &guest.library) else {
+        return;
+    };
+    let want = m["features"]["health_probes"]["library"]["sha256"].as_str();
+    let running = guest.snapshot.as_ref().map(|s| &s["state"]["generation"]);
+    let running = running
+        .filter(|g| {
+            let live = guest.engine_check.as_ref();
+            live.is_some_and(|(start, _)| g["start_ticks"].as_u64() == Some(*start))
+                && l.pid.is_some_and(|p| g["pid"].as_i64() == Some(p.into()))
+        })
+        .and_then(|g| g["build"].as_str());
+    let (state, why) = match (want, l.present, l.sha256.as_deref()) {
+        (None, false, _) => ("absent", None),
+        (None, true, _) => (
+            "unexpected",
+            Some("the guest has a health probe, and the build has none"),
+        ),
+        (Some(_), false, _) => ("missing", Some("the build has a health probe and the guest does not")),
+        (Some(_), true, None) => ("unreadable", None),
+        (Some(w), true, Some(h)) if w != h => ("digest_mismatch", Some("the guest's health probe is not the build's")),
+        (Some(_), true, Some(_)) => match running {
+            Some(b) if m["build_id"] != b => (
+                "running_another",
+                Some("the live application runs another build's health probe"),
+            ),
+            _ => ("match", None),
+        },
+    };
+    check["probe"] = json!({
+        "path": LIBRARY,
+        "state": state,
+        "expected_sha256": want,
+        "sha256": l.sha256,
+        "mapped": l.maps.map(|n| n > 0),
+        "running_build_id": running,
+    });
+    if let Some(why) = why
+        && !manifest_bad(check)
+    {
+        check["status"] = json!("mismatch");
+        check["detail"] = json!(why);
+    }
 }
 
 /// Whether a manifest check means the guest is not the build it should be.
@@ -697,6 +826,70 @@ impl ProbeReport {
             initialization: no(),
         }
     }
+
+    /// Where no look showed which processes the unit has, as when a slow guest runs out
+    /// of time, nobody knows whether the application lives. A preloaded probe's report
+    /// says that and not that it is gone. Engine's says no live Engine, as it always has.
+    pub fn seen_by(mut self, look: Option<&guest::UnitProbe>, app: &guest::GuestApp) -> ProbeReport {
+        // A unit that is not running has no cgroup, and so no list of processes to read.
+        let unseen =
+            |l: &guest::UnitProbe| !l.procs_complete && (l.cgroup_procs.is_some() || l.active_state == "active");
+        let ui = &mut self.ui_responsiveness;
+        if look.is_none_or(unseen) && ui.1["reason"] == "no_live_application" {
+            let name = app.application.as_ref().map(|a| a.name()).unwrap_or_default();
+            ui.1 = json!({
+                "reason": "application_not_observed",
+                "message": format!("the look at {name} failed, so no heartbeat can be matched to it"),
+            });
+        }
+        self
+    }
+}
+
+/// Which probe a report is of.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Probe<'a> {
+    /// MONTERO's mod in Engine.
+    Montero,
+    /// The library preloaded into the application of this name.
+    Preloaded(&'a str),
+}
+
+impl Probe<'_> {
+    fn app(&self) -> &str {
+        match self {
+            Probe::Montero => "Engine",
+            Probe::Preloaded(name) => name,
+        }
+    }
+
+    /// What the details call the live process.
+    fn key(&self) -> &'static str {
+        match self {
+            Probe::Montero => "engine",
+            Probe::Preloaded(_) => "application",
+        }
+    }
+}
+
+/// What a family's probe says, whichever it has: MONTERO's on Engine, the preloaded
+/// one where the build can have it, and else that MONTERO loads into Engine alone.
+pub fn probe_report(
+    app: &guest::GuestApp,
+    manifest: Option<&Value>,
+    guest: &GuestIdentity,
+    live: Option<&GuestProc>,
+    earlier: Option<&GuestIdentity>,
+    stale_after: Duration,
+    resumed: Option<&Resumed>,
+) -> ProbeReport {
+    let name = app.application.as_ref().map(|a| a.name());
+    let probe = match &name {
+        _ if app.is_engine() => Probe::Montero,
+        Some(n) if preloads_probe(manifest) => Probe::Preloaded(n),
+        _ => return ProbeReport::not_engine(&app.family),
+    };
+    evaluate_probe(probe, manifest, guest, live, earlier, stale_after, resumed)
 }
 
 fn ns(v: &Value) -> Option<i128> {
@@ -708,6 +901,9 @@ fn ns(v: &Value) -> Option<i128> {
 pub struct Resumed {
     /// Guest uptime when it resumed, the clock the collector keeps.
     pub uptime_ns: u64,
+    /// The latest it can have been. `uptime_ns` is early by however long the
+    /// guest's answer took to come back.
+    pub latest_ns: u64,
     /// The last sample before the snapshot, and the generation it was of.
     pub seq: Option<i64>,
     pub generation: Value,
@@ -723,18 +919,36 @@ impl Resumed {
             .as_ref()
             .and_then(|b| b.collector.clone())
             .unwrap_or_default();
+        let uptime_ns = guest::resumed_at_uptime(r).unwrap_or(0);
         Some(Resumed {
-            uptime_ns: guest::resumed_at_uptime(r).unwrap_or(0),
+            uptime_ns,
+            latest_ns: v.resume_uptime_max_ns.unwrap_or(uptime_ns).max(uptime_ns),
             seq: c["seq"].as_i64(),
             generation: c["generation"].clone(),
             channel: r.channel().to_string(),
         })
     }
 
+    /// Whether the process, or its generation, is the origin's: by its start time where
+    /// the baseline has no generation, and so taken to be where nothing says when the
+    /// guest resumed.
+    fn inherited(&self, p: &GuestProc, generation: &Value) -> bool {
+        // USER_HZ is 100 on every Linux these guests run.
+        *generation == self.generation
+            || self.latest_ns == 0
+            || p.start_ticks.saturating_mul(10_000_000) <= self.latest_ns
+    }
+
     /// Whether the generation's last sample is still one of the origin's.
     fn origins(&self, g: &Value) -> bool {
         ns(&g["last_rx_mono_ns"]).is_none_or(|l| l <= i128::from(self.uptime_ns))
             || (g["gen"] == self.generation && g["last_seq"].as_i64() <= self.seq)
+    }
+
+    /// The same for the preloaded probe, whose samples say when they were sent: one
+    /// in the collector's queue when the snapshot was made is received after it.
+    fn origins_by_sending(&self, g: &Value) -> bool {
+        self.origins(g) || ns(&g["last_sent_mono_ns"]).is_none_or(|l| l <= i128::from(self.latest_ns))
     }
 }
 
@@ -749,7 +963,15 @@ impl Resumed {
 /// whose earlier samples are discarded, and after a restore, whose samples from
 /// before it are the origin's. Stale: the live Engine's last sample is
 /// older than `stale_after`. Every age is on the collector's clock.
+///
+/// The preloaded probe reports the application's message loop alone, so its
+/// initialization is unsupported. Its samples say when they were sent, and that is
+/// their age, whatever kept the collector from reading them. So the age alone makes
+/// one stale, not a sequence that stood still across the window, which a
+/// `stale_after` longer than the window allows for. A process that had sent before
+/// a snapshot and not since is stale as well, once it has had that long.
 pub fn evaluate_probe(
+    probe: Probe,
     manifest: Option<&Value>,
     guest: &GuestIdentity,
     engine: Option<&GuestProc>,
@@ -757,10 +979,20 @@ pub fn evaluate_probe(
     stale_after: Duration,
     resumed: Option<&Resumed>,
 ) -> ProbeReport {
-    let both = |status: &'static str, detail: Value| ProbeReport {
-        collector: (status, detail.clone()),
-        ui_responsiveness: (status, detail.clone()),
-        initialization: (status, detail),
+    let app = probe.app();
+    let preloaded = probe != Probe::Montero;
+    // The UI's status, and initialization's with it where the probe reports both.
+    let with = |collector: (&'static str, Value), ui: (&'static str, Value), init: (&'static str, Value)| ProbeReport {
+        collector,
+        ui_responsiveness: ui,
+        initialization: if preloaded && !matches!(init.0, "unsupported" | "disabled") {
+            preloaded_initialization(manifest, app)
+        } else {
+            init
+        },
+    };
+    let both = |status: &'static str, detail: Value| {
+        with((status, detail.clone()), (status, detail.clone()), (status, detail))
     };
     let Some(m) = manifest else {
         return both(
@@ -813,7 +1045,7 @@ pub fn evaluate_probe(
             "unavailable",
             json!({
                 "reason": "collector_stopped",
-                "message": "the health collector is not running, so a missing heartbeat says nothing about Engine's UI",
+                "message": format!("the health collector is not running, so a missing heartbeat says nothing about {app}'s UI"),
                 "snapshot_error": snap["error"],
                 "unit": unit,
             }),
@@ -871,49 +1103,90 @@ pub fn evaluate_probe(
     if stalled {
         let mut d = collector_detail.clone();
         d["reason"] = json!("collector_stalled");
-        d["message"] =
-            json!("the health collector has stopped writing, so a missing heartbeat says nothing about Engine's UI");
+        d["message"] = json!(format!(
+            "the health collector has stopped writing, so a missing heartbeat says nothing about {app}'s UI"
+        ));
         return both("unavailable", d);
     }
     let collector = ("ok", collector_detail);
     let g = &state["generation"];
     let Some(e) = engine else {
-        let d = json!({ "reason": "no_live_engine", "message": "no live Engine to take samples from" });
-        return ProbeReport {
-            collector,
-            ui_responsiveness: ("unavailable", d.clone()),
-            initialization: ("unavailable", d),
-        };
+        let d = json!({ "reason": "no_live_engine", "message": format!("no live {app} to take samples from") });
+        let mut d = d;
+        if preloaded {
+            d["reason"] = json!("no_live_application");
+        }
+        return with(collector, ("unavailable", d.clone()), ("unavailable", d));
     };
+    let live = json!({ "pid": e.pid, "start_ticks": e.start_ticks });
+    // How long the process has run: what tells one still starting from one that
+    // will never send. Start times are in ticks of 10 ms on every kernel here.
+    let process_age = now.map(|n| n / 1_000_000 - i128::from(e.start_ticks) * 10);
+    let mapped = guest.library.as_ref().and_then(|l| l.maps);
     if g.is_null() || g["pid"].as_i64() != Some(e.pid as i64) || g["start_ticks"].as_u64() != Some(e.start_ticks) {
-        let mut d = json!({
-            "reason": "awaiting_first_sample",
-            "engine": { "pid": e.pid, "start_ticks": e.start_ticks },
-        });
+        // A sample from the live process is better evidence of the library than this.
+        if preloaded && mapped == Some(0) {
+            let d = json!({
+                "reason": "probe_not_loaded",
+                "message": format!("the live {app} does not have {LIBRARY} loaded, so nothing sends its heartbeat"),
+                "application": live,
+            });
+            return with(collector, ("unavailable", d.clone()), ("unavailable", d));
+        }
+        let mut d = json!({ "reason": "awaiting_first_sample" });
+        d[probe.key()] = live;
+        if preloaded {
+            // A collector younger than the process may have missed what it sent
+            // before, so a UI that hung before the collector started waits here.
+            d["collector_age_ms"] = collector.1["up_ms"].clone();
+            d["process_age_ms"] = json!(process_age);
+            d["probe_loaded"] = json!(mapped.map(|n| n > 0));
+        }
         if !g.is_null() {
             d["discarded"] = json!({ "pid": g["pid"], "start_ticks": g["start_ticks"], "last_seq": g["last_seq"] });
-            d["message"] = json!("the collector's samples are from an Engine that is no longer the live one");
+            d["message"] = json!(match probe {
+                Probe::Montero =>
+                    "the collector's samples are from an Engine that is no longer the live one".to_string(),
+                Probe::Preloaded(_) => format!("the collector's samples are not from the live {app}"),
+            });
         }
-        return ProbeReport {
+        return with(
             collector,
-            ui_responsiveness: ("awaiting_first_sample", d.clone()),
-            initialization: ("awaiting_first_sample", d),
-        };
+            ("awaiting_first_sample", d.clone()),
+            ("awaiting_first_sample", d),
+        );
     }
-    if resumed.is_some_and(|v| v.origins(g)) {
-        let d = json!({
+    let written = ns(&c["written_mono_ns"]);
+    if let Some(v) = resumed.filter(|v| {
+        if preloaded {
+            v.origins_by_sending(g)
+        } else {
+            v.origins(g)
+        }
+    }) {
+        let mut d = json!({
             "reason": "awaiting_first_sample",
-            "engine": { "pid": e.pid, "start_ticks": e.start_ticks },
             "discarded": { "pid": g["pid"], "start_ticks": g["start_ticks"], "last_seq": g["last_seq"] },
             "message": "the collector's samples are from before the guest was resumed",
         });
-        return ProbeReport {
-            collector,
-            ui_responsiveness: ("awaiting_first_sample", d.clone()),
-            initialization: ("awaiting_first_sample", d),
+        d[probe.key()] = live;
+        let due = i128::from(v.latest_ns) + stale_after.as_nanos() as i128;
+        let paused = ns(&c["resumed_mono_ns"]).unwrap_or(0) + stale_after.as_nanos() as i128;
+        let status = if preloaded && written.is_some_and(|w| w >= due.max(paused)) {
+            d["reason"] = json!("no_sample_since_resume");
+            d["stale_after_ms"] = json!(stale_after.as_millis());
+            "stale"
+        } else {
+            "awaiting_first_sample"
         };
+        return with(collector, (status, d.clone()), (status, d));
     }
-    let age = now.zip(ns(&g["last_rx_mono_ns"])).map(|(n, l)| n - l);
+    let last = if preloaded {
+        "last_sent_mono_ns"
+    } else {
+        "last_rx_mono_ns"
+    };
+    let age = now.zip(ns(&g[last])).map(|(n, l)| n - l);
     // The sequence across the window, when the earlier look was long enough
     // ago for the timer to have fired at least twice in between.
     let advanced = earlier_state
@@ -921,8 +1194,7 @@ pub fn evaluate_probe(
         .filter(|eg| eg["gen"] == g["gen"] && eg["pid"] == g["pid"] && eg["start_ticks"] == g["start_ticks"])
         .and_then(|eg| Some(g["last_seq"].as_i64()? - eg["last_seq"].as_i64()?));
     let fresh = age.is_some_and(|a| a <= stale_after.as_nanos() as i128);
-    let ui_detail = json!({
-        "engine": { "pid": e.pid, "start_ticks": e.start_ticks },
+    let mut ui_detail = json!({
         "generation": g["gen"],
         "last_seq": g["last_seq"],
         "sample_age_ms": age.map(|a| a / 1_000_000),
@@ -934,12 +1206,38 @@ pub fn evaluate_probe(
         "since_first_sample_ms": now.zip(ns(&g["first_rx_mono_ns"])).map(|(n, f)| (n - f) / 1_000_000),
         "clock": "collector_monotonic",
     });
+    ui_detail[probe.key()] = live.clone();
+    if preloaded {
+        ui_detail["build_id"] = g["build"].clone();
+        ui_detail["shortened_sleeps"] = g["slices"].clone();
+        // Counted since the origin's application started, and so not this session's.
+        if resumed.is_some_and(|v| v.inherited(e, &g["gen"])) {
+            for k in [
+                "accepted",
+                "gaps",
+                "missed",
+                "shortened_sleeps",
+                "since_first_sample_ms",
+            ] {
+                ui_detail[k] = Value::Null;
+            }
+        }
+    }
     // A stale heartbeat is the UI's only once the collector is seen writing
     // after the heartbeat went stale; before that it may be the collector's
     // own silence.
-    let collector_past_deadline = ns(&c["written_mono_ns"])
-        .zip(ns(&g["last_rx_mono_ns"]))
-        .is_some_and(|(w, l)| w >= l + stale_after.as_nanos() as i128);
+    let wrote_long_after = |since: Option<i128>| {
+        written
+            .zip(since)
+            .is_some_and(|(w, l)| w >= l + stale_after.as_nanos() as i128)
+    };
+    let past_last = wrote_long_after(ns(&g["last_rx_mono_ns"]));
+    // And since it last came back from a pause of its own, which may have been
+    // the whole guest's: the UI has had no longer to send again.
+    let past_pause = ns(&c["resumed_mono_ns"]).is_none_or(|t| t == 0 || wrote_long_after(Some(t)));
+    let collector_past_deadline = past_last && past_pause;
+    // The rule for a sequence that stood still is Engine's alone, as above.
+    let stood_still = !preloaded && advanced == Some(0);
     // The same sequence as the earlier look counts against the UI only if
     // the collector kept writing across the window, not if it froze early in
     // it.
@@ -947,21 +1245,19 @@ pub fn evaluate_probe(
         .and_then(|es| ns(&es["collector"]["written_mono_ns"]))
         .zip(ns(&c["written_mono_ns"]))
         .is_some_and(|(before, after)| after - before >= 1_500_000_000);
-    if (!fresh && !collector_past_deadline) || (fresh && advanced == Some(0) && !collector_wrote_across) {
+    if (!fresh && !collector_past_deadline) || (fresh && stood_still && !collector_wrote_across) {
         let mut d = ui_detail.clone();
         d["reason"] = json!("collector_unconfirmed");
-        d["message"] = json!(
+        d["message"] = json!(if past_last && !past_pause {
+            "the heartbeat is stale and the collector, or its whole guest, was paused too short a time ago for the UI to have sent again"
+        } else {
             "the heartbeat is stale and the collector has not written since it went stale, so it may be the collector's silence"
-        );
-        return ProbeReport {
-            collector,
-            ui_responsiveness: ("unavailable", d.clone()),
-            initialization: ("unavailable", d),
-        };
+        });
+        return with(collector, ("unavailable", d.clone()), ("unavailable", d));
     }
     let ui_status = if !fresh {
         "stale"
-    } else if advanced == Some(0) {
+    } else if stood_still {
         // Fresh by age and yet the same sequence as the earlier look.
         "stale"
     } else {
@@ -981,16 +1277,12 @@ pub fn evaluate_probe(
         "failed"
     };
     let init_detail = json!({
-        "engine": { "pid": e.pid, "start_ticks": e.start_ticks },
+        "engine": live,
         "objects": i,
         "missing": missing,
         "sample_age_ms": age.map(|a| a / 1_000_000),
     });
-    ProbeReport {
-        collector,
-        ui_responsiveness: (ui_status, ui_detail),
-        initialization: (init_status, init_detail),
-    }
+    with(collector, (ui_status, ui_detail), (init_status, init_detail))
 }
 
 #[cfg(test)]
@@ -1227,6 +1519,7 @@ mod tests {
                 },
             })),
             collector_unit: Some(json!({ "ActiveState": "active", "MainPID": "300" })),
+            library: None,
             engine_check: None,
         }
     }
@@ -1246,17 +1539,17 @@ mod tests {
         let e = engine();
         let stale = DEFAULT_STALE_AFTER;
         let fresh = snap(10_000, 9_900, generation(420, 900, 20, 9_800));
-        let r = evaluate_probe(Some(&m), &fresh, Some(&e), None, stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &fresh, Some(&e), None, stale, None);
         assert_eq!(r.ui_responsiveness.0, "ok");
         assert_eq!(r.initialization.0, "ok");
         assert_eq!(r.collector.0, "ok");
         // Advancing across a window, and not.
         let earlier = snap(8_000, 7_900, generation(420, 900, 16, 7_800));
-        let r = evaluate_probe(Some(&m), &fresh, Some(&e), Some(&earlier), stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &fresh, Some(&e), Some(&earlier), stale, None);
         assert_eq!(r.ui_responsiveness.1["advanced_by"], 4);
         let same = snap(8_000, 7_900, generation(420, 900, 20, 7_800));
         assert_eq!(
-            evaluate_probe(Some(&m), &fresh, Some(&e), Some(&same), stale, None)
+            evaluate_probe(Probe::Montero, Some(&m), &fresh, Some(&e), Some(&same), stale, None)
                 .ui_responsiveness
                 .0,
             "stale"
@@ -1267,31 +1560,39 @@ mod tests {
         // only just after the earlier look.
         let early = snap(8_000, 7_900, generation(420, 900, 20, 7_800));
         let late = snap(10_000, 8_100, generation(420, 900, 20, 7_800));
-        let r = evaluate_probe(Some(&m), &late, Some(&e), Some(&early), stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &late, Some(&e), Some(&early), stale, None);
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_unconfirmed");
         let froze = snap(10_000, 9_300, generation(420, 900, 20, 8_800));
-        let r = evaluate_probe(Some(&m), &froze, Some(&e), None, Duration::from_secs(1), None);
+        let r = evaluate_probe(
+            Probe::Montero,
+            Some(&m),
+            &froze,
+            Some(&e),
+            None,
+            Duration::from_secs(1),
+            None,
+        );
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_unconfirmed");
         // Old sample, collector still writing: the UI is stale.
         let old = snap(10_000, 9_900, generation(420, 900, 20, 5_000));
-        let r = evaluate_probe(Some(&m), &old, Some(&e), None, stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &old, Some(&e), None, stale, None);
         assert_eq!((r.ui_responsiveness.0, r.initialization.0), ("stale", "stale"));
         // The collector stopped writing: never reported as a stale UI.
         let stalled = snap(10_000, 5_000, generation(420, 900, 20, 5_000));
-        let r = evaluate_probe(Some(&m), &stalled, Some(&e), None, stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &stalled, Some(&e), None, stale, None);
         assert_eq!(r.ui_responsiveness.0, "unavailable");
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_stalled");
         // The collector stopped and removed its state.
         let mut stopped = snap(10_000, 9_900, Value::Null);
         stopped.snapshot = Some(json!({ "v": 1, "now_mono_ns": 1, "error": "missing", "state": null }));
-        let r = evaluate_probe(Some(&m), &stopped, Some(&e), None, stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &stopped, Some(&e), None, stale, None);
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_stopped");
         assert_eq!(r.collector.0, "unavailable");
         // Another collector process than the unit's.
         let mut other = fresh.clone();
         other.collector_unit = Some(json!({ "ActiveState": "active", "MainPID": "301" }));
         assert_eq!(
-            evaluate_probe(Some(&m), &other, Some(&e), None, stale, None)
+            evaluate_probe(Probe::Montero, Some(&m), &other, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .1["reason"],
             "collector_stalled"
@@ -1299,7 +1600,7 @@ mod tests {
         // Nothing yet, and samples from an Engine that has since restarted.
         let none = snap(10_000, 9_900, Value::Null);
         assert_eq!(
-            evaluate_probe(Some(&m), &none, Some(&e), None, stale, None)
+            evaluate_probe(Probe::Montero, Some(&m), &none, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .0,
             "awaiting_first_sample"
@@ -1308,38 +1609,46 @@ mod tests {
             start_ticks: 1500,
             ..e.clone()
         };
-        let r = evaluate_probe(Some(&m), &fresh, Some(&restarted), None, stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &fresh, Some(&restarted), None, stale, None);
         assert_eq!(r.ui_responsiveness.0, "awaiting_first_sample");
         assert_eq!(r.ui_responsiveness.1["discarded"]["start_ticks"], 900);
         // Initialization missing an object.
         let mut g = generation(420, 900, 20, 9_800);
         g["init"]["planck"] = json!(0);
-        let r = evaluate_probe(Some(&m), &snap(10_000, 9_900, g), Some(&e), None, stale, None);
+        let r = evaluate_probe(
+            Probe::Montero,
+            Some(&m),
+            &snap(10_000, 9_900, g),
+            Some(&e),
+            None,
+            stale,
+            None,
+        );
         assert_eq!((r.ui_responsiveness.0, r.initialization.0), ("ok", "failed"));
         assert_eq!(r.initialization.1["missing"][0], "planck");
         // The collector stopped writing between the two looks, within the
         // stall threshold of the second: the collector's state, not the UI's.
         let before = snap(8_000, 7_900, generation(420, 900, 20, 7_800));
         let after = snap(9_600, 7_900, generation(420, 900, 20, 7_800));
-        let r = evaluate_probe(Some(&m), &after, Some(&e), Some(&before), stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&m), &after, Some(&e), Some(&before), stale, None);
         assert_eq!(r.ui_responsiveness.1["reason"], "collector_stalled");
         // Builds without the probe, and one with a collector it should not have.
         let cimin = manifest(false, "not_requested");
         let mut bare = fresh.clone();
         bare.collector_installed = false;
-        let r = evaluate_probe(Some(&cimin), &bare, Some(&e), None, stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&cimin), &bare, Some(&e), None, stale, None);
         assert_eq!((r.ui_responsiveness.0, r.collector.0), ("unsupported", "unsupported"));
-        let r = evaluate_probe(Some(&cimin), &fresh, Some(&e), None, stale, None);
+        let r = evaluate_probe(Probe::Montero, Some(&cimin), &fresh, Some(&e), None, stale, None);
         assert_eq!((r.ui_responsiveness.0, r.collector.0), ("unsupported", "failed"));
         let off = manifest(false, "disabled");
         assert_eq!(
-            evaluate_probe(Some(&off), &fresh, Some(&e), None, stale, None)
+            evaluate_probe(Probe::Montero, Some(&off), &fresh, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .0,
             "disabled"
         );
         assert_eq!(
-            evaluate_probe(None, &fresh, Some(&e), None, stale, None)
+            evaluate_probe(Probe::Montero, None, &fresh, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .0,
             "unsupported"
@@ -1347,7 +1656,7 @@ mod tests {
         let mut gone = fresh.clone();
         gone.collector_installed = false;
         assert_eq!(
-            evaluate_probe(Some(&m), &gone, Some(&e), None, stale, None)
+            evaluate_probe(Probe::Montero, Some(&m), &gone, Some(&e), None, stale, None)
                 .ui_responsiveness
                 .1["reason"],
             "collector_missing"
@@ -1382,13 +1691,22 @@ mod tests {
         // Resumed at 9 s on the collector's clock, after sample 20 of g1.
         let from = Resumed {
             uptime_ns: 9_000_000_000,
+            latest_ns: 9_000_000_000,
             seq: Some(20),
             generation: json!("g1"),
             channel: "originsess".into(),
         };
         let of = |last_seq, last_rx_ms| {
             let s = snap(10_000, 9_900, generation(420, 900, last_seq, last_rx_ms));
-            evaluate_probe(Some(&m), &s, Some(&e), None, DEFAULT_STALE_AFTER, Some(&from))
+            evaluate_probe(
+                Probe::Montero,
+                Some(&m),
+                &s,
+                Some(&e),
+                None,
+                DEFAULT_STALE_AFTER,
+                Some(&from),
+            )
         };
         let r = of(20, 8_990);
         assert_eq!(r.ui_responsiveness.0, "awaiting_first_sample");
@@ -1403,7 +1721,15 @@ mod tests {
         ] {
             let mut s = snap(10_000, 9_900, generation(420, 900, 21, 9_500));
             s.snapshot.as_mut().unwrap()["state"]["collector"]["channel"] = json!(channel);
-            let r = evaluate_probe(Some(&m), &s, Some(&e), None, DEFAULT_STALE_AFTER, Some(&from));
+            let r = evaluate_probe(
+                Probe::Montero,
+                Some(&m),
+                &s,
+                Some(&e),
+                None,
+                DEFAULT_STALE_AFTER,
+                Some(&from),
+            );
             assert_eq!(r.collector.0, status, "{channel}: {}", r.collector.1);
         }
         // A time after it with the baseline's sequence is not a new sample, nor
@@ -1416,6 +1742,7 @@ mod tests {
         let mut g = generation(420, 900, 1, 9_500);
         g["gen"] = json!("g2");
         let r = evaluate_probe(
+            Probe::Montero,
             Some(&m),
             &snap(10_000, 9_900, g),
             Some(&e),
@@ -1424,5 +1751,342 @@ mod tests {
             Some(&from),
         );
         assert_eq!(r.ui_responsiveness.0, "ok");
+    }
+
+    /// A build of MPC whose probe is preloaded, as build_info.py records it.
+    fn preloaded(state: &str) -> Value {
+        let on = state == "effective";
+        json!({
+            "schema": SCHEMA, "schema_version": 1, "build_id": "b1",
+            "firmware": { "product_code": "ACVG" },
+            "build": { "profile": if on { "ci" } else { "ci-minimal" } },
+            "features": {
+                "montero": { "effective": false },
+                "health_probes": {
+                    "state": state, "kind": "preload", "what": "UI heartbeat",
+                    "reason": if on { Value::Null } else { json!("ci-minimal is the uninstrumented reference") },
+                    "library": if on { json!({ "path": LIBRARY, "sha256": "aa" }) } else { Value::Null },
+                },
+                "mods": [],
+            },
+        })
+    }
+
+    fn mpc() -> GuestProc {
+        GuestProc {
+            pid: 420,
+            start_ticks: 900,
+            exe: "/usr/bin/MPC".into(),
+        }
+    }
+
+    /// A generation of the preloaded probe, its last sample sent and received at
+    /// these times.
+    fn beats(seq: i64, sent_ms: i64, rx_ms: i64) -> Value {
+        json!({
+            "pid": 420, "start_ticks": 900, "gen": "a1", "build": "b1", "first_seq": 1, "last_seq": seq,
+            "first_rx_mono_ns": 0, "last_rx_mono_ns": rx_ms * 1_000_000, "last_sent_mono_ns": sent_ms * 1_000_000,
+            "accepted": seq, "gaps": 0, "missed": 0, "slices": 7,
+        })
+    }
+
+    /// `snap` as the collector writes it with --app, last back from a pause at this time.
+    fn app_snap(now_ms: i64, written_ms: i64, resumed_ms: i64, generation: Value) -> GuestIdentity {
+        let mut s = snap(now_ms, written_ms, generation);
+        let c = &mut s.snapshot.as_mut().unwrap()["state"]["collector"];
+        c["probe"] = json!("app");
+        c["resumed_mono_ns"] = json!(resumed_ms * 1_000_000);
+        s.library = Some(GuestLibrary {
+            present: true,
+            sha256: Some("aa".into()),
+            pid: Some(420),
+            maps: Some(4),
+        });
+        s
+    }
+
+    fn mpc_probe(s: &GuestIdentity, live: Option<&GuestProc>, earlier: Option<&GuestIdentity>) -> ProbeReport {
+        evaluate_probe(
+            Probe::Preloaded("MPC"),
+            Some(&preloaded("effective")),
+            s,
+            live,
+            earlier,
+            DEFAULT_STALE_AFTER,
+            None,
+        )
+    }
+
+    #[test]
+    fn preloaded_probe_states() {
+        let e = mpc();
+        let fresh = app_snap(20_000, 19_900, 0, beats(40, 19_700, 19_800));
+        let r = mpc_probe(&fresh, Some(&e), None);
+        assert_eq!((r.collector.0, r.ui_responsiveness.0), ("ok", "ok"));
+        let d = &r.ui_responsiveness.1;
+        // Its age is from when it was sent, not from when the collector read it.
+        assert_eq!((&d["sample_age_ms"], &d["shortened_sleeps"]), (&json!(300), &json!(7)));
+        assert_eq!((&d["application"]["pid"], &d["build_id"]), (&json!(420), &json!("b1")));
+        assert!(d.get("engine").is_none());
+        // Nothing here says that MPC finished starting.
+        assert_eq!(r.initialization.0, "unsupported");
+        assert!(
+            r.initialization.1["reason"]
+                .as_str()
+                .unwrap()
+                .contains("message loop alone")
+        );
+
+        // The UI thread held while the collector writes on.
+        let held = app_snap(20_000, 19_900, 0, beats(40, 15_000, 15_001));
+        let r = mpc_probe(&held, Some(&e), None);
+        assert_eq!((r.collector.0, r.ui_responsiveness.0), ("ok", "stale"));
+        assert_eq!(r.initialization.0, "unsupported");
+        // Read late, by a collector that was itself held: as old as its sending.
+        let late = app_snap(20_000, 19_900, 0, beats(40, 12_000, 15_000));
+        assert_eq!(mpc_probe(&late, Some(&e), None).ui_responsiveness.0, "stale");
+        // The collector was just back from a pause, of the whole guest's for all it
+        // knows, and MPC has not had its time to send since.
+        let woke = app_snap(20_000, 19_900, 19_000, beats(40, 12_000, 12_001));
+        let r = mpc_probe(&woke, Some(&e), None);
+        assert_eq!(
+            (r.ui_responsiveness.0, &r.ui_responsiveness.1["reason"]),
+            ("unavailable", &json!("collector_unconfirmed"))
+        );
+        assert!(
+            r.ui_responsiveness.1["message"]
+                .as_str()
+                .unwrap()
+                .contains("was paused")
+        );
+        // Not paused, and silent since before the heartbeat went stale.
+        let quiet = app_snap(20_000, 18_100, 0, beats(40, 15_200, 15_201));
+        let r = mpc_probe(&quiet, Some(&e), None);
+        assert_eq!(r.ui_responsiveness.1["reason"], "collector_unconfirmed");
+        assert!(
+            r.ui_responsiveness.1["message"]
+                .as_str()
+                .unwrap()
+                .contains("has not written")
+        );
+        let woke = app_snap(23_000, 22_900, 19_000, beats(40, 12_000, 12_001));
+        assert_eq!(mpc_probe(&woke, Some(&e), None).ui_responsiveness.0, "stale");
+        // A sequence that stood still for less than stale_after is not a stall.
+        let before = app_snap(18_000, 17_900, 0, beats(40, 17_700, 17_701));
+        let after = app_snap(20_000, 19_900, 0, beats(40, 17_700, 17_701));
+        let r = mpc_probe(&after, Some(&e), Some(&before));
+        assert_eq!(
+            (r.ui_responsiveness.0, &r.ui_responsiveness.1["advanced_by"]),
+            ("ok", &json!(0))
+        );
+
+        // The collector gone or silent is the collector's, never the UI's.
+        let mut stopped = held.clone();
+        stopped.snapshot = Some(json!({ "v": 1, "now_mono_ns": 1, "error": "missing", "state": null }));
+        let r = mpc_probe(&stopped, Some(&e), None);
+        assert_eq!((r.collector.0, r.ui_responsiveness.0), ("unavailable", "unavailable"));
+        assert_eq!(r.ui_responsiveness.1["reason"], "collector_stopped");
+        assert!(r.ui_responsiveness.1["message"].as_str().unwrap().contains("MPC's UI"));
+        let silent = app_snap(20_000, 15_000, 0, beats(40, 14_900, 14_901));
+        let r = mpc_probe(&silent, Some(&e), None);
+        assert_eq!(
+            (r.ui_responsiveness.0, &r.ui_responsiveness.1["reason"]),
+            ("unavailable", &json!("collector_stalled"))
+        );
+
+        // A restarted MPC, whose old process's samples are not its own.
+        let again = GuestProc {
+            pid: 900,
+            start_ticks: 1_800,
+            ..e.clone()
+        };
+        let r = mpc_probe(&fresh, Some(&again), None);
+        let d = &r.ui_responsiveness.1;
+        assert_eq!(r.ui_responsiveness.0, "awaiting_first_sample");
+        assert_eq!(
+            (&d["discarded"]["pid"], &d["process_age_ms"], &d["probe_loaded"]),
+            (&json!(420), &json!(2_000), &json!(true))
+        );
+        assert_eq!(d["collector_age_ms"], r.collector.1["up_ms"]);
+        // And one the library never got into.
+        let mut unloaded = app_snap(20_000, 19_900, 0, Value::Null);
+        unloaded.library.as_mut().unwrap().maps = Some(0);
+        let r = mpc_probe(&unloaded, Some(&e), None);
+        assert_eq!(
+            (r.ui_responsiveness.0, &r.ui_responsiveness.1["reason"]),
+            ("unavailable", &json!("probe_not_loaded"))
+        );
+        // Unless it has been heard from: mappings read as a process ends are none.
+        let mut heard = fresh.clone();
+        heard.library.as_mut().unwrap().maps = Some(0);
+        assert_eq!(mpc_probe(&heard, Some(&e), None).ui_responsiveness.0, "ok");
+        let r = mpc_probe(&fresh, None, None);
+        assert_eq!(r.ui_responsiveness.1["reason"], "no_live_application");
+    }
+
+    #[test]
+    fn preloaded_probe_after_a_restore() {
+        let e = mpc();
+        // Resumed at 9 s on the collector's clock, 9.4 s at the latest.
+        let from = Resumed {
+            uptime_ns: 9_000_000_000,
+            latest_ns: 9_400_000_000,
+            seq: Some(20),
+            generation: json!("a1"),
+            channel: "originsess".into(),
+        };
+        let from_process = |from: &Resumed, e: &GuestProc, now, mut g: Value| {
+            g["start_ticks"] = json!(e.start_ticks);
+            evaluate_probe(
+                Probe::Preloaded("MPC"),
+                Some(&preloaded("effective")),
+                &app_snap(now, now - 100, 9_100, g),
+                Some(e),
+                None,
+                DEFAULT_STALE_AFTER,
+                Some(from),
+            )
+            .ui_responsiveness
+        };
+        let of = |now, g: Value| from_process(&from, &e, now, g);
+        // In the collector's queue when the snapshot was made, and read after it.
+        assert_eq!(of(10_000, beats(21, 8_900, 9_100)).0, "awaiting_first_sample");
+        // Sent in the time the guest's answer was on its way: not told apart.
+        assert_eq!(of(10_000, beats(22, 9_300, 9_301)).0, "awaiting_first_sample");
+        let r = of(10_000, beats(23, 9_500, 9_501));
+        assert_eq!(r.0, "ok");
+        // Counted since the origin's MPC started, and so not reported as this one's.
+        assert_eq!(r.1["last_seq"], 23);
+        for k in [
+            "accepted",
+            "gaps",
+            "missed",
+            "shortened_sleeps",
+            "since_first_sample_ms",
+        ] {
+            assert_eq!(r.1.get(k), Some(&Value::Null), "{k}");
+        }
+        // The same with a baseline from before MPC's first heartbeat, or none at all,
+        // and where nothing says when the guest resumed.
+        for latest_ns in [from.latest_ns, 0] {
+            let bare = Resumed {
+                generation: Value::Null,
+                seq: None,
+                latest_ns,
+                ..from.clone()
+            };
+            let r = from_process(&bare, &e, 10_000, beats(23, 9_500, 9_501));
+            assert_eq!((r.0, &r.1["accepted"]), ("ok", &Value::Null));
+        }
+        // One started since the restore has all its own.
+        let mut again = beats(23, 9_500, 9_501);
+        again["gen"] = json!("b2");
+        let later = GuestProc {
+            start_ticks: 945,
+            ..e.clone()
+        };
+        let r = from_process(&from, &later, 10_000, again);
+        assert_eq!((r.0, &r.1["shortened_sleeps"]), ("ok", &json!(7)));
+        // MPC had been sending, and has not once in all the time since.
+        let r = of(20_000, beats(21, 8_900, 9_100));
+        assert_eq!((r.0, &r.1["reason"]), ("stale", &json!("no_sample_since_resume")));
+    }
+
+    #[test]
+    fn preloaded_probe_and_the_manifest() {
+        let e = mpc();
+        let app = guest::GuestApp {
+            family: "mpc".into(),
+            arch: "arm64".into(),
+            application: Some(crate::registry::Application {
+                units: vec!["acvs.service".into()],
+                executables: vec!["/usr/bin/MPC".into()],
+            }),
+        };
+        // An MPC built before there was a probe for it says what it always did.
+        let mut old = preloaded("not_requested");
+        old["features"]["health_probes"] = json!({ "state": "not_requested", "reason": "the build is unprofiled" });
+        let bare = GuestIdentity {
+            collector_installed: false,
+            snapshot: None,
+            collector_unit: None,
+            ..snap(0, 0, Value::Null)
+        };
+        for m in [None, Some(&old)] {
+            let r = probe_report(&app, m, &bare, Some(&e), None, DEFAULT_STALE_AFTER, None);
+            for (status, detail) in [r.collector, r.ui_responsiveness, r.initialization] {
+                assert_eq!((status, detail), ("unsupported", not_engine("mpc")));
+            }
+            let mut check = json!({ "status": "match" });
+            check_library(&mut check, m, &bare);
+            assert_eq!(check, json!({ "status": "match" }));
+        }
+        // One built without it since names the build's reason instead.
+        let minimal = preloaded("not_requested");
+        let r = probe_report(&app, Some(&minimal), &bare, Some(&e), None, DEFAULT_STALE_AFTER, None);
+        for (status, detail) in [r.collector, r.ui_responsiveness, r.initialization] {
+            assert_eq!(
+                (status, &detail["reason"]),
+                ("unsupported", &json!("ci-minimal is the uninstrumented reference"))
+            );
+        }
+
+        let lib = |present, sha: Option<&str>| {
+            let mut g = app_snap(20_000, 19_900, 0, beats(40, 19_700, 19_800));
+            g.engine_check = Some((900, "/usr/bin/MPC".into()));
+            g.library = Some(GuestLibrary {
+                present,
+                sha256: sha.map(str::to_string),
+                pid: Some(420),
+                maps: Some(4),
+            });
+            g
+        };
+        let on = preloaded("effective");
+        let run = |m: &Value, g: &GuestIdentity| {
+            let mut c = json!({ "status": "match" });
+            check_library(&mut c, Some(m), g);
+            (c["status"].clone(), c["probe"]["state"].clone())
+        };
+        for (m, g, status, state) in [
+            (&on, lib(true, Some("aa")), "match", "match"),
+            (&on, lib(true, Some("bb")), "mismatch", "digest_mismatch"),
+            (&on, lib(false, None), "mismatch", "missing"),
+            (&on, lib(true, None), "match", "unreadable"),
+            (&minimal, lib(true, Some("aa")), "mismatch", "unexpected"),
+            (&minimal, lib(false, None), "match", "absent"),
+        ] {
+            assert_eq!(run(m, &g), (json!(status), json!(state)));
+        }
+        // The right file on disk, and MPC still running the build before.
+        let mut stale = lib(true, Some("aa"));
+        stale.snapshot.as_mut().unwrap()["state"]["generation"]["build"] = json!("b0");
+        assert_eq!(run(&on, &stale), (json!("mismatch"), json!("running_another")));
+        // Samples of a process that has gone say nothing of the live one.
+        let mut gone = stale.clone();
+        gone.engine_check = Some((1_800, "/usr/bin/MPC".into()));
+        assert_eq!(run(&on, &gone), (json!("match"), json!("match")));
+        // Nor those of another that started in the same 10 ms.
+        stale.library.as_mut().unwrap().pid = Some(421);
+        assert_eq!(run(&on, &stale), (json!("match"), json!("match")));
+    }
+
+    #[test]
+    fn preloaded_probe_guest_output() {
+        assert!(!guest_script(Some(420), false).contains(LIBRARY));
+        assert!(guest_script(Some(420), true).contains(LIBRARY));
+        // The mappings before what says the process still lives.
+        let s = guest_script(Some(420), true);
+        assert!(s.find("maps_library") < s.find("engine_check"));
+        let g = parse_guest("boot_id=b\nlibrary=missing\n");
+        assert_eq!(g.library, Some(GuestLibrary::default()));
+        let sha = "ab".repeat(32);
+        let g = parse_guest(&format!("boot_id=b\nlibrary={sha}\nmaps_library=4\n"));
+        let l = g.library.unwrap();
+        assert_eq!((l.present, l.sha256, l.maps), (true, Some(sha), Some(4)));
+        // There, and no sha256sum to read it with.
+        let l = parse_guest("boot_id=b\nlibrary=\n").library.unwrap();
+        assert_eq!((l.present, l.sha256), (true, None));
+        assert_eq!(parse_guest("boot_id=b\n").library, None);
     }
 }

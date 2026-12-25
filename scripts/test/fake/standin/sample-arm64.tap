@@ -4,6 +4,8 @@ ok loader.mpcsurface.so
 ok loader.mpcsurface.so.symbols
 ok loader.alsashim.so
 ok loader.alsashim.so.symbols
+ok loader.qengine-health.so
+ok loader.qengine-health.so.symbols
 ok identity.product-code.open
 ok identity.product-code.open64
 ok identity.product-code.__open_2 # SKIP
@@ -67,4 +69,7 @@ ok devicetree.inmusic,az07-pcb-rev.__openat64_2 # SKIP
 ok devicetree.inmusic,az07-pcb-rev.fopen
 ok devicetree.inmusic,az07-pcb-rev.fopen64
 ok devicetree.inmusic,az07-pcb-rev
-1..69
+ok heartbeat.poll
+ok heartbeat.sent
+ok heartbeat.held
+1..74

@@ -20,6 +20,7 @@ QEngine detects the `mpc-sample` family and uses `build_mpc_rootfs.sh`. Each ins
 | Audio | First stereo pair plays through the host; inputs are silent |
 | Content | Bundled temporary project loads; separate factory content partition absent |
 | Network | connman turns wired networking off when the application starts; `qengine access prepare` brings it back for the session, see [CLI](../../docs/CLI.md#guest-access) |
+| Health probe | In `ci` and `desktop` builds, as on [MPC](BUILD_MPC.md#health-probe) |
 | TEE | No extra shim needed to start the interface |
 
 Only arm64 `AC50` firmware 1.3.0 and 1.4.0 have been booted; audio and the panel were tried on 1.3.0.

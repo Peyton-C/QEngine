@@ -205,7 +205,16 @@ done
 . "$SCRIPT_DIR_SELF/build_info.sh"
 . "$SCRIPT_DIR_SELF/rootfs_steps/write_build_info.sh"
 extract_rootfs "$FIRMWARE_IMG" "$OUT_PATH"
-build_info_finalize "$OUT_PATH"
+if [ "${HEALTH_PROBE_KIND:-}" = app ] && [ "${HEALTH_PROBES:-}" = effective ]; then
+    # As build_mpc_rootfs.sh: the library first, then the manifest with its digest.
+    echo "stand-in library for $APP_EXE" > "$OUT_PATH.lib"
+    build_info_finalize "$OUT_PATH" "" "" 1 "$OUT_PATH.lib"
+    mkdir -p "$OUT_PATH.tree/root"
+    mv "$OUT_PATH.lib" "$OUT_PATH.tree/root/qengine-health.so"
+    [ -z "${STAND_IN_OTHER_PROBE:-}" ] || echo other > "$OUT_PATH.tree/root/qengine-health.so"
+else
+    build_info_finalize "$OUT_PATH"
+fi
 write_build_info "$OUT_PATH.tree" "$(build_info_file)"
 if [ -n "${STAND_IN_TAMPER:-}" ]; then
     sed -i.bak 's/"profile_source"/"profile_sourcE"/' "$OUT_PATH.tree/usr/share/qengine/build-info.json"
@@ -360,6 +369,63 @@ fn a_build_publishes_its_manifest_with_its_rootfs() {
     b.s.root.add_fixture("modern-arm64", "old");
     let (_, i) = b.s.q(&["inspect", "old", "--no-host-probe"]);
     assert_eq!(i["result"]["build"]["build_info"]["status"], "unknown");
+}
+
+/// MPC's preloaded probe in the manifest: its digest where the build has it, null
+/// where it does not, and a rootfs with another library than that fails the build.
+#[test]
+fn a_preloaded_probe_is_in_the_manifest() {
+    let b = B::new();
+    let ld = ("STAND_IN_MPC_LD", "ld-linux-aarch64.so.1");
+    let (code, v) = b.build("m", &["--profile", "ci"], &[ld]);
+    let id = v["id"].as_str().unwrap_or_default();
+    let log = fs::read_to_string(b.s.root.path().join("build/builds").join(id).join("build.log"));
+    assert_eq!(code, 0, "{v}\n{log:?}");
+    let m = b.manifest("m").unwrap();
+    let hp = &m["features"]["health_probes"];
+    assert_eq!((&hp["state"], &hp["kind"]), (&json!("effective"), &json!("preload")));
+    assert_eq!(
+        hp["library"],
+        json!({ "path": "/root/qengine-health.so", "sha256": sha256(b"stand-in library for /usr/bin/MPC\n") })
+    );
+    assert_eq!(m["features"]["collector"]["effective"], true);
+    assert_eq!(m["features"]["montero"]["effective"], false);
+    let env = fs::read_to_string(b.s.root.instance_dir("m").join("instance.env")).unwrap();
+    assert!(
+        env.contains("HEALTH_PROBES=effective\n") && !env.contains("HEALTH_PROBE_KIND"),
+        "{env}"
+    );
+    let (_, i) = b.s.q(&["inspect", "m", "--no-host-probe"]);
+    let summary = &i["result"]["build"]["build_info"]["summary"];
+    assert_eq!(summary["health_probe_library"], hp["library"], "{summary}");
+
+    let (code, v) = b.build("m", &["--force"], &[ld, ("STAND_IN_OTHER_PROBE", "1")]);
+    assert_eq!(code, 5, "{v}");
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("qengine-health.so"),
+        "{v}"
+    );
+    assert_eq!(b.manifest("m").unwrap(), m);
+
+    let (code, v) = b.build("m", &["--force", "--profile", "ci-minimal"], &[ld]);
+    assert_eq!(code, 0, "{v}");
+    let m = b.manifest("m").unwrap();
+    let hp = &m["features"]["health_probes"];
+    assert_eq!(
+        (&hp["state"], &hp["kind"]),
+        (&json!("not_requested"), &json!("preload"))
+    );
+    assert_eq!(
+        (&hp["library"], &m["features"]["collector"]["effective"]),
+        (&Value::Null, &json!(false))
+    );
+    // Engine's is as it was, with no word of a library.
+    let (code, v) = b.build("e", &[], &[]);
+    assert_eq!(code, 0, "{v}");
+    let hp = b.manifest("e").unwrap()["features"]["health_probes"].clone();
+    let keys: Vec<&String> = hp.as_object().unwrap().keys().collect();
+    assert_eq!(keys.len(), 4, "{hp}");
+    assert!(hp.get("kind").is_none() && hp.get("library").is_none(), "{hp}");
 }
 
 /// The real new_instance.sh from extraction to instance.env, twice over: the

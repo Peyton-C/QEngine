@@ -17,7 +17,8 @@
 //!
 //! Where the build has MONTERO's health probe, UI responsiveness and
 //! initialization come from it, through the guest's collector (identity.rs),
-//! read at the start and the end of the window. The same look checks the
+//! read at the start and the end of the window. MPC, Force and MPC Sample can have a
+//! preloaded one in its place, which gives UI responsiveness alone. The same look checks the
 //! guest's manifest against the instance's and the mods the live Engine
 //! registered against the manifest.
 //!
@@ -446,8 +447,9 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
 
     // The probe's collector, once before the window and once after it, so
     // the heartbeat has to advance across it.
-    let early = app
-        .is_engine()
+    let manifest_read = identity::session_manifest(&r);
+    let app_probe = identity::preloads_probe(identity::manifest_of(&manifest_read));
+    let early = (app.is_engine() || identity::has_preloaded_probe(identity::manifest_of(&manifest_read)))
         .then(|| identity::probe(&r, &target, None, Instant::now() + Duration::from_secs(10)).ok())
         .flatten();
     let resumed_from = r.baseline().cloned();
@@ -707,10 +709,10 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
     // the window, against the live application the last sample saw.
     let iat = Instant::now();
     let live = probe.as_ref().ok().and_then(Look::unit).and_then(|p| app_of(p, &app));
-    let manifest_read = identity::session_manifest(&r);
     let manifest = identity::manifest_of(&manifest_read);
     let session_build = r.identity["instance_build"]["build_id"].as_str();
     let late = identity::probe(&r, &target, live.as_ref().map(|e| e.pid), iat + Duration::from_secs(10));
+    let probe_source = if app_probe { "app_probe" } else { "montero_probe" };
     let mut last_check = json!(null);
     match &late {
         Ok(g) => {
@@ -718,7 +720,8 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
             // the collector still holds from it is not this moment's.
             let probe_boot = probe.as_ref().map(|p| p.boot_id().to_string()).unwrap_or_default();
             let live = live.clone().filter(|e| g.engine_still(e, &probe_boot));
-            let check = identity::manifest_check(&manifest_read, &g.manifest, session_build);
+            let mut check = identity::manifest_check(&manifest_read, &g.manifest, session_build);
+            identity::check_library(&mut check, manifest, g);
             let status = match check["status"].as_str() {
                 Some("match") => "ok",
                 Some("instance_unknown" | "unknown") => "unsupported",
@@ -751,36 +754,36 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
             // Nothing was observed of what the family cannot have.
             let at = app.is_engine().then_some(iat);
             observations.push(obs("mods", "montero_log", status, at, regs.clone()));
-            let p = if app.is_engine() {
-                identity::evaluate_probe(
-                    manifest,
-                    g,
-                    live.as_ref(),
-                    early.as_ref(),
-                    req.stale_after,
-                    identity::Resumed::of(&r).as_ref(),
-                )
-            } else {
-                identity::ProbeReport::not_engine(&app.family)
-            };
+            let p = identity::probe_report(
+                &app,
+                manifest,
+                g,
+                live.as_ref(),
+                early.as_ref(),
+                req.stale_after,
+                identity::Resumed::of(&r).as_ref(),
+            )
+            .seen_by(probe.as_ref().ok().and_then(Look::unit), &app);
+            let probe_at = if app_probe { Some(iat) } else { at };
             observations.push(obs(
                 "health_collector",
                 "collector",
                 p.collector.0,
-                at,
+                probe_at,
                 p.collector.1.clone(),
             ));
             observations.push(obs(
                 "ui_responsiveness",
-                "montero_probe",
+                probe_source,
                 p.ui_responsiveness.0,
-                at,
+                probe_at,
                 p.ui_responsiveness.1.clone(),
             ));
             observations.push(obs(
                 "initialization",
-                "montero_probe",
+                probe_source,
                 p.initialization.0,
+                // Never looked for where the probe cannot report it.
                 at,
                 p.initialization.1.clone(),
             ));
@@ -803,11 +806,18 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
                 ("build_identity", "guest_manifest"),
                 ("mods", "montero_log"),
                 ("health_collector", "collector"),
-                ("ui_responsiveness", "montero_probe"),
-                ("initialization", "montero_probe"),
+                ("ui_responsiveness", probe_source),
+                ("initialization", probe_source),
             ] {
-                observations.push(if name == "build_identity" || app.is_engine() {
+                // The manifest alone says what a build without the preloaded probe lacks.
+                let probes = matches!(name, "health_collector" | "ui_responsiveness" | "initialization");
+                let asked = name != "initialization" && identity::has_preloaded_probe(manifest);
+                observations.push(if name == "build_identity" || app.is_engine() || (probes && asked) {
                     obs(name, source, "unavailable", Some(iat), d.clone())
+                } else if app_probe && probes {
+                    let app = app.application.as_ref().map(|a| a.name()).unwrap_or_default();
+                    let (status, detail) = identity::preloaded_initialization(manifest, &app);
+                    obs(name, source, status, None, detail)
                 } else {
                     obs(name, source, "unsupported", None, identity::not_engine(&app.family))
                 });

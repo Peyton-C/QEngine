@@ -86,6 +86,12 @@ for k in {}; do eval "v=\"\${{$k:-}}\""; printf '%s=%s\n' "$k" "$v" | tr '\n' '|
 /// must come out. `E` is PLAN_ERROR_CODE and `W` a word the warnings carry.
 #[test]
 fn precedence_and_migration_table() {
+    const APP: (&str, &str) = ("HEALTH_PROBE_KIND", "app");
+    const NO_MONTERO: (&str, &str) = ("MONTERO_CAPABLE", "0");
+    const OLD_LIBC: (&str, &str) = (
+        "APP_PROBE_UNAVAILABLE",
+        "this rootfs has glibc 2.32 and the health probe needs 2.34",
+    );
     type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [(&'a str, &'a str)]);
     let cases: &[Case] = &[
         // New instances.
@@ -487,6 +493,84 @@ fn precedence_and_migration_table() {
                 ("ARG_MODS", ""),
             ],
             &[("CI_MODS", ""), ("INSTALLED_MODS", "qengine-health")],
+        ),
+        // MPC, Force and MPC Sample, whose probe is preloaded and needs no MONTERO.
+        (
+            "MPC as ci has its probe alone",
+            &[APP, NO_MONTERO, ("ARG_PROFILE", "ci")],
+            &[
+                ("MONTERO", "0"),
+                ("HEALTH_PROBES", "effective"),
+                ("SETTINGS_ENTRY", "not_requested"),
+                ("INSTALLED_MODS", ""),
+                ("PLAN_WARNINGS", ""),
+            ],
+        ),
+        (
+            "MPC as desktop has it too",
+            &[APP, NO_MONTERO, ("ARG_PROFILE", "desktop")],
+            &[
+                ("MONTERO", "0"),
+                ("HEALTH_PROBES", "effective"),
+                ("SETTINGS_ENTRY", "unsupported"),
+            ],
+        ),
+        (
+            "turning MONTERO off takes nothing from an MPC ci build",
+            &[APP, NO_MONTERO, ("ARG_PROFILE", "ci"), ("ARG_MONTERO", "off")],
+            &[("MONTERO_OVERRIDE", "off"), ("HEALTH_PROBES", "effective")],
+        ),
+        (
+            "MPC as ci with MONTERO asked for",
+            &[APP, NO_MONTERO, ("ARG_PROFILE", "ci"), ("ARG_MONTERO", "on")],
+            &[("rc", "1"), ("E", "montero_unsupported")],
+        ),
+        (
+            "MPC as ci with mods",
+            &[
+                APP,
+                NO_MONTERO,
+                ("ARG_PROFILE", "ci"),
+                ("ARG_MODS_GIVEN", "1"),
+                ("ARG_MODS", "flx10"),
+            ],
+            &[("rc", "1"), ("E", "mods_unsupported")],
+        ),
+        (
+            "MPC as ci with no mods, said out loud",
+            &[
+                APP,
+                NO_MONTERO,
+                ("ARG_PROFILE", "ci"),
+                ("ARG_MODS_GIVEN", "1"),
+                ("ARG_MODS", ""),
+            ],
+            &[("HEALTH_PROBES", "effective"), ("INSTALLED_MODS", "")],
+        ),
+        (
+            "MPC as ci-minimal",
+            &[APP, NO_MONTERO, ("ARG_PROFILE", "ci-minimal")],
+            &[("MONTERO", "0"), ("HEALTH_PROBES", "not_requested")],
+        ),
+        (
+            "MPC as minimal",
+            &[APP, NO_MONTERO, ("ARG_PROFILE", "minimal")],
+            &[("HEALTH_PROBES", "not_requested")],
+        ),
+        (
+            "MPC with no profile",
+            &[APP, NO_MONTERO],
+            &[("BUILD_PROFILE", ""), ("HEALTH_PROBES", "not_requested")],
+        ),
+        (
+            "MPC 2.x as ci, whose libc is too old",
+            &[APP, NO_MONTERO, OLD_LIBC, ("ARG_PROFILE", "ci")],
+            &[("rc", "1"), ("E", "instrumentation_unavailable")],
+        ),
+        (
+            "MPC 2.x as desktop goes without, and says so",
+            &[APP, NO_MONTERO, OLD_LIBC, ("ARG_PROFILE", "desktop")],
+            &[("HEALTH_PROBES", "unsupported"), ("W", "glibc 2.32")],
         ),
     ];
     for (name, inputs, want) in cases {
@@ -1408,6 +1492,24 @@ fn montero_goes_where_the_profile_says_and_ci_minimal_is_checked() {
         "{out}"
     );
 
+    // MPC's probe is, by its library, by a copy of it elsewhere, and by a preload of
+    // it that finds none.
+    for (path, text) in [
+        ("root/qengine-health.so", ""),
+        ("usr/lib/qengine-health-2.so", ""),
+        (
+            "etc/systemd/system/acvs.service.d/10-qengine.conf",
+            "[Service]\nEnvironment=LD_PRELOAD=/root/dtshim.so:/root/qengine-health.so\n",
+        ),
+    ] {
+        let t = rootfs();
+        let r = t.path();
+        fs::create_dir_all(r.join(path).parent().unwrap()).unwrap();
+        fs::write(r.join(path), text).unwrap();
+        let (ok, out) = steps("check_uninstrumented \"$R\"", r);
+        assert!(!ok && out.contains(&format!("/{path}")), "{path}: {out}");
+    }
+
     // A unit that names MONTERO is found too, with no library in sight.
     let t = rootfs();
     let r = t.path();
@@ -1632,6 +1734,91 @@ fn the_preload_owner_is_planned_and_kept() {
 
     let (code, v) = p.plan("ex", &["--preload-owner", "guard"]);
     assert_eq!(code, 2, "{v}");
+}
+
+#[test]
+fn mpcs_probe_is_planned_by_its_profile() {
+    let p = P::new();
+    // The kept rootfs has none of these profiles, so the plan comes with the refusal.
+    let plan = |name: &str, profile: &str| {
+        let (code, v) = p.plan(name, &["--profile", profile]);
+        assert_eq!((code, &v["error"]["code"]), (4, &"rebuild_required".into()), "{v}");
+        v["error"]["details"]["plan"]["features"][0].clone()
+    };
+    for (name, code, arch) in [("gen2", "ACVG", "arm64"), ("gen1", "ACVA", "armhf")] {
+        let dir = p.mpc(name, code, arch, "");
+        for (profile, want) in [
+            ("ci", "effective"),
+            ("desktop", "effective"),
+            ("minimal", "not_requested"),
+            ("ci-minimal", "not_requested"),
+        ] {
+            assert_eq!(plan(name, profile)["state"], want, "{name} {profile}");
+        }
+        let (code, v) = p.plan(name, &["--profile", "ci", "--mods", "flx10"]);
+        assert_eq!((code, &v["error"]["code"]), (3, &"mods_unsupported".into()), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("flx10"), "{v}");
+
+        // Without --force the kept rootfs has to have what the plan says: the same
+        // build recorded before there was a probe does not.
+        let env = dir.join("instance.env");
+        let text = fs::read_to_string(&env).unwrap();
+        let rec = "BUILD_PROFILE=desktop\nMONTERO=0\nMONTERO_OVERRIDE=auto\nINSTALLED_MODS=''\n";
+        fs::write(&env, format!("{text}{rec}HEALTH_PROBES=effective\n")).unwrap();
+        assert_eq!(p.plan(name, &[]).0, 0);
+        fs::write(&env, format!("{text}{rec}HEALTH_PROBES=unsupported\n")).unwrap();
+        let (code, v) = p.plan(name, &[]);
+        assert_eq!((code, &v["error"]["code"]), (4, &"rebuild_required".into()), "{v}");
+        assert!(v["error"]["message"].as_str().unwrap().contains("health probe"), "{v}");
+        // Nor does one from before that was recorded at all, unless it is to have none.
+        fs::write(&env, format!("{text}{rec}")).unwrap();
+        let (code, v) = p.plan(name, &[]);
+        assert_eq!((code, &v["error"]["code"]), (4, &"rebuild_required".into()), "{v}");
+        fs::write(&env, format!("{text}{}", rec.replace("desktop", "minimal"))).unwrap();
+        assert_eq!(p.plan(name, &[]).0, 0);
+        fs::write(&env, &text).unwrap();
+
+        // MPC 2.x, by its libc's own name.
+        let lib = dir.join("rootfs.img.tree/usr/lib");
+        fs::create_dir_all(&lib).unwrap();
+        fs::write(lib.join("libc-2.32.so"), b"").unwrap();
+        let (code, v) = p.plan(name, &["--profile", "ci"]);
+        assert_eq!(
+            (code, &v["error"]["code"]),
+            (3, &"instrumentation_unavailable".into()),
+            "{v}"
+        );
+        assert_eq!(plan(name, "desktop")["state"], "unsupported");
+        assert_eq!(p.plan(name, &[]).0, 0);
+    }
+}
+
+/// Every family has a line in probes.txt or none, and only families there are.
+#[test]
+fn the_probe_registry_agrees_with_the_families() {
+    let read = |f: &str| {
+        let text = fs::read_to_string(repo().join("scripts/build_scripts/registry").join(f)).unwrap();
+        text.lines()
+            .filter(|l| !l.starts_with('#') && !l.is_empty())
+            .map(|l| l.split('|').map(str::to_string).collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let families = read("families.txt");
+    let mut seen = Vec::new();
+    for row in read("probes.txt") {
+        assert_eq!(row.len(), 2, "{row:?}");
+        assert!(["montero", "app"].contains(&row[1].as_str()), "{row:?}");
+        assert!(!seen.contains(&row[0]), "{} twice", row[0]);
+        let of: Vec<_> = families.iter().filter(|f| f[0] == row[0]).collect();
+        assert!(!of.is_empty(), "no family {}", row[0]);
+        for f in of.iter().filter(|_| row[1] == "app") {
+            // The library is built for one executable, and the unit's collector
+            // accepts that one whole.
+            assert!(f[9].starts_with('/') && !f[9].contains([',', '{', '"']), "{f:?}");
+            assert_eq!(f[3], "build_mpc_rootfs.sh");
+        }
+        seen.push(row[0].clone());
+    }
 }
 
 #[test]

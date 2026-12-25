@@ -48,7 +48,9 @@ Environment:
                       for the wrapper alone), engine_pid, engine_start, active,
                       unit (engine.service by default), procs ("PID START EXE"
                       each, in place of Engine's), starts_lost (a journal
-                      without the unit's starts), nic ("down" for a guest that
+                      without the unit's starts), unit_fails (no look at the
+                      unit succeeds), identity_fails (nor one at the manifest
+                      and the collector), nic ("down" for a guest that
                       brings no interface up itself), noisy (SSH answers only
                       while nobody is connected to the console, as when a full
                       console socket stops QEMU), diag_dropped (the diagnostics
@@ -283,7 +285,8 @@ class Guest:
             *([] if st.get("no_nrestarts") else ["NRestarts=%d" % st.get("n_restarts", 0)]),
             "MainPID=400",
             "ControlGroup=/system.slice/" + asked,
-            "cgroup_procs=/sys/fs/cgroup/system.slice/%s/cgroup.procs" % asked,
+            # A unit that is not running has no cgroup.
+            "cgroup_procs=" + ("/sys/fs/cgroup/system.slice/%s/cgroup.procs" % asked if active else ""),
             "proc=400 280 /usr/bin/busybox.nosuid",
         ]
         if "procs" in st:
@@ -291,7 +294,8 @@ class Guest:
         elif active and st.get("engine", True):
             out.append("proc=%d %d /usr/Engine/Engine" % (
                 st.get("engine_pid", self.engine_pid), st.get("engine_start", 284)))
-        out.append("procs_complete=%d" % (0 if st.get("procs_incomplete") else 1))
+        if active:
+            out.append("procs_complete=%d" % (0 if st.get("procs_incomplete") else 1))
         return "\n".join(out) + "\n"
 
     def identity(self, cmd=""):
@@ -300,7 +304,8 @@ class Guest:
         null for none; "montero_log" lines may hold {pid} and {start} for the
         live Engine; "collector" is absent, {"stopped": true}, or how old its
         last write and last sample are, with "seq": "advancing" for a timer
-        that keeps sending."""
+        that keeps sending, and "app": true for the one with --app. "library" is
+        the digest of the preloaded probe, or null for none."""
         st = self.state()
         pid = st.get("engine_pid", self.engine_pid)
         start = st.get("engine_start", 284)
@@ -347,9 +352,19 @@ class Guest:
                                   "unit": "engine.service", "started_mono_ns": now - 120_000_000_000,
                                   "written_mono_ns": now - c.get("written_age_ms", 100) * 1_000_000},
                     "received": 10, "generations": 1, "rejected": {}, "generation": gen}}
+                if c.get("app"):
+                    snap["state"]["collector"].update({"probe": "app", "resumed_mono_ns": 0})
+                    if gen:
+                        del gen["init"]
+                        gen.update({"build": c.get("build", "b1"), "slices": 0,
+                                    "last_sent_mono_ns": gen["last_rx_mono_ns"]})
             out.append("snapshot=" + json.dumps(snap))
             out.append("collector_unit=ActiveState=active SubState=running MainPID=300 NRestarts=0 ")
         asked = re.search(r"/proc/(\d+)/maps", cmd)
+        if "library=" in cmd:
+            out.append("library=" + (st.get("library") or "missing"))
+            if asked:
+                out.append("maps_library=%d" % (4 if st.get("library") else 0))
         if asked:
             if "maps_montero" in st:
                 out.append("maps_montero=%d" % st["maps_montero"])
@@ -411,8 +426,12 @@ class Guest:
             listed = c[len("for u in "):].split(";")[0].split()
             return (self.unit() + "\n" if self.unit() in listed else ""), "", 0
         if "manifest_begin" in c:
+            if self.state().get("identity_fails"):
+                return "", "out of time\n", 1
             return self.identity(c), "", 0
         if c.startswith("u=") and "/tmp/engine-quit-reason" not in c:
+            if self.state().get("unit_fails"):
+                return "", "out of time\n", 1
             return self.unit_probe(c), "", 0
         if c.endswith("/proc/net/route") and c.startswith("grep"):
             return "", "", 0 if self.nic_up else 1

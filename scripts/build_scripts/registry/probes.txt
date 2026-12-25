@@ -1,0 +1,15 @@
+# Which health probe a device family takes, read by new_instance.sh. One row per
+# family of families.txt, fields separated by '|':
+#
+#   family|probe
+#
+# montero is the QML mod qengine-health, which MONTERO loads into Engine
+# (shims/montero/mods/qengine-health). app is the library preloaded into the
+# application itself (shims/qengine-health). A family without a row has none. It
+# is a file of its own because a CLI refuses a families.txt with a column it does
+# not know, and one may be older than the checkout it is pointed at.
+#
+# Lines starting with # and blank lines are ignored.
+engine|montero
+mpc|app
+mpc-sample|app

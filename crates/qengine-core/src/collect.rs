@@ -927,9 +927,8 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
             // checked against, and the guest's side of identity.
             // Only a probe that read every one of the unit's processes says
             // which is there and which is not.
-            if let Some(u) = unit
-                && let Ok(p) = guest::unit_probe(&r, t, u, &app, deadline)
-            {
+            let look = unit.and_then(|u| guest::unit_probe(&r, t, u, &app, deadline).ok());
+            if let Some(p) = &look {
                 current_boot = Some(p.boot_id.clone());
                 if p.procs_complete {
                     live_app = app.application.as_ref().and_then(|a| p.app(a)).cloned();
@@ -953,18 +952,22 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
                         live_boot = None;
                         live_app = None;
                     }
-                    let probe = if app.is_engine() {
-                        identity::evaluate_probe(
-                            manifest,
-                            &g,
-                            live_app.as_ref(),
-                            None,
-                            identity::DEFAULT_STALE_AFTER,
-                            identity::Resumed::of(&r).as_ref(),
-                        )
-                    } else {
-                        identity::ProbeReport::not_engine(&app.family)
-                    };
+                    let probe = identity::probe_report(
+                        &app,
+                        manifest,
+                        &g,
+                        live_app.as_ref(),
+                        None,
+                        identity::DEFAULT_STALE_AFTER,
+                        identity::Resumed::of(&r).as_ref(),
+                    )
+                    .seen_by(look.as_ref(), &app);
+                    let mut check = identity::manifest_check(
+                        &manifest_read,
+                        &g.manifest,
+                        r.identity["instance_build"]["build_id"].as_str(),
+                    );
+                    identity::check_library(&mut check, manifest, &g);
                     let mods = if app.is_engine() {
                         identity::registrations(
                             manifest,
@@ -984,7 +987,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
                         "boot_id": g.boot_id,
                         "app": seen,
                         "engine": seen.as_ref().filter(|_| app.is_engine()),
-                        "manifest": identity::manifest_check(&manifest_read, &g.manifest, r.identity["instance_build"]["build_id"].as_str()),
+                        "manifest": check,
                         "mods": mods,
                         "collector": {
                             "installed": g.collector_installed,

@@ -26,6 +26,14 @@
 # "1.4.1.9683dec" in Prime 4 1.4.1. More than one such string is ambiguous and
 # leaves it empty.
 
+#   detect_app_probe IMAGE
+#
+# Sets APP_PROBE_UNAVAILABLE, why shims/qengine-health cannot go into this rootfs, or
+# empty when it can. It is built on bookworm, whose dlsym and pthread_* are
+# GLIBC_2.34's, and MPC 2.x has 2.28 to 2.32. build_mpc_rootfs.sh tells an older libc
+# the same way, by the libc-2.NN.so that 2.34 stopped shipping, and links the shims
+# such a guest does get against its own.
+
 _detect_guest_debugfs() {
     if [ -n "${DEBUGFS:-}" ]; then printf '%s\n' "$DEBUGFS"
     elif command -v debugfs >/dev/null 2>&1; then printf 'debugfs\n'
@@ -99,4 +107,14 @@ $("$_dg_fs" -R "ls $_dg_dir" "$_dg_img" 2>/dev/null | tr -s ' ' '\n')"
     else
         MONTERO_CAPABLE=1
     fi
+}
+
+detect_app_probe() {
+    APP_PROBE_UNAVAILABLE=""
+    _dg_old="$("$(_detect_guest_debugfs)" -R 'ls /usr/lib' "$1" 2>/dev/null | tr -s ' ' '\n' |
+        sed -n 's/^libc-\(2\.[0-9][0-9]*\)\.so$/\1/p' | sed -n 1p)"
+    case "$_dg_old" in
+        2.[0-9]|2.[12][0-9]|2.3[0-3])
+            APP_PROBE_UNAVAILABLE="this rootfs has glibc $_dg_old and the health probe needs 2.34" ;;
+    esac
 }

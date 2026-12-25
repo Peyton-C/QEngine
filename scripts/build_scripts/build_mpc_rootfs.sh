@@ -43,6 +43,14 @@
 #   INTERNAL_DRIVE  1 to have the guest mount the internal drive this product has,
 #                 which registry/drives.txt says. The disk itself is made and attached
 #                 by new_instance.sh.
+#   HEALTH_PROBES effective to preload the health probe, shims/qengine-health, into
+#                 the application and install its collector; anything else leaves
+#                 both out. It needs the next two, and glibc 2.34 in the rootfs.
+#   HEALTH_PROBE_KIND  app, which registry/probes.txt says of the families this can
+#                 build it for.
+#   APP_EXE       the application's executable in the guest, which the probe is
+#                 built for, as registry/families.txt has it.
+#   REQUIRE_UNINSTRUMENTED  as for build_arm64_rootfs.sh. Not with HEALTH_PROBES.
 #   BINWALK       1 to extract with binwalk instead of QEngine's readers. See
 #                 extract_rootfs.sh.
 #
@@ -83,6 +91,19 @@ if [ "${INTERNAL_DRIVE:-0}" = 1 ]; then
         1) echo "ERROR: $(internal_drive_refusal "${PRODUCT_CODE:-$MPC_DEFAULT_CODE}" "$ARCH")" >&2; exit 1 ;;
         *) exit 1 ;;
     esac
+fi
+# QEngine's health probe and its collector, for the profiles that ask for them
+# (build_profile.sh): a library preloaded into the application, whose executable
+# new_instance.sh takes from registry/families.txt.
+HEALTH_PROBE=0
+APP_EXE="${APP_EXE:-}"
+if [ "${HEALTH_PROBES:-}" = effective ]; then
+    [ "${HEALTH_PROBE_KIND:-}" = app ] && [ -n "$APP_EXE" ] || {
+        echo "ERROR: HEALTH_PROBES=effective needs HEALTH_PROBE_KIND=app and APP_EXE, as new_instance.sh sets them." >&2
+        exit 1; }
+    [ "${REQUIRE_UNINSTRUMENTED:-0}" != 1 ] || {
+        echo "ERROR: HEALTH_PROBES=effective is what REQUIRE_UNINSTRUMENTED=1 refuses." >&2; exit 1; }
+    HEALTH_PROBE=1
 fi
 # The builders mount the whole shims tree read-only, so a shim shared between
 # them is reached at the same path in either: /shims/<name> for the shared ones,
@@ -152,14 +173,13 @@ HOST_PLATFORM="$(build_host_platform)"
 # shellcheck source=extract_rootfs.sh
 . "$SCRIPT_DIR_SELF/extract_rootfs.sh"
 
-# The build's manifest; see build_info.sh. Nothing of QEngine's optional
-# instrumentation goes into these apps, so it has no mods and no collector.
-# Its draft is begun before the firmware is read.
+# The build's manifest; see build_info.sh. MONTERO does not load into these apps, so
+# it has no mods. Its draft is begun before the firmware is read, and it is
+# finished once the shims are built, for the health probe's digest.
 # shellcheck source=build_info.sh
 . "$SCRIPT_DIR_SELF/build_info.sh"
 build_info_ensure_draft
 extract_rootfs "$FIRMWARE_IMG" "$OUT_PATH"
-build_info_finalize "$OUT_PATH"
 
 # MPC Sample 1.3.0 and VX5 1.2.2 are arm64 like Gen 2, but their RK3566 PCB and SPI panel
 # properties differ. Select the table from the extracted app, not a product code
@@ -222,6 +242,9 @@ qemu-img resize -f raw "$OUT_PATH" "$SIZE"
 # — see docs/BUILDING.md, "Toolchain". One container for all
 # of them, since the apt-get dominates the cost.
 
+[ "$HEALTH_PROBE" = 0 ] || [ "$LEGACY_LIBC" = 0 ] || {
+    echo "ERROR: the health probe needs glibc 2.34, and this rootfs has an older one." >&2; exit 1; }
+
 echo "--- building shims from source ---"
 # `docker run --platform` does not re-pull: if the tag is already cached for a
 # different architecture Docker reuses that image, so the platform actually used
@@ -234,6 +257,7 @@ build_docker_run shims --rm --platform "$SHIM_PLATFORM" \
     -e DT_SOC="$DT_SOC" \
     -e BUILD_VX5SURFACE="$BUILD_VX5SURFACE" \
     -e LEGACY_LIBC="$LEGACY_LIBC" \
+    -e HEALTH_PROBE="$HEALTH_PROBE" -e APP_EXE="$APP_EXE" -e QENGINE_BUILD_ID="$QENGINE_BUILD_ID" \
     -v "$SHIMS_DIR:/shims:ro" \
     -v "$SHIM_OUT:/built" \
     ${GUESTLIB_DIR:+-v "$GUESTLIB_DIR:/guestlib:ro"} \
@@ -288,6 +312,23 @@ build_docker_run shims --rm --platform "$SHIM_PLATFORM" \
             gcc -O2 -Wall -o /built/vx5surface/vx5surface_$SHIM_ARCH \
                 /shims/vx5surface/vx5surface.c -lasound
         fi
+        if [ "$HEALTH_PROBE" = 1 ]; then
+            # Nothing but its two hooks may be visible, or a helper of its own could
+            # stand in for a function of MPC, and nothing newer than the oldest glibc
+            # it goes beside may be needed, or MPC would not start.
+            lib=/built/qengine-health/qengine-health_$SHIM_ARCH.so
+            gcc -shared -fPIC -O2 -Wall -fvisibility=hidden -Wl,-z,now \
+                -DAPP_EXE="\"$APP_EXE\"" -DBUILD_ID="\"$QENGINE_BUILD_ID\"" \
+                -o $lib /shims/qengine-health/qengine-health.c -ldl -lpthread
+            defined="$(nm -D --defined-only $lib | sed "s/.* //" | sort | tr "\n" " ")"
+            [ "$defined" = "eventfd poll " ] || {
+                echo "ERROR: qengine-health exports $defined, not its two hooks alone." >&2; exit 1; }
+            newest="$(printf "GLIBC_2.34\n%s\n" "$(objdump -T $lib | grep -o "GLIBC_[0-9.]*")" | sort -V | tail -n 1)"
+            [ "$newest" = GLIBC_2.34 ] || {
+                echo "ERROR: qengine-health needs $newest, newer than some of its guests." >&2; exit 1; }
+            gcc -O2 -Wall -o /built/healthcollector/healthcollector_$SHIM_ARCH \
+                /shims/healthcollector/healthcollector.c
+        fi
     '
 
 # Each shim is named for the architecture it was built for rather than for a
@@ -299,6 +340,14 @@ for artifact in touchbridge/touchbridge_$SHIM_ARCH \
     [ -s "$SHIM_OUT/$artifact" ] || {
         echo "ERROR: shim build produced no $artifact" >&2; exit 1; }
 done
+PROBE_LIB=""
+if [ "$HEALTH_PROBE" = 1 ]; then
+    PROBE_LIB="$SHIM_OUT/qengine-health/qengine-health_$SHIM_ARCH.so"
+    [ -s "$PROBE_LIB" ] && [ -s "$SHIM_OUT/healthcollector/healthcollector_$SHIM_ARCH" ] || {
+        echo "ERROR: shim build produced no health probe or collector" >&2; exit 1; }
+fi
+# The manifest, final now that what goes into the guest is built.
+build_info_finalize "$OUT_PATH" "" "" "$HEALTH_PROBE" "$PROBE_LIB"
 
 ### 3-5. e2fsck/resize2fs + telemetry block + shims + root password, via a
 ### privileged container with real loop-device support #######################
@@ -489,6 +538,20 @@ if [ "$IS_MPC" = 1 ] || [ "$APP_UNIT" = ac50.service ] ||
     cp -a /built/alsashim/alsashim_$SHIM_ARCH.so /mnt/rootfs/root/alsashim.so
     chmod 755 /mnt/rootfs/root/alsashim.so
     PRELOAD="$PRELOAD:/root/alsashim.so"
+fi
+if [ "$HEALTH_PROBE" = 1 ]; then
+    echo "--- installing the health probe and its collector ---"
+    [ -f "/mnt/rootfs$APP_EXE" ] || {
+        echo "ERROR: the health probe is for $APP_EXE, which this rootfs does not have." >&2; exit 1; }
+    cp -a /built/qengine-health/qengine-health_$SHIM_ARCH.so /mnt/rootfs/root/qengine-health.so
+    cp -a /built/healthcollector/healthcollector_$SHIM_ARCH /mnt/rootfs/root/healthcollector
+    chmod 755 /mnt/rootfs/root/qengine-health.so /mnt/rootfs/root/healthcollector
+    sed -e "s|@UNIT@|$APP_UNIT|g" -e "s|@EXE@|$APP_EXE|g" /shims/healthcollector/qengine-health-app.service \
+        > /mnt/rootfs/etc/systemd/system/qengine-health.service
+    chmod 644 /mnt/rootfs/etc/systemd/system/qengine-health.service
+    mkdir -p /mnt/rootfs/etc/systemd/system/multi-user.target.wants
+    ln -sf ../qengine-health.service /mnt/rootfs/etc/systemd/system/multi-user.target.wants/qengine-health.service
+    PRELOAD="$PRELOAD:/root/qengine-health.so"
 fi
 mkdir -p "/mnt/rootfs/etc/systemd/system/$APP_UNIT.d"
 APP_DROPIN="/mnt/rootfs/etc/systemd/system/$APP_UNIT.d/10-qengine.conf"
@@ -716,6 +779,10 @@ EOF
 fi
 
 write_build_info /mnt/rootfs /qengine-build/build-info.json
+# A ci-minimal build is the uninstrumented reference.
+if [ "$REQUIRE_UNINSTRUMENTED" = 1 ]; then
+    check_uninstrumented /mnt/rootfs
+fi
 
 unmount_rootfs /mnt/rootfs
 trap - EXIT
@@ -736,6 +803,8 @@ build_docker_run rootfs --rm --privileged \
     -e MPC_DEFAULT_CODE="$MPC_DEFAULT_CODE" \
     -e PRODUCT_CODE="$PRODUCT_CODE" \
     -e DRIVE_FLAG="$DRIVE_FLAG" \
+    -e HEALTH_PROBE="$HEALTH_PROBE" -e APP_EXE="$APP_EXE" \
+    -e REQUIRE_UNINSTRUMENTED="${REQUIRE_UNINSTRUMENTED:-0}" \
     -v "$OUT_DIR:/out" \
     -v "$SHIMS_DIR:/shims:ro" \
     -v "$SHIM_OUT:/built-host:ro" \

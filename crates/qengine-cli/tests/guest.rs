@@ -792,8 +792,114 @@ fn the_journal_stream_ends_at_its_cap() {
     assert!(text.as_str().unwrap().contains(cut["at"].as_str().unwrap()), "{text}");
 }
 
-/// ssh as a shell that runs what it is given here, so output comes as written.
+/// Every command to its end though nobody reads what it says: the same exit
+/// codes, no panic, and sessions as they are otherwise.
+#[test]
+fn nobody_reads_the_output() {
+    let s = S::new();
+    s.instance("a");
+    let run = |args: &[&str], out: std::process::Stdio, err: std::process::Stdio| {
+        let o = std::process::Command::new(common::qengine())
+            .env_clear()
+            .envs(s.root.base_env())
+            .envs(&s.env)
+            .arg("--root")
+            .arg(s.root.path())
+            .args(args)
+            .stdout(out)
+            .stderr(err)
+            .output()
+            .unwrap();
+        (o.status.code(), String::from_utf8(o.stderr).unwrap())
+    };
+    let quiet = |args: &[&str]| {
+        let (code, said) = run(args, common::unread(), std::process::Stdio::piped());
+        assert_eq!((code, said.as_str()), (Some(0), ""), "{args:?}");
+        // As with `2>&1 | head`.
+        assert_eq!(run(args, common::unread(), common::unread()).0, Some(0), "{args:?}");
+    };
+    quiet(&["product", "list"]);
+    quiet(&["--json", "product", "list"]);
+    quiet(&["inspect", "a"]);
+    assert_eq!(run(&["inspect", "b"], common::unread(), common::unread()).0, Some(2));
+    assert_eq!(run(&["inspct"], common::unread(), common::unread()).0, Some(2));
+
+    // Started, and as whole as any other: its record says so and it stops.
+    let start = ["start", "a", "--ephemeral", "--audio-backend", "none"];
+    assert_eq!(run(&start, common::unread(), common::unread()).0, Some(0));
+    let (_, v) = s.q(&["session", "list"]);
+    let list = v["result"]["sessions"].as_array().unwrap();
+    assert_eq!((list.len(), list[0]["state"].as_str()), (1, Some("running")), "{v}");
+    let id = list[0]["id"].as_str().unwrap().to_string();
+    quiet(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(record(&s, &id)["access"]["method"], "session_sshd");
+    quiet(&["health", &id, "--observe", "0"]);
+    assert_eq!(run(&["stop", &id], common::unread(), common::unread()).0, Some(0));
+    assert_eq!(record(&s, &id)["state"], "exited");
+    assert!(!locked(&s.lock("a")));
+
+    // A reader that left is one thing, a result that did not arrive another.
+    if let Ok(full) = std::fs::OpenOptions::new().write(true).open("/dev/full") {
+        let (code, said) = run(&["product", "list"], full.into(), std::process::Stdio::piped());
+        assert_eq!(code, Some(1));
+        assert!(said.starts_with("error[output_failed]"), "{said}");
+    }
+}
+
+/// The guest's command ends when nobody reads it any more, as it would in a
+/// pipe here, and nothing is said of it.
+#[test]
+fn exec_ends_with_its_reader() {
+    let s = S::new();
+    let id = prepared(&s, "a");
+    ssh_as_a_shell(&s);
+    let mut child = exec_with(&s, &id, "while echo line; do :; done", std::process::Stdio::piped());
+    drop(child.stdout.take());
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    assert_eq!(out.status.code(), Some(8));
+
+    // One that ends by itself keeps its status, however little of it was read.
+    let mut child = exec_with(&s, &id, "sleep 0.5; echo a; exit 3", std::process::Stdio::piped());
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(5));
+    assert_eq!(record(&s, &id)["state"], "running");
+}
+
+/// Output a full disk did not take is a failure, whatever the command's status.
+#[cfg(target_os = "linux")]
+#[test]
+fn exec_says_when_its_output_was_lost() {
+    let s = S::new();
+    let id = prepared(&s, "a");
+    ssh_as_a_shell(&s);
+    for script in ["echo a", "echo a; exit 3", "while echo line; do :; done"] {
+        let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
+        let out = exec_with(&s, &id, script, full.into()).wait_with_output().unwrap();
+        let said = String::from_utf8_lossy(&out.stderr);
+        assert!(said.contains("could not be written to stdout"), "{script}: {said}");
+        assert_eq!(out.status.code(), Some(1), "{script}");
+    }
+}
+
 fn exec_here(s: &S, id: &str, script: &str) -> std::process::Child {
+    exec_with(s, id, script, std::process::Stdio::null())
+}
+
+/// ssh as a shell that runs what it is given here, so output comes as written.
+fn ssh_as_a_shell(s: &S) {
+    let made = std::process::Command::new("sh")
+        .args([
+            "-c",
+            r#"printf '#!/bin/sh\nfor c; do :; done\nexec sh -c "$c"\n' > "$1.new" && chmod 755 "$1.new" && mv "$1.new" "$1""#,
+            "sh",
+        ])
+        .arg(s.root.path().join("bin/ssh"))
+        .status();
+    assert!(made.unwrap().success());
+}
+
+fn exec_with(s: &S, id: &str, script: &str, stdout: std::process::Stdio) -> std::process::Child {
     std::process::Command::new(common::qengine())
         .env_clear()
         .envs(s.root.base_env())
@@ -809,7 +915,7 @@ fn exec_here(s: &S, id: &str, script: &str) -> std::process::Child {
             script,
         ])
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(stdout)
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap()
@@ -820,15 +926,7 @@ fn exec_shows_stderr_as_it_is_written() {
     use std::io::Read;
     let s = S::new();
     let id = prepared(&s, "st");
-    let made = std::process::Command::new("sh")
-        .args([
-            "-c",
-            r#"printf '#!/bin/sh\nfor c; do :; done\nexec sh -c "$c"\n' > "$1.new" && chmod 755 "$1.new" && mv "$1.new" "$1""#,
-            "sh",
-        ])
-        .arg(s.root.path().join("bin/ssh"))
-        .status();
-    assert!(made.unwrap().success());
+    ssh_as_a_shell(&s);
     let go = s.root.path().join("go");
     // A prompt without a newline, then nothing until it was seen.
     let script = format!(

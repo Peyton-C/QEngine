@@ -10,6 +10,7 @@ use super::wire::{self, Kind, Sender, Timed};
 use super::{Host, root};
 use crate::envelope::{API_VERSION, Envelope};
 use crate::error::{Error, Result, Status};
+use crate::guest::output_ended;
 use crate::session::{self, new_id};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -774,9 +775,9 @@ pub fn run(host: &Host, mut r: Run) -> std::result::Result<Envelope, Failed> {
         let took = match kind {
             Kind::Stdout if r.raw => {
                 let mut o = io::stdout().lock();
-                if o.write_all(&payload).and_then(|_| o.flush()).is_err() {
+                if let Err(e) = o.write_all(&payload).and_then(|_| o.flush()) {
                     // As a local exec ends when nobody reads it any more.
-                    return Err(Error::new(Status::Cancelled, "output_closed", "nothing reads the output").into());
+                    return Err(output_ended(e.kind()).into());
                 }
                 Ok(())
             }

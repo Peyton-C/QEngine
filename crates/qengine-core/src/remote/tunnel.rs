@@ -127,7 +127,8 @@ impl Tunnel {
                     let (host, relay, running) = (self.host.clone(), self.relay.clone(), self.running.clone());
                     std::thread::spawn(move || {
                         if let Err(e) = connection(&host, &relay, sock, &running) {
-                            eprintln!("tunnel    {}", clean(&e.message));
+                            // Whoever read this may have left, and the tunnel goes on.
+                            let _ = writeln!(io::stderr(), "tunnel    {}", clean(&e.message));
                         }
                     });
                 }

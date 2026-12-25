@@ -66,6 +66,8 @@ Pass `--json` for one JSON document on stdout per command, success or failure. D
 | `timeout` | 7 |
 | `cancelled` | 8 |
 
+A command whose reader leaves, as with `| head`, still runs to its end and exits with its own code: a `start` nobody read has started, and `session list` shows it. Only `exec` without `--json` ends then, with `cancelled`, because the guest's command has nobody to write to. Output that could not be written for another reason, such as a full disk, is `output_failed`.
+
 ## Inspection
 Inspection only reads. It never sources `instance.env`: it parses the assignments `new_instance.sh` writes and people edit, including `export`, quoting and `printf %q` escapes, and rejects anything whose value depends on running code, such as `$(...)`, `$VAR`, commands, redirections or an unquoted `~`, with its line and column. Keys that would change the launcher itself, such as `PATH`, `QEMU_DIR` or `OPTIND`, make the instance invalid.
 

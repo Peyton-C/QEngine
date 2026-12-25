@@ -4,6 +4,9 @@
 //! stdout, success or failure, and diagnostics go to stderr. Without it the same
 //! result is printed for people. The exit code follows the result's status.
 
+#[macro_use]
+mod out;
+
 mod build_cmd;
 mod guest_cmd;
 mod host_cmd;
@@ -482,7 +485,7 @@ fn main() {
             }
             if structured {
                 let message = e.render().to_string();
-                eprint!("{message}");
+                eprintln!("{}", message.trim_end_matches('\n'));
                 let first = message
                     .lines()
                     .next()
@@ -528,5 +531,13 @@ fn main() {
         }
     };
     delivery.give(&envelope);
+    if let Some(why) = out::undelivered() {
+        eprintln!("error[output_failed]: the result could not be written to stdout: {why}");
+        // What the command did stands, but whoever kept its output has none.
+        std::process::exit(match envelope.exit_code() {
+            0 => qengine_core::Status::InternalError.exit_code(),
+            code => code,
+        });
+    }
     std::process::exit(envelope.exit_code());
 }

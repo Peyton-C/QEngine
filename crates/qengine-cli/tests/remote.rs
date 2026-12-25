@@ -1145,6 +1145,26 @@ fn output_a_slow_reader_takes_later_is_not_lost() {
     assert!(got == sent, "{} of {} bytes", got.len(), sent.len());
 }
 
+/// With nobody to read the reference it is told to a person by, a start is still
+/// acknowledged, runs and is found again.
+#[test]
+fn a_start_nobody_reads() {
+    let t = Two::new();
+    t.pushed("j");
+    let args = ["--host", "pi", "start", "j", "--ephemeral", "--audio-backend", "none"];
+    let mut c = t.command(&args, &[]);
+    let status = c.stdout(common::unread()).stderr(common::unread()).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    let (_, v) = t.q(&["session", "list", "--host", "pi"]);
+    let list = v["result"]["sessions"].as_array().unwrap();
+    assert_eq!((list.len(), list[0]["state"].as_str()), (1, Some("running")));
+    let id = format!("pi:{}", list[0]["id"].as_str().unwrap());
+    let mut c = t.command(&["stop", &id], &[]);
+    let status = c.stdout(common::unread()).stderr(common::unread()).status().unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(t.q(&["session", "inspect", &id]).1["result"]["state"], "exited");
+}
+
 /// A client that is killed: what it ran for itself ends with it, what it
 /// changes is finished.
 #[test]

@@ -83,6 +83,10 @@ fn notes(label: &str, list: &Value) {
 
 pub fn print(env: &Envelope) {
     if let Some(err) = &env.error {
+        // `exec ... | head` got what it wanted.
+        if err.code == qengine_core::guest::OUTPUT_CLOSED {
+            return;
+        }
         // A closed stderr is no reason to panic, which would change the exit code.
         let mut to = std::io::stderr();
         let _ = writeln!(to, "error[{}]: {}", err.code, err.message);

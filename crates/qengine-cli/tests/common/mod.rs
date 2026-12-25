@@ -299,6 +299,13 @@ impl Drop for S {
     }
 }
 
+/// A stream nobody reads, as stdout is after `| head` has gone.
+#[allow(dead_code)]
+pub fn unread() -> std::process::Stdio {
+    let (ours, _) = std::os::unix::net::UnixStream::pair().unwrap();
+    std::os::fd::OwnedFd::from(ours).into()
+}
+
 /// A port below every OS's ephemeral range, so nothing hands it out meanwhile,
 /// starting from a block chosen by PID so concurrent test runs stay apart.
 pub fn free_port() -> u16 {

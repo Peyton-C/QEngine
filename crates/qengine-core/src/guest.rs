@@ -766,7 +766,7 @@ pub fn run_streaming(
         let mut chunk = [0u8; 65536];
         loop {
             match from.read(&mut chunk) {
-                Ok(0) => break,
+                Ok(0) => return None,
                 Ok(n) => {
                     live.busy.store(true, Ordering::Release);
                     live.bytes.fetch_add(n as u64, Ordering::AcqRel);
@@ -774,12 +774,12 @@ pub fn run_streaming(
                     live.busy.store(false, Ordering::Release);
                     // Whoever read it left: ssh finds its pipe closed, as it
                     // would with ours.
-                    if shown.is_err() {
-                        break;
+                    if let Err(e) = shown {
+                        return Some(e.kind());
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => break,
+                Err(_) => return None,
             }
         }
     });
@@ -815,9 +815,7 @@ pub fn run_streaming(
     let (status, timed_out) =
         wait_ssh(&mut child, deadline, &streams, || 0).map_err(|e| Error::internal("wait_failed", e.to_string()))?;
     // Out of time is out of time, also for a reader that is not reading.
-    if !timed_out {
-        let _ = out.join();
-    }
+    let unread = if timed_out { None } else { out.join().unwrap_or(None) };
     let (seen, rc, tail) = t.join().unwrap_or((false, None, Vec::new()));
     if timed_out {
         return Err(Error::timeout(
@@ -825,20 +823,48 @@ pub fn run_streaming(
             "the guest command did not finish in time",
         ));
     }
+    // Output that was lost, as to a full disk, is not what the command's own status
+    // says of it, whether it was done by then or ended by it.
+    if seen && let Some(why) = unread.filter(|w| *w != std::io::ErrorKind::BrokenPipe) {
+        return Err(output_ended(why));
+    }
     match classify(seen, rc, status.and_then(|s| s.code())) {
+        // SIGPIPE, as a command here has it from a pipe nobody reads.
+        Marked::Status(141) if unread == Some(std::io::ErrorKind::BrokenPipe) => {
+            Err(output_ended(std::io::ErrorKind::BrokenPipe))
+        }
         Marked::Status(code) => Ok(to_output(code, Vec::new(), Vec::new(), false, started)),
         Marked::NotStarted => Err(transport_error(
             "guest_unreachable",
             r,
             String::from_utf8_lossy(&tail).trim(),
         )),
-        Marked::Lost => Err(transport_error(
-            "connection_lost",
-            r,
-            "the connection ended before the command reported its status",
-        )),
+        // Ended from here, by not taking any more of its output.
+        Marked::Lost => Err(match unread {
+            Some(why) => output_ended(why),
+            None => transport_error(
+                "connection_lost",
+                r,
+                "the connection ended before the command reported its status",
+            ),
+        }),
     }
 }
+
+/// What a streamed command ends with when our own stdout stopped taking its
+/// output: `output_closed`, which nobody is told of, when its reader left.
+pub fn output_ended(why: std::io::ErrorKind) -> Error {
+    match why {
+        std::io::ErrorKind::BrokenPipe => Error::new(Status::Cancelled, OUTPUT_CLOSED, "nothing reads the output"),
+        why => Error::new(
+            Status::InternalError,
+            "output_failed",
+            format!("the output could not be written to stdout: {why}"),
+        ),
+    }
+}
+
+pub const OUTPUT_CLOSED: &str = "output_closed";
 
 /// argv as one guest shell command line.
 pub fn argv_command(argv: &[String]) -> String {
@@ -2558,14 +2584,16 @@ pub fn unit_probe_script(unit: &str) -> String {
     format!("u={}\n{UNIT_PROBE}", shell_quote(unit))
 }
 
-/// The probe of the unit in $u. It leaves the processes' PIDs in $l.
+/// The probe of the unit in $u. It leaves the processes' PIDs in $l. The newline
+/// in a pattern is quoted, or busybox 1.24.1 and 1.27.2 (SC5000 1.0.1, Prime 4
+/// 1.3.3) refuse the whole script with "missing '}'".
 const UNIT_PROBE: &str = r#"echo "boot_id=$(cat /proc/sys/kernel/random/boot_id)"
 echo "uptime=$(cut -d' ' -f1 /proc/uptime)"
 i=$(systemctl show "$u" -p LoadState -p ActiveState -p SubState -p NRestarts -p MainPID -p ControlGroup)
 echo "$i"
 cg=
-case "$i" in *ControlGroup=*) cg=${i#*ControlGroup=}; cg=${cg%%
-*} ;; esac
+case "$i" in *ControlGroup=*) cg=${i#*ControlGroup=}; cg=${cg%%"
+"*} ;; esac
 f=
 if [ -n "$cg" ]; then
   for c in /sys/fs/cgroup$cg/cgroup.procs /sys/fs/cgroup/systemd$cg/cgroup.procs /sys/fs/cgroup/unified$cg/cgroup.procs; do
@@ -3319,6 +3347,52 @@ mod tests {
                 .is_none()
         );
         assert!(parse_unit_probe("x", "nothing").is_err());
+    }
+
+    /// The probe run for real, on a cgroup of this process's own making.
+    /// GUEST_SHELL names a guest's own shell to run it with besides.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_unit_probe_runs_in_old_shells() {
+        let dir = std::env::temp_dir().join(format!("qengine-unit-probe-{}", std::process::id()));
+        fs::create_dir_all(dir.join("cg/system.slice/x.service")).unwrap();
+        let me = std::process::id();
+        fs::write(dir.join("cg/system.slice/x.service/cgroup.procs"), format!("{me}\n")).unwrap();
+        let show = "LoadState=loaded\nActiveState=active\nSubState=running\nNRestarts=0\nMainPID=7\nControlGroup=/system.slice/x.service\nAfter=y";
+        let stub = format!("systemctl() {{ printf '%s\\n' '{show}'; }}\n");
+        let script =
+            stub + &unit_probe_script("x.service").replace("/sys/fs/cgroup$cg", &format!("{}/cg$cg", dir.display()));
+        let mut shells = vec!["sh".to_string()];
+        shells.extend(std::env::var("GUEST_SHELL"));
+        for shell in shells {
+            let o = Command::new(&shell).args(["-c", &script]).output().unwrap();
+            let text = String::from_utf8_lossy(&o.stdout);
+            assert!(o.status.success(), "{shell}: {}", String::from_utf8_lossy(&o.stderr));
+            let p = parse_unit_probe("x.service", &text).unwrap();
+            assert_eq!(p.control_group, "/system.slice/x.service", "{shell}");
+            assert!(p.active() && p.procs_complete, "{shell}: {text}");
+            assert_eq!(p.procs.len(), 1, "{shell}: {text}");
+            assert_eq!(p.procs[0].pid as u32, me);
+            assert!(p.procs[0].start_ticks > 0, "{shell}: {text}");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Nothing in it is what busybox 1.24.1 and 1.27.2 refuse: a newline in a ${}
+    /// that no quote holds.
+    #[test]
+    fn the_unit_probe_quotes_its_newlines() {
+        for s in [
+            unit_probe_script("engine.service"),
+            look_script(None, &engine_app(), true),
+        ] {
+            for body in s.split("${").skip(1) {
+                let body = &body[..body.find('}').unwrap()];
+                for (n, _) in body.match_indices('\n') {
+                    assert_eq!(body[..n].matches('"').count() % 2, 1, "a bare newline in ${{{body}}}");
+                }
+            }
+        }
     }
 
     /// A path with a space comes through whole, and a wrapper or helper beside

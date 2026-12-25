@@ -39,7 +39,7 @@ scripts/test/deploy.sh user@host prime4-5.3.0
 scripts/test/trial.sh -H user@host prime4-5.3.0 60
 ```
 
-With `-H`, the taps go from the Mac over VNC, through an ssh tunnel that `trial.sh` opens and closes itself, and the capture is checked on the host. The guest's VNC does not have to listen beyond the host's loopback any more, so boot it there with `LISTEN_ADDR=127.0.0.1 scripts/test/boot.sh NAME` to keep it off the network. Only one guest runs on a host at a time, as every guest uses the same serial and monitor ports. Override them with `SERIAL_PORT` and `MONITOR_PORT` to run more.
+With `-H`, the taps go from the Mac over VNC, through an ssh tunnel that `trial.sh` opens and closes itself, and the capture is checked on the host. `boot.sh` keeps the guest's VNC and ssh port on the host's loopback, so `tap.sh` needs a tunnel of your own, such as `ssh -L 5942:127.0.0.1:5942 user@host`. Set `LISTEN_ADDR` to listen elsewhere. Only one guest runs on a host at a time, as every guest uses the same serial and monitor ports. Override them with `SERIAL_PORT` and `MONITOR_PORT` to run more.
 
 ## Things to know
 - Engine ignores touch for about 90 to 110 s after it starts or restarts. `trial.sh` waits that out after `setenv.sh`, and nowhere else.

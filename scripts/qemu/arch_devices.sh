@@ -66,6 +66,32 @@ fi
 # other caller.
 SCREEN_W="${SCREEN_W:-1280}" SCREEN_H="${SCREEN_H:-800}"
 
+# Whether this QEMU can run a guest under KVM here.
+#
+# Asked of QEMU rather than inferred from uname, because which binary can use KVM
+# is a packaging decision and distributions differ. `-accel help` answers it
+# exactly: QEMU only compiles KVM into a target when the host can host it, so the
+# same qemu-system-aarch64 lists "kvm tcg" on an arm64 host and "tcg" alone on
+# x86_64 -- verified on both. That also means a distribution shipping a KVM-enabled
+# qemu-system-arm is picked up here without this needing to know about it.
+#
+# /dev/kvm is checked too: the binary advertising KVM says nothing about whether
+# this kernel exposes a usable device (containers and hosts with virtualization
+# disabled do not) or lets this user at it.
+_kvm_ok() {
+    [ "$(uname -s)" = Linux ] &&
+        "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm &&
+        [ -w /dev/kvm ] && [ -r /dev/kvm ]
+}
+
+# Said only where KVM was to be expected: a PC has no other way to run an ARM guest.
+_say_tcg() {
+    case "$(uname -s):$(uname -m)" in
+        Linux:aarch64|Linux:arm64)
+            echo "KVM is not available to this QEMU or this user, so the guest runs under TCG, many times slower." >&2 ;;
+    esac
+}
+
 case "$ARCH" in
     arm64)
         MACHINE="virt,highmem=on"
@@ -180,18 +206,6 @@ case "$ARCH" in
         # Apple Silicon stays on TCG deliberately: M-series cores dropped AArch32
         # entirely, so HVF cannot run a 32-bit guest there at all.
         #
-        # Asked of QEMU rather than inferred from uname, because which binary can
-        # use KVM is a packaging decision and distributions differ. `-accel help`
-        # answers it exactly: QEMU only compiles KVM into a target when the host
-        # can host it, so the same qemu-system-aarch64 lists "kvm tcg" on an arm64
-        # host and "tcg" alone on x86_64 -- verified on both. That also means a
-        # distribution shipping a KVM-enabled qemu-system-arm is picked up here
-        # without this needing to know about it.
-        #
-        # /dev/kvm is checked too: the binary advertising KVM says nothing about
-        # whether this kernel exposes a usable device (containers and hosts with
-        # virtualization disabled do not).
-        #
         # The CPU model comes from the target the binary runs, which its name
         # states outright. A 64-bit target needs AArch64 explicitly switched off to
         # give a 32-bit vCPU; a 32-bit target is already 32-bit and has no such
@@ -202,13 +216,7 @@ case "$ARCH" in
         # from the environment. The accelerator is settled first, since TCG
         # refuses `host` and ACCEL=tcg is what gets a guest going on a core
         # without AArch32.
-        _kvm_ok=0
-        if [ "$(uname -s)" = Linux ] &&
-           "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm &&
-           [ -w /dev/kvm ] && [ -r /dev/kvm ]; then
-            _kvm_ok=1
-        fi
-        if [ "$_kvm_ok" = 1 ]; then
+        if _kvm_ok; then
             ACCEL="${ACCEL:-kvm}"
             case "$ACCEL:${QEMU_BIN##*/}" in
                 kvm:*aarch64*|kvm,*:*aarch64*|hvf:*aarch64*|hvf,*:*aarch64*)
@@ -217,6 +225,7 @@ case "$ARCH" in
                     CPU="${CPU:-host}" ;;
             esac
         else
+            [ -n "${ACCEL:-}" ] || _say_tcg
             ACCEL="${ACCEL:-tcg}"
         fi
         CPU="${CPU:-$ARCH_CPU_DEFAULT}"

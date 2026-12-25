@@ -40,7 +40,9 @@ use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Where the guest runs the session's sshd from, and keeps its keys.
@@ -59,12 +61,99 @@ pub struct Bounded {
 /// trailer at the very end of stderr survives output too large to hold.
 const TAIL: usize = 4096;
 
+/// What the threads that read a guest command's streams tell the one waiting for
+/// ssh. ssh stays for as long as anything in the guest holds the command's
+/// output open, a daemon it left behind say, so its end is not the command's.
+#[derive(Default)]
+struct Streams {
+    /// The status marker has arrived.
+    ended: AtomicBool,
+    bytes: AtomicU64,
+    /// Output is on its way out of here, to whoever reads it at their own pace.
+    busy: AtomicBool,
+}
+
+/// How long the streams have to be silent once the command has ended. What it
+/// wrote can still be on its way, since the marker comes by the other stream.
+const DRAINED: Duration = Duration::from_secs(2);
+
+/// And how long ssh is given at most from there, for a daemon that never stops
+/// writing. Time spent handing output on does not count.
+const DRAIN_AT_MOST: Duration = Duration::from_secs(10);
+
+/// Wait for ssh to end, or for the command to have and its output with it, or
+/// for the deadline. Ssh's own status if it ended by itself, and whether time
+/// ran out. `written` is a count of what does not come through here.
+fn wait_ssh(
+    child: &mut Child,
+    deadline: Option<Instant>,
+    streams: &Streams,
+    written: impl Fn() -> u64,
+) -> std::io::Result<(Option<ExitStatus>, bool)> {
+    const TICK: Duration = Duration::from_millis(20);
+    let (mut quiet, mut open, mut size) = (Duration::ZERO, Duration::ZERO, 0);
+    loop {
+        if let Some(s) = child.try_wait()? {
+            return Ok((Some(s), false));
+        }
+        if streams.ended.load(Ordering::Acquire) && !streams.busy.load(Ordering::Acquire) {
+            let now = streams.bytes.load(Ordering::Acquire) + written();
+            quiet = if now == size { quiet + TICK } else { Duration::ZERO };
+            size = now;
+            open += TICK;
+        }
+        let over = quiet >= DRAINED || open >= DRAIN_AT_MOST;
+        if over || deadline.is_some_and(|d| Instant::now() >= d) {
+            let _ = child.kill();
+            let _ = child.wait();
+            // A command that ended in time did so, whatever still holds ssh.
+            return Ok((None, !over && !streams.ended.load(Ordering::Acquire)));
+        }
+        std::thread::sleep(TICK);
+    }
+}
+
+/// Looks for the status marker's line in stderr as it arrives, however much of
+/// it is kept.
+struct EndWatch {
+    mark: Vec<u8>,
+    held: Vec<u8>,
+    streams: Arc<Streams>,
+}
+
+impl EndWatch {
+    fn new(w: &Wrapped, streams: &Arc<Streams>) -> EndWatch {
+        EndWatch {
+            mark: format!("{} ", w.end).into_bytes(),
+            held: Vec::new(),
+            streams: streams.clone(),
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        if self.streams.ended.load(Ordering::Acquire) {
+            return;
+        }
+        self.held.extend_from_slice(bytes);
+        match self.held.windows(self.mark.len()).position(|x| x == self.mark) {
+            Some(at) if self.held[at..].contains(&b'\n') => self.streams.ended.store(true, Ordering::Release),
+            Some(at) => drop(self.held.drain(..at)),
+            None => {
+                let keep = self.held.len().min(self.mark.len());
+                self.held.drain(..self.held.len() - keep);
+            }
+        }
+    }
+}
+
 /// Read a stream to its end, keeping `cap` bytes. Past the cap the last
 /// TAIL bytes are kept too and appended after a newline when `keep_tail`.
 fn reader_thread(
     mut r: impl Read + Send + 'static,
     cap: usize,
     keep_tail: bool,
+    streams: Arc<Streams>,
+    mut end: Option<EndWatch>,
 ) -> std::thread::JoinHandle<(Vec<u8>, bool)> {
     std::thread::spawn(move || {
         let mut out = Vec::new();
@@ -75,6 +164,10 @@ fn reader_thread(
             match r.read(&mut buf) {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
+                    streams.bytes.fetch_add(n as u64, Ordering::AcqRel);
+                    if let Some(e) = &mut end {
+                        e.feed(&buf[..n]);
+                    }
                     let mut rest = &buf[..n];
                     if out.len() < cap {
                         let take = n.min(cap - out.len());
@@ -133,20 +226,23 @@ impl<R: Read> Read for Watched<R> {
     }
 }
 
-/// Run a command to completion or until the deadline, when it is killed. Output
-/// beyond `cap` bytes per stream is read and dropped.
-pub fn run_bounded(cmd: &mut Command, deadline: Option<Instant>, cap: usize) -> std::io::Result<Bounded> {
-    bounded(cmd, deadline, cap, None)
-}
-
-fn bounded(cmd: &mut Command, deadline: Option<Instant>, cap: usize, cue: Option<Cue>) -> std::io::Result<Bounded> {
+/// Run the wrapped command to its end or until the deadline, when ssh is killed.
+/// Output beyond `cap` bytes per stream is read and dropped.
+fn bounded(
+    cmd: &mut Command,
+    w: &Wrapped,
+    deadline: Option<Instant>,
+    cap: usize,
+    cue: Option<Cue>,
+) -> std::io::Result<Bounded> {
+    let streams = Arc::new(Streams::default());
     cmd.stdin(if cue.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
     let stdout = child.stdout.take().expect("piped");
     let out = match cue {
-        None => reader_thread(stdout, cap, false),
+        None => reader_thread(stdout, cap, false, streams.clone(), None),
         Some(Cue { ready, go }) => {
             let mut stdin = child.stdin.take().expect("piped");
             // Ends with the caller's half of the cue, whatever became of ssh.
@@ -160,23 +256,18 @@ fn bounded(cmd: &mut Command, deadline: Option<Instant>, cap: usize, cue: Option
                 seen: Vec::new(),
                 ready: Some(ready),
             };
-            reader_thread(from, cap, false)
+            reader_thread(from, cap, false, streams.clone(), None)
         }
     };
-    let err = reader_thread(child.stderr.take().expect("piped"), cap, true);
-    let mut timed_out = false;
-    let status = loop {
-        if let Some(s) = child.try_wait()? {
-            break Some(s);
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            let _ = child.kill();
-            let _ = child.wait();
-            timed_out = true;
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let end = EndWatch::new(w, &streams);
+    let err = reader_thread(
+        child.stderr.take().expect("piped"),
+        cap,
+        true,
+        streams.clone(),
+        Some(end),
+    );
+    let (status, timed_out) = wait_ssh(&mut child, deadline, &streams, || 0)?;
     let (stdout, t1) = out.join().unwrap_or_default();
     let (stderr, t2) = err.join().unwrap_or_default();
     Ok(Bounded {
@@ -528,6 +619,11 @@ fn to_output(code: i32, stdout: Vec<u8>, stderr: Vec<u8>, truncated: bool, start
     }
 }
 
+/// The end of what a command that ran out of time had said.
+fn last_text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(TAIL)..]).into_owned()
+}
+
 /// Run a shell command in the guest and capture its output. Ok whatever the
 /// command's own status; Err only when the transport failed or time ran out.
 pub fn run(r: &Record, target: &SshTarget, cmd: &str, deadline: Instant, cap: usize) -> Result<GuestOutput> {
@@ -548,7 +644,7 @@ pub fn run_on_cue(
         .saturating_duration_since(Instant::now())
         .as_secs()
         .clamp(1, 30);
-    let b = bounded(&mut target.command(left, &w.remote), Some(deadline), cap, cue)
+    let b = bounded(&mut target.command(left, &w.remote), &w, Some(deadline), cap, cue)
         .map_err(|e| Error::transport("ssh_unavailable", format!("running ssh: {e}")))?;
     let (seen, rc, stderr) = unmark(&b.stderr, &w);
     if b.timed_out {
@@ -556,7 +652,11 @@ pub fn run_on_cue(
             "guest_command_timeout",
             format!("the guest command did not finish in time (session {})", r.id),
         )
-        .with_details(json!({ "started": seen })));
+        .with_details(json!({
+            "started": seen,
+            "stdout": last_text(&b.stdout),
+            "stderr": last_text(&stderr),
+        })));
     }
     match classify(seen, rc, b.status.and_then(|s| s.code())) {
         Marked::Status(code) => Ok(to_output(code, b.stdout, stderr, b.truncated, started)),
@@ -594,23 +694,21 @@ pub fn run_into(r: &Record, target: &SshTarget, cmd: &str, deadline: Instant, ou
     let mut child = c
         .spawn()
         .map_err(|e| Error::transport("ssh_unavailable", format!("running ssh: {e}")))?;
-    let err = reader_thread(child.stderr.take().expect("piped"), 1 << 20, true);
-    let mut timed_out = false;
-    let status = loop {
-        if let Ok(Some(s)) = child.try_wait() {
-            break Some(s);
-        }
-        if Instant::now() >= deadline {
-            let _ = child.kill();
-            let _ = child.wait();
-            timed_out = true;
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let streams = Arc::new(Streams::default());
+    let end = EndWatch::new(&w, &streams);
+    let err = reader_thread(
+        child.stderr.take().expect("piped"),
+        1 << 20,
+        true,
+        streams.clone(),
+        Some(end),
+    );
+    let size = || out.metadata().map(|m| m.len()).unwrap_or(0);
+    let (status, timed_out) = wait_ssh(&mut child, Some(deadline), &streams, size)
+        .map_err(|e| Error::internal("wait_failed", e.to_string()))?;
     let (stderr, _) = err.join().unwrap_or_default();
     let (seen, rc, stderr) = unmark(&stderr, &w);
-    let written = out.metadata().map(|m| m.len()).unwrap_or(0);
+    let written = size();
     if timed_out {
         return Err(Error::timeout(
             "guest_command_timeout",
@@ -653,13 +751,41 @@ pub fn run_streaming(
     let w = wrap(cmd);
     let mut c = target.command(10, &w.remote);
     c.stdin(if stdin { Stdio::inherit() } else { Stdio::null() })
-        .stdout(Stdio::inherit())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = c
         .spawn()
         .map_err(|e| Error::transport("ssh_unavailable", format!("running ssh: {e}")))?;
+    let streams = Arc::new(Streams::default());
+    // Through here rather than straight to our own stdout, or nothing would say
+    // whether the reader at its other end has had all of it.
+    let mut from = child.stdout.take().expect("piped");
+    let live = streams.clone();
+    let out = std::thread::spawn(move || {
+        let mut stdout = std::io::stdout();
+        let mut chunk = [0u8; 65536];
+        loop {
+            match from.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    live.busy.store(true, Ordering::Release);
+                    live.bytes.fetch_add(n as u64, Ordering::AcqRel);
+                    let shown = stdout.write_all(&chunk[..n]).and_then(|()| stdout.flush());
+                    live.busy.store(false, Ordering::Release);
+                    // Whoever read it left: ssh finds its pipe closed, as it
+                    // would with ours.
+                    if shown.is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => break,
+            }
+        }
+    });
     let mut err = child.stderr.take().expect("piped");
     let mut filter = Forward::new(&w);
+    let live = streams.clone();
     let t = std::thread::spawn(move || {
         let mut stderr = std::io::stderr();
         // With our own stderr closed, ssh's is still read to its end: the
@@ -672,7 +798,13 @@ pub fn run_streaming(
         loop {
             match err.read(&mut chunk) {
                 Ok(0) => break,
-                Ok(n) => show(&filter.feed(&chunk[..n])),
+                Ok(n) => {
+                    live.bytes.fetch_add(n as u64, Ordering::AcqRel);
+                    show(&filter.feed(&chunk[..n]));
+                    if filter.rc.is_some() {
+                        live.ended.store(true, Ordering::Release);
+                    }
+                }
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => break,
             }
@@ -680,19 +812,12 @@ pub fn run_streaming(
         show(&filter.finish());
         (filter.started, filter.rc, filter.tail)
     });
-    let mut timed_out = false;
-    let status = loop {
-        if let Ok(Some(s)) = child.try_wait() {
-            break Some(s);
-        }
-        if deadline.is_some_and(|d| Instant::now() >= d) {
-            let _ = child.kill();
-            let _ = child.wait();
-            timed_out = true;
-            break None;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let (status, timed_out) =
+        wait_ssh(&mut child, deadline, &streams, || 0).map_err(|e| Error::internal("wait_failed", e.to_string()))?;
+    // Out of time is out of time, also for a reader that is not reading.
+    if !timed_out {
+        let _ = out.join();
+    }
     let (seen, rc, tail) = t.join().unwrap_or((false, None, Vec::new()));
     if timed_out {
         return Err(Error::timeout(
@@ -938,26 +1063,30 @@ impl Console {
             self.read(None, Duration::from_millis(100), line_end)?;
         }
         let text = self.take();
-        let begin = format!("{tag}BEGIN\n");
-        let (Some(b), Some(e)) = (text.find(&begin), text.rfind(&end)) else {
-            return Err(Error::timeout(
-                "serial_not_ready",
-                "the serial console did not run the command in time",
-            ));
-        };
-        if e < b {
-            return Err(Error::timeout(
-                "serial_not_ready",
-                "the serial console answered out of order",
-            ));
-        }
-        let out = text[b + begin.len()..e].to_string();
-        let rc = text[e + end.len()..]
-            .split_whitespace()
-            .next()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(-1);
-        Ok((rc, out))
+        answer(&text, tag)
+    }
+}
+
+/// The status and output of a command between its tags. The kernel can write in
+/// the middle of any line, its own text up to a newline, so what follows a tag
+/// on its line may not be the shell's: "QExBEGIN[   64.5] audit: ..." and
+/// "QExEND 0[   64.5] audit: ...". A status with no digit to it is no answer,
+/// never a failed command.
+fn answer(text: &str, tag: &str) -> Result<(i32, String)> {
+    let not_ready = |why: &str| Error::timeout("serial_not_ready", why);
+    let (begin, end) = (format!("{tag}BEGIN"), format!("{tag}END "));
+    let (Some(b), Some(e)) = (text.find(&begin), text.rfind(&end)) else {
+        return Err(not_ready("the serial console did not run the command in time"));
+    };
+    let from = text[b..].find('\n').map_or(text.len(), |n| b + n + 1);
+    if e < from {
+        return Err(not_ready("the serial console answered out of order"));
+    }
+    let status = &text[e + end.len()..];
+    let digits = status.find(|c: char| !c.is_ascii_digit()).unwrap_or(status.len());
+    match status[..digits].parse() {
+        Ok(rc) => Ok((rc, text[from..e].to_string())),
+        Err(_) => Err(not_ready("the serial console gave no status for the command")),
     }
 }
 
@@ -975,8 +1104,15 @@ fn wants_login(seen: &str) -> bool {
     login.is_some_and(|l| shell.is_none_or(|p| l > p))
 }
 
-/// Whether this boot has put a login or shell prompt on the console. A session's
-/// log runs on across the guest's reboots, so only the last kernel's part counts.
+/// The part of a session's console log that is this boot's. It runs on across the
+/// guest's reboots, and between the reset and the kernel's first line only where
+/// it was at the reset tells the old boot's prompt from this one's.
+fn this_boot<'a>(r: &Record, log: &'a [u8]) -> &'a [u8] {
+    &log[(r.reset_log as usize).min(log.len())..]
+}
+
+/// Whether this boot has put a login or shell prompt on the console. Only the last
+/// kernel's part of the log counts.
 fn prompt_seen(log: &str) -> bool {
     let boot = &log[log.rfind("Booting Linux on").unwrap_or(0)..];
     boot.contains("login:") || boot.lines().last().is_some_and(|l| l.trim_end().ends_with('#'))
@@ -986,17 +1122,27 @@ fn prompt_seen(log: &str) -> bool {
 /// session's log starts empty, so until it resets its snapshot says.
 pub fn prompt_shown(r: &Record) -> bool {
     r.restored().is_some_and(|v| v.prompt_seen)
-        || fs::read(&r.paths.serial_log).is_ok_and(|l| prompt_seen(&String::from_utf8_lossy(&l)))
+        || fs::read(&r.paths.serial_log).is_ok_and(|l| prompt_seen(&String::from_utf8_lossy(this_boot(r, &l))))
 }
 
 /// How long a console says nothing before it is tried without a prompt.
 const CONSOLE_QUIET: Duration = Duration::from_secs(30);
 
-/// Whether to type at a console whose log is this and has not grown for
-/// `quiet`. An empty log is a guest not yet booted, except after a restore,
-/// where the guest said it all to its origin.
-fn may_type(log: &[u8], quiet: Duration, restored: bool) -> bool {
-    prompt_seen(&String::from_utf8_lossy(log)) || ((restored || !log.is_empty()) && quiet >= CONSOLE_QUIET)
+/// Whether to type at a console whose log for this boot is this and has not grown
+/// for `quiet`. An empty log is a guest not yet booted, unless it `ran` before:
+/// restored, it said it all to its origin, and after a reset that was seen late
+/// what it said counts as the old boot's.
+fn may_type(log: &[u8], quiet: Duration, ran: bool) -> bool {
+    prompt_seen(&String::from_utf8_lossy(log)) || ((ran || !log.is_empty()) && quiet >= CONSOLE_QUIET)
+}
+
+/// Which boot the console is in: the resets so far, and where the last kernel began
+/// in the log, which shows one whose event was missed.
+fn console_boot(r: &Record, attempt: Option<u32>) -> Result<(u32, Option<usize>)> {
+    let now = still(r, attempt)?;
+    let log = fs::read(&r.paths.serial_log).unwrap_or_default();
+    let mark = b"Booting Linux on";
+    Ok((now.resets, log.windows(mark.len()).rposition(|w| w == mark)))
 }
 
 /// Wait, typing nothing, until the guest has shown a prompt. What is typed before
@@ -1006,21 +1152,23 @@ fn may_type(log: &[u8], quiet: Duration, restored: bool) -> bool {
 /// when left alone until the prompt. A console gone quiet for CONSOLE_QUIET
 /// without a prompt this knows is tried anyway, and so is one with no log.
 fn await_prompt(r: &Record, attempt: Option<u32>, deadline: Instant) -> Result<()> {
-    if r.restored().is_some_and(|v| v.prompt_seen) {
-        return Ok(());
-    }
     let mut size = 0;
     let mut changed = Instant::now();
     while Instant::now() < deadline {
-        still(r, attempt)?;
+        // Each time as it is now: the guest may reboot while this waits.
+        let r = &still(r, attempt)?;
+        if r.restored().is_some_and(|v| v.prompt_seen) {
+            return Ok(());
+        }
         let Ok(log) = std::fs::read(&r.paths.serial_log) else {
             return Ok(());
         };
+        let log = this_boot(r, &log);
         if log.len() != size {
             size = log.len();
             changed = Instant::now();
         }
-        if may_type(&log, changed.elapsed(), r.restored().is_some()) {
+        if may_type(log, changed.elapsed(), r.restored().is_some() || r.resets > 0) {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(500).min(deadline.saturating_duration_since(Instant::now())));
@@ -1029,23 +1177,6 @@ fn await_prompt(r: &Record, attempt: Option<u32>, deadline: Instant) -> Result<(
         "serial_not_ready",
         format!("session {} showed no prompt on its serial console in time", r.id),
     ))
-}
-
-/// Wait for a shell on the serial console, logging in when asked.
-fn serial_ready(r: &Record, attempt: Option<u32>, deadline: Instant) -> Result<(Console, u128)> {
-    let (c, _, ms) = on_console(r, attempt, deadline, false, |c| {
-        let (rc, out) = c.run("true", deadline.min(Instant::now() + Duration::from_secs(8)))?;
-        if rc == 0 {
-            Ok(())
-        } else {
-            Err(Error::new(
-                Status::GuestFailure,
-                "serial_not_ready",
-                format!("`true` returned {rc}: {out}"),
-            ))
-        }
-    })?;
-    Ok((c, ms))
 }
 
 /// What would fail the same way again, however often the console is tried.
@@ -1068,16 +1199,29 @@ fn on_console<T>(
     mut work: impl FnMut(&mut Console) -> Result<T>,
 ) -> Result<(Console, T, u128)> {
     let started = Instant::now();
-    await_prompt(r, attempt, deadline)?;
     let told = |e: &Error| TOLD.contains(&e.code.as_str());
     let mut last_err: Option<Error> = None;
+    let mut ready = None;
     while Instant::now() < deadline {
-        still(r, attempt)?;
+        // Once for each boot, since the guest may have rebooted since the last try.
+        let boot = console_boot(r, attempt)?;
+        if ready != Some(boot) {
+            match await_prompt(r, attempt, deadline) {
+                Ok(()) => ready = Some(console_boot(r, attempt)?),
+                Err(_) if last_err.is_some() && Instant::now() >= deadline => break,
+                Err(e) => return Err(e),
+            }
+        }
         match Console::connect(&r.paths.serial).and_then(|mut c| {
             if std::mem::take(&mut wake) {
                 c.wake(deadline)?;
             }
             c.login(deadline)?;
+            // The newline a login begins with is all a guest that reset just now
+            // has been sent.
+            if Some(console_boot(r, attempt)?) != ready {
+                return Err(Error::timeout("serial_not_ready", "the guest reset during the login"));
+            }
             let done = work(&mut c)?;
             Ok((c, done))
         }) {
@@ -1101,7 +1245,7 @@ fn on_console<T>(
 }
 
 /// Whether the session, and the restore attempt this works for, still goes on.
-fn still(r: &Record, attempt: Option<u32>) -> Result<()> {
+fn still(r: &Record, attempt: Option<u32>) -> Result<Record> {
     let now = session::read_record(&r.paths.dir)?;
     if session::effective_state(&now).terminal() {
         return Err(session_over(r));
@@ -1109,7 +1253,7 @@ fn still(r: &Record, attempt: Option<u32>) -> Result<()> {
     if attempt.is_some() {
         in_attempt(&now, attempt)?;
     }
-    Ok(())
+    Ok(now)
 }
 
 /// An attempt is over once another has begun, it has ended or its QEMU has, or
@@ -1365,8 +1509,11 @@ fn prepare_boot(r: &Record, req: &PrepareRequest, started: Instant, deadline: In
     {
         let mut access = r.access.clone().expect("from_record checked it");
         if access.method == "session_sshd" {
-            let journal = start_journal(r, &t, journal_from(r).as_deref(), deadline);
-            if journal != access.journal {
+            let journal = start_journal(r, &t, &boot, journal_from(r).as_deref(), deadline);
+            if journal == "none" && gone(r, &t, &boot) {
+                return prepare_next_boot(r, req, started, deadline);
+            }
+            if journal != access.journal || access.boot_id.as_deref() != Some(boot.as_str()) {
                 access = record_access(
                     r,
                     attempt,
@@ -1393,9 +1540,15 @@ fn prepare_boot(r: &Record, req: &PrepareRequest, started: Instant, deadline: In
 
     let key = session_key(r)?;
     let pubkey = read_pubkey(&key)?;
-    let (mut console, serial_ms) = serial_ready(r, attempt, deadline)?;
-    let (rc, out) = console.run(&sshd_script(&pubkey, None), deadline)?;
-    let host_key = started_sshd(rc, &out)?;
+    let waited = Instant::now();
+    let mut serial_ms = 0;
+    let (console, host_key, _) = on_console(r, attempt, deadline, false, |c| {
+        // Something short first, which says soon whether there is a shell.
+        c.run("true", soon(deadline, 8))?;
+        serial_ms = waited.elapsed().as_millis();
+        let (rc, out) = c.run(&sshd_script(&pubkey, None), deadline)?;
+        started_sshd(rc, &out)
+    })?;
     let target = SshTarget::session(r, key, true)?;
     pin_host_key(&target, &host_key)?;
     // Let go of the console: while a client is connected and not reading, a
@@ -1405,7 +1558,10 @@ fn prepare_boot(r: &Record, req: &PrepareRequest, started: Instant, deadline: In
     // log.
     drop(console);
     let (boot, nic) = ssh_in(r, &target, attempt, deadline)?;
-    let journal = start_journal(r, &target, journal_from(r).as_deref(), deadline);
+    let journal = start_journal(r, &target, &boot, journal_from(r).as_deref(), deadline);
+    if journal == "none" && gone(r, &target, &boot) {
+        return prepare_next_boot(r, req, started, deadline);
+    }
     // An interface configured earlier in this boot is still that.
     let kept = r
         .access
@@ -1432,6 +1588,24 @@ fn prepare_boot(r: &Record, req: &PrepareRequest, started: Instant, deadline: In
         access,
         restored: None,
     })
+}
+
+/// Whether SSH no longer reaches this boot of the guest. A JC11S 5.4.0 that was
+/// already on its way down let SSH in once more and then answered nothing, and
+/// access was reported for a boot that was over.
+fn gone(r: &Record, t: &SshTarget, boot: &str) -> bool {
+    !ssh_works(r, t, Duration::from_secs(10)).is_ok_and(|b| b == boot)
+}
+
+/// prepare_boot again, for the boot the guest is on its way to.
+fn prepare_next_boot(r: &Record, req: &PrepareRequest, started: Instant, deadline: Instant) -> Result<Prepared> {
+    if Instant::now() >= deadline {
+        return Err(Error::timeout(
+            "guest_access_timeout",
+            "the guest stopped answering over SSH while access was being prepared, as when it reboots",
+        ));
+    }
+    prepare_boot(&still(r, req.attempt)?, req, started, deadline)
 }
 
 fn read_pubkey(key: &Path) -> Result<String> {
@@ -1477,16 +1651,37 @@ fn sshd_script(pubkey: &str, sent: Option<&str>) -> String {
 
 /// The host key sshd_script printed, once sshd runs with it.
 fn started_sshd(rc: i32, out: &str) -> Result<String> {
+    if rc != 0 {
+        return Err(Error::new(
+            Status::GuestFailure,
+            "sshd_failed",
+            format!("starting sshd in the guest failed ({rc}): {}", out.trim()),
+        ));
+    }
+    // A kernel message in the middle of the line, which begins with "[", would be
+    // pinned as part of the key and SSH never get in.
+    let whole = |k: &&str| {
+        let mut words = k.split_whitespace();
+        let kind = words
+            .next()
+            .is_some_and(|w| w.starts_with("ssh-") && w.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        kind && words
+            .next()
+            .is_some_and(|w| w.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))
+    };
     out.lines()
         .find_map(|l| l.trim().strip_prefix("qengine-hostkey "))
         .map(str::trim)
-        .filter(|k| rc == 0 && k.starts_with("ssh-"))
+        .filter(whole)
         .map(str::to_string)
         .ok_or_else(|| {
             Error::new(
                 Status::GuestFailure,
-                "sshd_failed",
-                format!("starting sshd in the guest failed ({rc}): {}", out.trim()),
+                "host_key_garbled",
+                format!(
+                    "sshd runs in the guest, but its host key did not arrive whole: {}",
+                    out.trim()
+                ),
             )
         })
 }
@@ -1717,13 +1912,6 @@ fn prepare_restored(r: &Record, req: &PrepareRequest, started: Instant, deadline
         };
         send_host_key(c, private, soon(deadline, 60))?;
         let (rc, out) = c.run(&sshd_script(pubkey, Some(public)), soon(deadline, 60))?;
-        // No status to read: a kernel message broke the line it was on.
-        if rc < 0 {
-            return Err(Error::timeout(
-                "serial_not_ready",
-                "the console gave no status for sshd",
-            ));
-        }
         // The host knows the key it sent, however the guest's copy printed.
         if rc != 0 {
             started_sshd(rc, &out).map(drop)
@@ -1789,7 +1977,7 @@ fn prepare_restored(r: &Record, req: &PrepareRequest, started: Instant, deadline
     if let Ok(f) = fs::OpenOptions::new().write(true).open(&r.paths.diag_log) {
         f.set_len(0).map_err(|e| Error::io("emptying", &r.paths.diag_log, e))?;
     }
-    let journal = start_journal(r, &target, cursor.as_deref(), deadline);
+    let journal = start_journal(r, &target, &boot, cursor.as_deref(), deadline);
 
     let look = clock_look(r, &target, deadline)?;
     let resume = resume_uptime(r, &look);
@@ -2185,7 +2373,16 @@ fn parse_nic(rc: i32, out: &str, isolated: bool) -> Option<Nic> {
 /// it until the end. Idempotent within a boot. `from` starts it after an entry
 /// instead, and on a new line: a stream cut off mid-line would swallow the
 /// first entry.
-fn start_journal(r: &Record, t: &SshTarget, from: Option<&str>, deadline: Instant) -> String {
+///
+/// Both ways end in the same file, and two writers cut each other's lines to
+/// pieces, so there is only ever one: the unit is stopped before `ssh` is the
+/// answer, `ssh` stays the answer for its boot, and where neither could be made
+/// sure of it is `none`, until the next `access prepare`.
+fn start_journal(r: &Record, t: &SshTarget, boot: &str, from: Option<&str>, deadline: Instant) -> String {
+    let now = session::read_record(&r.paths.dir).ok().and_then(|r| r.access);
+    if now.is_some_and(|a| a.journal == "ssh" && a.boot_id.as_deref() == Some(boot)) {
+        return "ssh".into();
+    }
     let follow = "exec journalctl -b 0 -o json --no-pager -n all -f";
     // The port opens once at a time.
     let follow = match from {
@@ -2209,14 +2406,23 @@ if [ -e "$p" ] && command -v systemd-run >/dev/null 2>&1; then
     sleep 1
   done
 fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl stop qengine-journal 2>/dev/null
+  systemctl -q is-active qengine-journal && echo journal=none && exit 0
+fi
 echo journal=ssh"#
         .replace("@FOLLOW@", &follow);
-    let until = (Instant::now() + Duration::from_secs(10)).min(deadline.max(Instant::now() + Duration::from_secs(3)));
-    match run(r, t, &script, until, 4096) {
-        Ok(o) if o.stdout.contains("journal=virtio") => "virtio".into(),
-        Ok(_) => "ssh".into(),
-        Err(_) => "ssh".into(),
+    // More than the ten seconds of the loop, or a unit that is slow to start
+    // would never be answered for.
+    for secs in [25, 15] {
+        let until = soon(deadline.max(Instant::now() + Duration::from_secs(3)), secs);
+        if let Ok(o) = run(r, t, &script, until, 4096)
+            && let Some(how) = o.stdout.lines().find_map(|l| l.strip_prefix("journal="))
+        {
+            return how.into();
+        }
     }
+    "none".into()
 }
 
 /// One look at a unit: systemd's view of it and every process in its cgroup.
@@ -2901,6 +3107,57 @@ mod tests {
         assert!(check_unit("a;b").is_err() && check_unit("").is_err());
         assert_eq!(base64ish::encode(b"\xffab"), "/2Fi");
         assert_eq!(base64ish::encode(b"a"), "YQ==");
+    }
+
+    #[test]
+    fn a_kernel_message_on_a_line_of_ours() {
+        let rc = |text: &str| answer(text, "QEx").ok();
+        let line = "# echo QEx''BEGIN; true; echo QEx''END $?\n";
+        let ok = |rc: i32, out: &str| Some((rc, out.to_string()));
+        assert_eq!(rc(&format!("{line}QExBEGIN\na\nQExEND 0\n# ")), ok(0, "a\n"));
+        assert_eq!(rc("QExBEGIN[   64.5] audit: x\na\nQExEND 0\n"), ok(0, "a\n"));
+        assert_eq!(rc("QExBEGIN\na\nQExEND 0[   64.5] audit: x\n"), ok(0, "a\n"));
+        assert_eq!(rc("QExBEGIN\nQExEND 127[   64.5] audit: x\n"), ok(127, ""));
+        // Before the status, or in a tag: nothing that can be read as one.
+        for broken in [
+            "QExBEGIN\nQExEND [   64.5] audit: x\n0\n",
+            "QExBEGIN\nQExEN[   64.5] audit: x\nD 0\n",
+            "QExBE[   64.5] audit: x\nGIN\nQExEND 0\n",
+            "QExBEGIN",
+        ] {
+            let e = answer(broken, "QEx").unwrap_err();
+            assert_eq!(e.code, "serial_not_ready", "{broken}");
+        }
+        let key = |out: &str| started_sshd(0, out).map_err(|e| e.code);
+        let whole = "ssh-ed25519 AAAAC3Nz+/8= root@localhost";
+        assert_eq!(key(&format!("qengine-hostkey {whole}\n")), Ok(whole.into()));
+        for broken in [
+            "ssh-ed25519 AAAAC3[   64.5] audit: x",
+            "ssh-ed[   64.5] audit: x",
+            "ssh-ed25519",
+        ] {
+            assert_eq!(
+                key(&format!("qengine-hostkey {broken}\n")),
+                Err("host_key_garbled".into())
+            );
+        }
+        assert_eq!(started_sshd(1, "").unwrap_err().code, "sshd_failed");
+    }
+
+    #[test]
+    fn the_status_is_seen_however_it_arrives() {
+        let w = wrap("true");
+        let all = format!("{}\n{}\n\n{} 0\n", w.start, "x".repeat(9000), w.end);
+        for size in [1, 7, 4096, all.len()] {
+            let streams = Arc::new(Streams::default());
+            let mut e = EndWatch::new(&w, &streams);
+            let ended = |s: &Streams| s.ended.load(Ordering::Acquire);
+            let (most, last) = all.as_bytes().split_at(all.len() - 1);
+            most.chunks(size).for_each(|c| e.feed(c));
+            assert!(!ended(&streams), "before its line was whole");
+            e.feed(last);
+            assert!(ended(&streams), "in pieces of {size}");
+        }
     }
 
     #[test]

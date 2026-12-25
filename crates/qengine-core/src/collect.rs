@@ -182,6 +182,14 @@ pub fn coverage_gaps(
             gaps.push("no guest journal: guest access was never prepared, or the guest could not be asked".into())
         }
         "stream_only" => gaps.push("the guest could not be asked now; only what streamed out is covered".into()),
+        "live_truncated" => gaps.push(format!(
+            "the guest's journal did not arrive whole in time: its newest entries are {}",
+            if stream {
+                "covered only as far as they streamed out"
+            } else {
+                "not covered"
+            }
+        )),
         _ => {}
     }
     if !stream {
@@ -319,6 +327,54 @@ fn classify(msg: &str, from_systemd: bool) -> Option<Classified> {
         }
     }
     None
+}
+
+/// How the launcher's lines that classify() knows begin.
+const LAUNCHER_LINES: [&str; 13] = [
+    "Engine quit with reason:",
+    "WARNING: Unknown quit reason ",
+    "Crash with:",
+    "Unknown exit code:",
+    "Engine exited cleanly without quit reason",
+    "\\*\\*\\*\\*\\* SOFT RESET \\*\\*\\*\\*\\*",
+    "Powering off\\.",
+    "Rebooting\\.",
+    "Rebooting into update mode\\.",
+    "Starting test app\\.",
+    "Starting controller mode\\.",
+    "Switching mux",
+    // Not one of them: a message with a byte journald does not print is an array
+    // of numbers, and any of the others can be in it.
+    "[",
+];
+
+/// What quit_lines_script ends with, and journalctl's status.
+const QUIT_LINES_END: &str = "qengine-journal ";
+
+/// A guest command for the entries of this boot that quit_events reads: systemd's
+/// about the unit and, on Engine, its launcher's. Engine logs its own output under
+/// the same unit, 152 KB of JSON a second on JP22, so that is left in the guest.
+/// With sed, since some of the guests' greps take a line of the journal for binary.
+pub fn quit_lines_script(unit: &str, engine: bool) -> String {
+    let u = guest::shell_quote(unit);
+    let own = if engine {
+        format!(" + _SYSTEMD_UNIT={u}")
+    } else {
+        String::new()
+    };
+    let mut keep = format!(" -e '/^{QUIT_LINES_END}/{{p;d;}}' -e '/\"_PID\" *: *\"1\"/{{p;d;}}'");
+    for l in LAUNCHER_LINES.iter().filter(|_| engine) {
+        let start = if *l == "[" { "\\[" } else { &format!("\"[ \\\\tnr]*{l}") };
+        keep += &format!(" -e '/\"MESSAGE\" *: *{start}/{{p;d;}}'");
+    }
+    format!(
+        "{{ journalctl -b 0 _PID=1 UNIT={u}{own} -o json --no-pager; echo \"{QUIT_LINES_END}$?\"; }} | sed -n{keep}"
+    )
+}
+
+/// Whether all that quit_lines_script had to say came back.
+pub fn quit_lines_whole(o: &guest::GuestOutput) -> bool {
+    o.exit_code == 0 && !o.truncated && o.stdout.lines().last() == Some(&format!("{QUIT_LINES_END}0"))
 }
 
 /// Quit events from journal entries (JSON, one per line), in journal order,
@@ -686,14 +742,21 @@ fn copy_until(from: &mut File, to: &mut File, deadline: Instant) -> std::io::Res
     ))
 }
 
-/// Run a guest command with its stdout going to a file.
-fn guest_to_file(r: &Record, t: &SshTarget, cmd: &str, dst: &Path, deadline: Instant) -> Result<u64> {
+/// Run a guest command with its stdout going to a file. How much came, and why it
+/// was not all of it: a command that ran out of time leaves what it had said.
+fn guest_to_file(r: &Record, t: &SshTarget, cmd: &str, dst: &Path, deadline: Instant) -> Result<(u64, Option<Error>)> {
     let mut result = None;
     replace_file(dst, |f| {
         let got = f
             .try_clone()
             .map_err(|e| Error::internal("io_error", e.to_string()))
             .and_then(|c| guest::run_into(r, t, cmd, deadline, c));
+        let had = f.metadata().map_or(0, |m| m.len());
+        let got = match got {
+            Ok(n) => Ok((n, None)),
+            Err(e) if e.code == "guest_command_timeout" && had > 0 => Ok((had, Some(e))),
+            Err(e) => Err(e),
+        };
         let ok = got.is_ok();
         result = Some(got);
         if ok {
@@ -802,6 +865,8 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     let instance_now = identity::read_instance_manifest(&r.instance_dir);
     let manifest = identity::manifest_of(&manifest_read);
     let mut journal_live = false;
+    // journalctl prints the oldest first, so then its newest entries are missing.
+    let mut journal_cut = false;
     let mut live_app: Option<GuestProc> = None;
     let mut live_boot: Option<String> = None;
     let mut current_boot: Option<String> = None;
@@ -813,14 +878,21 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     match (&eff, &target) {
         (session::SessionState::Running, Ok(t)) => {
             let dst = out.join("journal.jsonl");
-            match guest_to_file(&r, t, "journalctl -b 0 -o json --no-pager", &dst, deadline) {
-                Ok(n) => {
+            // Two thirds of the time at most, and the short questions after it
+            // the rest: under TCG a journal of a few minutes can take all of it.
+            // They cannot go first, since quit history holds an exit it reads
+            // against the application that was still there afterwards.
+            let now = Instant::now();
+            let share = now + deadline.saturating_duration_since(now) * 2 / 3;
+            match guest_to_file(&r, t, "journalctl -b 0 -o json --no-pager", &dst, share) {
+                Ok((n, cut)) => {
                     journal_live = true;
+                    journal_cut = cut.is_some();
                     items.push(Item {
                         name: "journal.jsonl".into(),
-                        status: "copied",
+                        status: if journal_cut { "truncated" } else { "copied" },
                         bytes: Some(n),
-                        reason: None,
+                        reason: cut.map(|e| e.message),
                     });
                 }
                 Err(e) => {
@@ -971,7 +1043,9 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         current_boot.as_deref(),
         launcher_logs && release.is_some_and(|rel| REVIEWED_LAUNCHERS.contains(&rel)),
     );
-    let journal = if journal_live {
+    let journal = if journal_cut {
+        "live_truncated"
+    } else if journal_live {
         "live"
     } else if stream_has {
         "stream_only"
@@ -1084,7 +1158,7 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
         bytes: Some(n),
         reason: None,
     });
-    let text_src = if journal_live {
+    let text_src = if journal_live && !(journal_cut && stream_has) {
         Some(out.join("journal.jsonl"))
     } else if stream_has {
         Some(out.join("journal-stream.jsonl"))
@@ -1093,11 +1167,14 @@ pub fn collect(repo: &Repo, id: &str, req: CollectRequest) -> Result<Value> {
     };
     if let Some(src) = text_src {
         if let Ok(n) = render(&src, &out.join("journal.txt"), end) {
+            // It stops where the time runs out: 45 MB of a Prime 4 1.3.3's journal
+            // take longer than a short --timeout leaves.
+            let late = Instant::now() >= end;
             items.push(Item {
                 name: "journal.txt".into(),
-                status: "written",
+                status: if late { "truncated" } else { "written" },
                 bytes: Some(n),
-                reason: None,
+                reason: late.then(|| "collect_timeout".into()),
             });
         }
     }
@@ -1151,6 +1228,104 @@ mod tests {
             "_SYSTEMD_UNIT": "engine.service", "__MONOTONIC_TIMESTAMP": (mono_s * 1_000_000).to_string(),
             "MESSAGE": msg,
         })
+    }
+
+    /// What quit_lines_script leaves of a journal, run here by this machine's
+    /// own shell and sed.
+    fn quit_lines(engine: bool, journalctl: &str, cap: usize) -> guest::GuestOutput {
+        let script = quit_lines_script("engine.service", engine);
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("journalctl() {{ {journalctl}\n}}\n{script}")])
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+        guest::GuestOutput {
+            exit_code: out.status.code().unwrap(),
+            signal: None,
+            stdout: String::from_utf8_lossy(&out.stdout[..out.stdout.len().min(cap)]).into_owned(),
+            stderr: String::new(),
+            stdout_base64: None,
+            truncated: out.stdout.len() > cap,
+            elapsed_ms: 0,
+        }
+    }
+
+    #[test]
+    fn the_guest_sends_only_what_quit_history_reads() {
+        let systemd = |t: u64, msg: &str| {
+            let mut v = line("b1", t, msg);
+            let o = v.as_object_mut().unwrap();
+            o.remove("_SYSTEMD_UNIT");
+            o.insert("UNIT".into(), json!("engine.service"));
+            o.insert("_PID".into(), json!("1"));
+            v
+        };
+        let mut all = Vec::new();
+        for (i, m) in [
+            "Engine quit with reason: Reboot",
+            "WARNING: Unknown quit reason \"x\"",
+            "Crash with: SIGSEGV",
+            "\t Crash with: SIGABRT",
+            "Unknown exit code: (3)",
+            "Engine exited cleanly without quit reason",
+            "***** SOFT RESET *****",
+            "Powering off.",
+            "Rebooting.",
+            "Rebooting into update mode.",
+            "Starting test app.",
+            "Starting controller mode.",
+            "Switching mux",
+        ]
+        .iter()
+        .enumerate()
+        {
+            all.push(line("b1", i as u64, m));
+            all.push(line("b1", 100 + i as u64, "[D] Engine at work, Crash with: nothing"));
+        }
+        let mut bytes = line("b1", 300, "");
+        bytes["MESSAGE"] = json!("Crash with: \u{1b}[1mSIGBUS".bytes().collect::<Vec<u8>>());
+        all.push(bytes);
+        all.push(systemd(
+            301,
+            "engine.service: Main process exited, code=killed, status=11/SEGV",
+        ));
+        all.push(systemd(
+            302,
+            "engine.service: Scheduled restart job, restart counter is at 1.",
+        ));
+        all.push(systemd(303, "Started Engine."));
+
+        let r = record(&[], &["b1"]);
+        let events = |engine: bool, lines: Vec<Value>| {
+            serde_json::to_value(quit_events(&r, "engine.service", engine, &mut lines.into_iter())).unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("qe-quitlines-{}", session::new_id().unwrap()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("journal");
+        for spaced in [false, true] {
+            let text: String = all
+                .iter()
+                .map(|v| {
+                    let l = v.to_string();
+                    // systemd before 236 or so writes "KEY" : "value".
+                    if spaced { l.replace("\":", "\" : ") } else { l }
+                })
+                .map(|l| l + "\n")
+                .collect();
+            fs::write(&file, text).unwrap();
+            for engine in [true, false] {
+                let o = quit_lines(engine, &format!("cat {}", file.display()), 1 << 20);
+                assert!(quit_lines_whole(&o), "{o:?}");
+                let kept: Vec<Value> = o.stdout.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+                assert_eq!(kept.len(), if engine { 17 } else { 3 });
+                assert_eq!(events(engine, kept), events(engine, all.clone()), "{engine} {spaced}");
+            }
+            let o = quit_lines(true, &format!("cat {}", file.display()), 500);
+            assert!(!quit_lines_whole(&o), "a cut journal passed for a whole one");
+        }
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(!quit_lines_whole(&quit_lines(true, "return 1", 1 << 20)));
+        assert!(quit_lines_whole(&quit_lines(true, ":", 1 << 20)));
     }
 
     fn confirmed(r: &Record, live: Option<(i32, u64)>, live_boot: Option<&str>, reviewed: bool) -> Vec<&'static str> {

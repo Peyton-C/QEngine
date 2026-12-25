@@ -103,6 +103,8 @@ It needs `debugfs`, from e2fsprogs, and opens the images read-only. It speaks fo
 
 The two differ on a CPU without LSE atomics, a Raspberry Pi 4's among them. An arm64 guest boots there under KVM, but Engine 5.x, MPC and Force Gen 2, and MPC Sample are built for CPUs that have them and do not run. Put `export ACCEL=tcg` in the instance's `instance.env` for such a guest.
 
+On an arm64 host where QEMU or your user cannot use KVM, the guest runs under TCG, and `inspect` warns with `kvm_unavailable`. Pass `--require-accel kvm` to refuse that.
+
 ## Sessions
 `start` takes the instance's `.run.lock`, the lock `run_instance.sh` and builds take, and QEMU holds it until it exits. A session that writes the instance's own images holds it alone: a second start fails with `conflict` and names the running session. Sessions started with `--ephemeral`, `--layer` or `--from` share it with each other, each on ports of its own; see [Sharing an instance](#sharing-an-instance). A start that cannot work, a missing disk, an unknown display mode or a required accelerator this host lacks, fails before anything is created or locked. So does a shell with `QEMU_EXTRA_ARGS` set, since those arguments could add a listener or a process the session cannot follow.
 
@@ -315,6 +317,7 @@ A guest that reboots after a restore is an ordinary boot from then on: a new `bo
 | `access`, `lease`, `exit`, `failure.code`, `resets` | Guest access, the deadline, how it ended and the guest's resets |
 | `boots`, `applications` | The guest boots and application processes seen |
 | `journal_cut` | When the journal stream reached its limit, and its size then. Absent until that happens |
+| `serial_cut` | When `serial.log` last reached its limit, and the bytes taken out of it in all. Absent until that happens |
 | `start_request` | The request of the caller elsewhere that started it, with [`--host`](#remote-hosts) alone |
 | `paths.dir` | The session's directory |
 
@@ -470,18 +473,18 @@ A failed build keeps its workspace for a look. `build prune --remove` deletes it
 
 `start --lease 15m` hands the session's supervisor a deadline, which covers every attempt of a restore. When it passes, the supervisor stops the VM whether or not any client is still there, records `lease_expired` as the failure, keeps every log and releases the instance. A change to the host's clock after the start does not move the deadline. On Linux a supervisor that is killed takes the VM of a leased session with it, and the session is reported `lost`. Sessions without `--lease` run until stopped.
 
-`stop` spends its timeout in steps: power-off for the first 60%, QMP `quit` until 80%, then SIGTERM and SIGKILL. Engine OS does not act on the virtual power button, so a graceful stop ends in `quit`. If QEMU survives all of it, `stop` times out and the session stays stopping; run it again. Use `--force` when the disks do not matter, or to cut the power on a layer. `stop` returns once the instance is free again, a snapshot being made of the session included, or says in `steps` what still holds it.
+`stop` spends its timeout in steps: power-off for the first 60%, QMP `quit` until 80%, then SIGTERM and SIGKILL. Engine OS does not act on the virtual power button, so a graceful stop ends in `quit`. If QEMU survives all of it, `stop` times out and the session stays stopping; run it again. A QEMU that dies with nobody having asked leaves the session `failed` with `qemu_failed`; a guest that powers itself off leaves it `exited`. Use `--force` when the disks do not matter, or to cut the power on a layer. `stop` returns once the instance is free again, a snapshot being made of the session included, or says in `steps` what still holds it.
 
 ## Guest access
 `access prepare` waits for a prompt on the serial console, typing nothing before it, logs in as root, then starts the guest's own sshd for this boot with a key made for the session. Engine OS ships sshd disabled and root limited to keys, so everything goes under `/run/qengine` and nothing is written to the rootfs. The guest generates its host key there and sends the public half back over the console, and the session pins it. If SSH already gets in, nothing is started. `--identity KEY` uses a key the guest already accepts and starts nothing, for testing the guest's own sshd. `access probe` reports whether SSH gets in and the console accepts a connection, starting nothing.
 
-Where the guest already runs its own sshd, as Legacy firmware does, `access prepare` stops it for the boot first. Long commands go to the console in short pieces, because an armv7 guest under TCG drops the end of a long line. A reboot clears `/run`, so run `access prepare` again after one. The session keeps every boot it has seen by boot_id.
+Where the guest already runs its own sshd, as Legacy firmware does, `access prepare` stops it for the boot first. Long commands go to the console in short pieces, because an armv7 guest under TCG drops the end of a long line. A reboot clears `/run`, so run `access prepare` again after one. The session keeps every boot it has seen by boot_id. A guest that reboots while access is being prepared is prepared in its new boot.
 
 Where SSH does not get in and the guest has no default route, or isolated no address on QEMU's network, `access prepare` configures its wired interface over the console with QEMU's own guest address. It changes the running kernel alone, nothing on disk, and records the interface under `access.nic`. MPC Sample needs this: connman turns wired networking off each time the application starts. Access prepared before the application starts, or before it restarts, is lost, so run `access prepare` again.
 
 After a restore, SSH answers with the origin session's keys. `access prepare` replaces them before it reports access, so run it there too, unless `--observe` already has. See [Restoring](#restoring).
 
-`exec` runs its arguments in the guest, quoted for its shell. Without `--json` the guest's stdout and stderr pass straight through. With it they come back in the result. A guest command that exits non-zero is `guest_failure` with `guest_exit_nonzero` and its status, output and signal in the details; failing to reach the guest is `transport_failure`. The two never mix, even for a command that exits 255. `--timeout` abandons the command, which may keep running in the guest.
+`exec` runs its arguments in the guest, quoted for its shell. Without `--json` the guest's stdout and stderr pass straight through. With it they come back in the result. A guest command that exits non-zero is `guest_failure` with `guest_exit_nonzero` and its status, output and signal in the details; failing to reach the guest is `transport_failure`. The two never mix, even for a command that exits 255. `exec` returns when the command ends. A process it leaves in the background runs on, but its output from then on is lost, so send it to a file. `--timeout` abandons the command, which may keep running in the guest; the details say whether it had `started` and hold the end of its output.
 
 ## Network
 A guest is on QEMU's user network. It reaches whatever the host does, and the host's own loopback services at `10.0.2.2`. `start --network isolated` takes all of that away:
@@ -544,7 +547,7 @@ A family with nothing recorded fails `--require-stable-app` and `app-running` wi
 | `app_process` | systemd and the unit's cgroup | The stable-application check, with every sample |
 | `engine_process` | systemd and the unit's cgroup | The same on Engine; unsupported elsewhere |
 | `restored_app` | The snapshot's baseline | After a restore, whether the application is the same process, with no restart, no thread lost and its audio streams still open and moving. A guest found in another boot than the snapshot's fails it. A stream that restarts or stalls for one sample is reported and does not fail it; one that does not move between any two looks in the later half of the window does. `unavailable` without a baseline |
-| `quit_history` | Journal | The application's exits logged in this boot, after a restore those since it |
+| `quit_history` | Journal | The application's exits logged in this boot, after a restore those since it. `unavailable` with `journal_incomplete` when the journal could not be read to its end |
 | `build_identity` | The guest's manifest | `ok` when it is the instance's; `failed` for another build's (`stale_build_id`), the same build ID with other contents (`mismatch`) or none in the guest |
 | `mods` | MONTERO's log | `ok` when every mod the manifest lists was registered by the live Engine with its digest, or a build without MONTERO shows none in Engine's mappings; `failed` for another digest, a failed or unlisted registration; `unavailable` when it cannot be checked |
 | `health_collector` | The collector | Whether it runs and keeps writing, and after a restore listens on the snapshot's channel |
@@ -572,9 +575,11 @@ A family with nothing recorded fails `--require-stable-app` and `app-running` wi
 | `quit-reasons.json` | The application's exits and restarts from the launcher and systemd, the current `/tmp/engine-quit-reason`, QMP shutdowns and QEMU's exit, with the build and the runtime they happened in |
 | `identity.json` | The instance's manifest, the guest's checked against it, the mods the live Engine registered, the collector's snapshot, and the runtime's identity |
 | `attempts/` | A restore's attempts, each with its logs and health report |
-| `collect.json` | What was collected and what was missing, with why |
+| `collect.json` | What was collected and what was missing, with why. A journal that did not arrive whole within the time is `truncated`, and `coverage.journal` in `quit-reasons.json` is `live_truncated` |
 
-The journal streams once access is prepared, through a virtio-serial port QEMU writes straight to the session directory. A poweroff takes the guest's network down before the launcher's last lines reach any reader over SSH, and the port keeps them. On a guest without the port the supervisor follows the journal over SSH instead and can lose those lines. The stream ends at 512 MiB for as long as that QEMU runs, also across a guest reboot, and `journal_cut` in the record says when. The guest runs on, and its own journal still covers the boot under way. A supervisor that was killed no longer holds the stream to that size.
+The journal streams once access is prepared, through a virtio-serial port QEMU writes straight to the session directory. A poweroff takes the guest's network down before the launcher's last lines reach any reader over SSH, and the port keeps them. On a guest without the port the supervisor follows the journal over SSH instead and can lose those lines. `access.journal` is `virtio` or `ssh` accordingly, or `none` with `--identity`, or if the guest did not say which in time; run `access prepare` again then. The stream ends at 512 MiB for as long as that QEMU runs, also across a guest reboot, and `journal_cut` in the record says when. The guest runs on, and its own journal still covers the boot under way. A supervisor that was killed no longer holds the stream to that size.
+
+`serial.log` is held to 256 MiB the same way. At the limit QEngine keeps its first and last 32 MiB, with a line between them that says how much is gone, and records `serial_cut`.
 
 The supervisor puts a session's logs on the disk every 5 seconds while QEMU runs. A host that loses its power may lose what came after the last time.
 

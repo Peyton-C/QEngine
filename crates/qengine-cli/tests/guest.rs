@@ -6,7 +6,7 @@
 mod common;
 
 use common::{S, locked};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -283,6 +283,210 @@ fn prepare_types_nothing_before_the_prompt() {
     let id = v["result"]["id"].as_str().unwrap().to_string();
     let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "30"]);
     assert_eq!(code, 0, "{v}");
+}
+
+/// The old boot's prompt is the last thing on the console until the new kernel
+/// says something, and what is typed in between lands before the new getty.
+#[test]
+fn prepare_during_a_reboot_types_nothing_before_the_new_prompt() {
+    let s = S::new();
+    let env = s.with(&[
+        ("FAKE_GUEST_BOOT", "4"),
+        ("FAKE_GUEST_SHUTDOWN", "4"),
+        ("FAKE_GUEST_DEAF", "16"),
+    ]);
+    s.instance("again");
+    let (_, v) = s.q_env(&["start", "again", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "30"]);
+    assert_eq!(code, 0, "{v}");
+    let first = v["result"]["boot_id"].clone();
+    assert_eq!(s.q(&["exec", &id, "--", "reboot"]).0, 0);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(record(&s, &id)["resets"], 0);
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "40"]);
+    assert_eq!(code, 0, "{v}");
+    assert_ne!(v["result"]["boot_id"], first);
+    let r = record(&s, &id);
+    assert_eq!(r["resets"], 1);
+    assert!(r["reset_log"].as_u64().unwrap() > 0, "{r}");
+}
+
+/// A guest on its way down can let SSH in once more. Access is for the next boot
+/// then, not for the one that is over.
+#[test]
+fn prepare_goes_on_to_the_next_boot() {
+    // While it is being set up, and while it is only confirmed.
+    for asked in [1, 2] {
+        let s = S::new();
+        let state = s.root.path().join("guest.json");
+        std::fs::write(&state, json!({ "diag_reboots": asked }).to_string()).unwrap();
+        let env = s.with(&[("FAKE_GUEST_STATE", state.to_str().unwrap())]);
+        s.instance("down");
+        let (_, v) = s.q_env(&["start", "down", "--audio-backend", "none"], &env);
+        let id = v["result"]["id"].as_str().unwrap().to_string();
+        for n in 1..=asked {
+            let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "120"]);
+            assert_eq!(code, 0, "{v}");
+            let r = record(&s, &id);
+            assert_eq!(r["resets"], u32::from(n == asked), "{r}");
+            assert_eq!(r["access"]["journal"], "virtio", "{r}");
+            let boots = r["boots"].as_array().unwrap();
+            assert_eq!(r["access"]["boot_id"], boots.last().unwrap()["boot_id"], "{r}");
+            let (code, v) = s.q(&["exec", &id, "--", "true"]);
+            assert_eq!(code, 0, "{v}");
+        }
+    }
+}
+
+/// A kernel message on any line of the answer costs at most another try.
+#[test]
+fn prepare_survives_kernel_messages() {
+    for noise in ["begin", "end", "key,status"] {
+        let s = S::new();
+        let env = s.with(&[("FAKE_GUEST_NOISE", noise)]);
+        s.instance("noisy");
+        let (_, v) = s.q_env(&["start", "noisy", "--audio-backend", "none"], &env);
+        let id = v["result"]["id"].as_str().unwrap().to_string();
+        let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "30"]);
+        assert_eq!(code, 0, "{noise}: {v}");
+        let known = std::fs::read_to_string(v["result"]["access"]["known_hosts"].as_str().unwrap()).unwrap();
+        assert!(known.trim_end().ends_with("FAKEFAKEFAKEFAKE"), "{noise}: {known}");
+    }
+}
+
+/// ssh stays open for what a command left running. The command has ended.
+#[test]
+fn exec_returns_when_the_command_has() {
+    let s = S::new();
+    let id = prepared(&s, "daemon");
+    let started = std::time::Instant::now();
+    let (code, v) = s.q(&["exec", &id, "--timeout", "60", "--", "fake-daemon"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (5, Some("guest_exit_nonzero")),
+        "{v}"
+    );
+    let d = &v["error"]["details"];
+    assert_eq!((&d["exit_code"], &d["stdout"]), (&json!(3), &json!("done\n")), "{v}");
+    let out = std::process::Command::new(common::qengine())
+        .env_clear()
+        .envs(s.root.base_env())
+        .envs(&s.env)
+        .args([
+            "--root",
+            s.root.path().to_str().unwrap(),
+            "exec",
+            &id,
+            "--",
+            "fake-daemon",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!((out.status.code(), &out.stdout[..]), (Some(5), &b"done\n"[..]));
+    assert!(started.elapsed() < Duration::from_secs(30));
+    // One that is out of time says what it had.
+    let (code, v) = s.q(&["exec", &id, "--timeout", "2", "--", "fake-linger"]);
+    assert_eq!((code, v["error"]["code"].as_str()), (7, Some("guest_command_timeout")));
+    assert_eq!(v["error"]["details"]["stdout"], "up\n", "{v}");
+}
+
+/// The entries of a stream by cursor, and how many lines are not one.
+fn cursors(stream: &std::path::Path) -> (Vec<String>, usize) {
+    let text = std::fs::read_to_string(stream).unwrap();
+    let all: Vec<Option<String>> = text
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| Some(serde_json::from_str::<Value>(l).ok()?["__CURSOR"].as_str()?.to_string()))
+        .collect();
+    let broken = all.iter().filter(|c| c.is_none()).count();
+    (all.into_iter().flatten().collect(), broken)
+}
+
+fn each_once(stream: &std::path::Path) {
+    let (mut all, broken) = cursors(stream);
+    let n = all.len();
+    all.sort();
+    all.dedup();
+    assert_eq!((all.len(), broken), (n, 0), "two writers in {}", stream.display());
+}
+
+/// The unit that writes to the port may run although nobody heard so, and a
+/// follower beside it would write the same journal into the same file.
+#[test]
+fn the_journal_stream_has_one_writer() {
+    let s = S::new();
+    let state = s.root.path().join("guest-state.json");
+    std::fs::write(&state, r#"{ "diag_dropped": true }"#).unwrap();
+    let env = s.with(&[("FAKE_GUEST_STATE", state.to_str().unwrap())]);
+    s.instance("w");
+    let (_, v) = s.q_env(&["start", "w", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    assert_eq!(v["result"]["journal"], "virtio");
+    std::thread::sleep(Duration::from_secs(4));
+    let stream = PathBuf::from(record(&s, &id)["paths"]["journal_stream"].as_str().unwrap());
+    assert!(!cursors(&stream).0.is_empty());
+    each_once(&stream);
+}
+
+#[test]
+fn a_cut_journal_is_no_clean_history() {
+    let s = S::new();
+    let state = s.root.path().join("guest-state.json");
+    std::fs::write(&state, r#"{ "journal_cut": true }"#).unwrap();
+    let env = s.with(&[("FAKE_GUEST_STATE", state.to_str().unwrap())]);
+    s.instance("cut");
+    let (_, v) = s.q_env(&["start", "cut", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    let (code, v) = s.q(&["health", &id, "--observe", "1", "--require", "quit_history"]);
+    assert_eq!(
+        (code, v["error"]["code"].as_str()),
+        (5, Some("requirement_unmet")),
+        "{v}"
+    );
+    let text = v.to_string();
+    assert!(text.contains("journal_incomplete"), "{v}");
+}
+
+/// A journal that does not come in time leaves what did, and time for the rest.
+#[test]
+fn collect_goes_on_after_a_slow_journal() {
+    let s = S::new();
+    let state = s.root.path().join("guest-state.json");
+    std::fs::write(&state, r#"{ "journal_hangs": true }"#).unwrap();
+    let env = s.with(&[("FAKE_GUEST_STATE", state.to_str().unwrap())]);
+    s.instance("slow");
+    let (_, v) = s.q_env(&["start", "slow", "--audio-backend", "none"], &env);
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    s.q(&["exec", &id, "--", "fake-engine-quit", "Bogus"]);
+    let out = s.root.path().join("out");
+    let (code, v) = s.q(&["collect", &id, "--out", out.to_str().unwrap(), "--timeout", "10"]);
+    assert_eq!(code, 0, "{v}");
+    let items = v["result"]["items"].as_array().unwrap();
+    let live = items.iter().find(|i| i["name"] == "journal.jsonl").unwrap();
+    assert_eq!(live["status"], "truncated", "{v}");
+    let kept = std::fs::read(out.join("journal.jsonl")).unwrap();
+    assert_eq!(live["bytes"], kept.len());
+    assert!(!kept.is_empty());
+    let read = |n: &str| -> Value { serde_json::from_slice(&std::fs::read(out.join(n)).unwrap()).unwrap() };
+    let q = read("quit-reasons.json");
+    assert_eq!(
+        (&q["quit_file"]["content"], &q["coverage"]["journal"]),
+        (&json!("Bogus"), &json!("live_truncated"))
+    );
+    assert!(q["live_app"]["pid"].is_i64(), "{q}");
+    assert!(
+        q["coverage"]["gaps"].to_string().contains("did not arrive whole"),
+        "{q}"
+    );
+    assert_eq!(read("identity.json")["guest"]["status"], "asked");
+    // The stream has what was cut off.
+    let text = std::fs::read_to_string(out.join("journal.txt")).unwrap();
+    assert!(text.contains("Unknown quit reason"), "{text}");
 }
 
 #[test]
@@ -716,6 +920,19 @@ fn journal_over_ssh_without_the_port() {
     wait_for("the followed journal", 15, || {
         std::fs::read_to_string(&stream).is_ok_and(|t| t.contains("Started Engine."))
     });
+    // The next boot's, once access is prepared for it, and nothing twice.
+    assert_eq!(s.q(&["exec", &id, "--", "reboot"]).0, 0);
+    wait_for("the reset", 10, || record(&s, &id)["resets"] == 1);
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!((code, v["result"]["journal"].as_str()), (0, Some("ssh")), "{v}");
+    let boot = v["result"]["boot_id"].as_str().unwrap().replace('-', "");
+    wait_for("the second boot's journal", 15, || {
+        std::fs::read_to_string(&stream).is_ok_and(|t| t.contains(&boot))
+    });
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!((code, v["result"]["journal"].as_str()), (0, Some("ssh")), "{v}");
+    std::thread::sleep(Duration::from_secs(4));
+    each_once(&stream);
 }
 
 /// The guest's own sshd, with a key it already accepts: nothing is started.

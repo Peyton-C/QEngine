@@ -962,6 +962,77 @@ fn found(notes: &[launch::Note]) -> Vec<&'static str> {
     notes.iter().map(|n| n.code).collect()
 }
 
+/// An arm64 host is no promise of KVM: a container has no /dev/kvm, and a QEMU can
+/// be built without it. The guest runs under TCG then, and both say so. /dev/kvm is
+/// this machine's for the scripts, so there it is QEMU that lacks KVM.
+#[test]
+fn an_arm64_host_without_kvm_runs_tcg() {
+    let root = Root::new();
+    root.add_fixture("modern-arm64", "a64");
+    add_as(&root, "legacy-engine-armhf", "a32", "mpc", "ACVA");
+    let uname = root.path().join("bin/uname");
+    for (machine, said) in [("aarch64", true), ("x86_64", false)] {
+        let script = format!("printf '#!/bin/sh\\ncase $1 in -s) echo Linux ;; *) echo {machine} ;; esac\\n' > \"$1\"");
+        let made = Command::new("sh")
+            .args(["-c", &format!("{script} && chmod 755 \"$1\""), "sh"])
+            .arg(&uname)
+            .status();
+        assert!(made.unwrap().success());
+        let mut on = FixedHost {
+            os: "Linux".into(),
+            machine: machine.into(),
+            kvm: true,
+            ..host(&root)
+        };
+        let no_kvm = "Accelerators supported in QEMU binary:\ntcg\n";
+        on.qemu_help
+            .as_mut()
+            .unwrap()
+            .insert("-accel help".into(), no_kvm.into());
+        for (name, cpu) in [("a64", "max"), ("a32", "cortex-a15")] {
+            for accel in [None, Some("tcg")] {
+                let mut settings = env(&[("FAKE_QEMU_CAPS", "gl sound timer")]);
+                settings.extend(accel.map(|a| ("ACCEL".to_string(), a.to_string())));
+                let case = format!("{name} on {machine} with {settings:?}");
+                let r = launch(&root, name, &[], &settings);
+                let argv = r.argv.unwrap_or_else(|| panic!("{case}: {}", r.stderr));
+                let of = |o: &str| argv[argv.iter().position(|a| a == o).unwrap() + 1].as_str();
+                assert_eq!((of("-accel"), of("-cpu")), ("tcg", cpu), "{case}");
+                let said = said && accel.is_none();
+                assert_eq!(r.stderr.contains("KVM is not available"), said, "{case}: {}", r.stderr);
+
+                let text = fs::read_to_string(root.instance_dir(name).join("instance.env")).unwrap();
+                let req = LaunchRequest {
+                    caller_env: settings,
+                    ..request(&root)
+                };
+                let file = EnvFile::parse(&text).unwrap();
+                let plan = launch::resolve(&file, &req, &on);
+                assert_eq!(plan.qemu_argv[1..], argv[1..], "{case}");
+                assert_eq!(
+                    plan.warnings.iter().any(|n| n.code == "kvm_unavailable"),
+                    said,
+                    "{case}"
+                );
+
+                // The same for a user /dev/kvm is closed to.
+                let mut closed = on.clone();
+                closed.kvm = false;
+                closed
+                    .qemu_help
+                    .as_mut()
+                    .unwrap()
+                    .insert("-accel help".into(), "tcg\nkvm\n".into());
+                assert_eq!(
+                    launch::resolve(&file, &req, &closed).qemu_argv,
+                    plan.qemu_argv,
+                    "{case}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn snapshot_support_follows_the_launch() {
     use Support::{Supported, Unsupported, Untested};

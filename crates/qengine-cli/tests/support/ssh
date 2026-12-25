@@ -39,14 +39,22 @@ while i < len(args):
         continue
     i += 1
 command = " ".join(args[i:])
-# Two commands of a live stream, which the guest's stand-in has no way to pass:
-# `fake-cat` gives back its stdin, `fake-linger` says so and stays. Nothing is
-# run for either.
-wrapped = re.match(r"^printf '%s\\n' (\S+) >&2\n\( (fake-cat|fake-linger)\n\)\nrc=.*?\nprintf '\\n%s %s\\n' (\S+) ", command, re.S)
+# Three commands of a live stream, which the guest's stand-in has no way to pass:
+# `fake-cat` gives back its stdin, `fake-linger` says so and stays, and
+# `fake-daemon` ends with status 3 while something it started keeps ssh open.
+# Nothing is run for any.
+wrapped = re.match(r"^printf '%s\\n' (\S+) >&2\n\( (fake-cat|fake-linger|fake-daemon)\n\)\nrc=.*?\nprintf '\\n%s %s\\n' (\S+) ", command, re.S)
 if wrapped:
     start, what, end = wrapped.groups()
     sys.stderr.write(start + "\n")
     sys.stderr.flush()
+    if what == "fake-daemon":
+        sys.stderr.write("\n%s 3\n" % end)
+        sys.stderr.flush()
+        # Its output comes by the other stream, and may come after.
+        time.sleep(0.5)
+        os.write(1, b"done\n")
+        time.sleep(600)
     if what == "fake-linger":
         os.write(1, b"up\n")
         time.sleep(600)

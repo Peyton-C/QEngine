@@ -5,9 +5,8 @@
 # The instance must be booted with boot.sh (or deploy.sh) and have sshd running
 # and a tone image attached. With -H the guest runs on that ssh destination and
 # its capture is checked there, while the taps go from here over VNC, through an
-# ssh tunnel to the host's loopback. The guest's VNC does not have to listen
-# beyond that, so it can be booted with LISTEN_ADDR=127.0.0.1. Variables, if
-# given, go through setenv.sh first and the script waits out Engine's restart.
+# ssh tunnel to the host's loopback, where boot.sh keeps it. Variables, if given,
+# go through setenv.sh first and the script waits out Engine's restart.
 #
 # The coordinates are for Modern Engine's 1280x800 layout with the library
 # showing. Load is by touch because midisurface's load command does nothing on

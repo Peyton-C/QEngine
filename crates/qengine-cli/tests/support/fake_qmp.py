@@ -39,6 +39,11 @@ Environment:
   FAKE_GUEST_DEAF     bytes typed before the console answers that leave it deaf
                       for good, as a full UART does; the prompt then shows on
                       time in the log but nothing typed is read
+  FAKE_GUEST_SHUTDOWN seconds a reboot takes to reach the reset, with no getty
+                      and no sshd any more, and the old prompt last in the log
+  FAKE_GUEST_NOISE    where a kernel message lands in the console's answers about
+                      the host key, one for each: begin or end, right after that
+                      tag, status, before the status, or key, in the key
   FAKE_GUEST_STATE    JSON file read on every probe: n_restarts, engine (false
                       for the wrapper alone), engine_pid, engine_start, active,
                       unit (engine.service by default), procs ("PID START EXE"
@@ -46,7 +51,12 @@ Environment:
                       without the unit's starts), nic ("down" for a guest that
                       brings no interface up itself), noisy (SSH answers only
                       while nobody is connected to the console, as when a full
-                      console socket stops QEMU)
+                      console socket stops QEMU), diag_dropped (the diagnostics
+                      port loses what it is sent once), diag_reboots (which
+                      question about that port the guest reboots at instead of
+                      answering), journal_hangs (the live
+                      journal starts and never ends), journal_cut (journalctl is
+                      killed before its last lines)
   FAKE_GUEST_NO_DIAG  the guest has no diagnostics port
   FAKE_INPUT          a directory for the screen, the input that arrives and the
                       panel's fifos; see fake_input.py
@@ -199,6 +209,9 @@ class Guest:
             if f.get("id") == "diag" and not os.environ.get("FAKE_GUEST_NO_DIAG"):
                 self.diag = f["path"]
         self.diag_open = True
+        self.diag_dropped = False
+        self.diag_asked = 0
+        self.going_down = False
         self.new_boot()
 
     def new_boot(self):
@@ -370,10 +383,25 @@ class Guest:
 
     def reboot(self, delay):
         def later():
+            global typed_early
             time.sleep(delay)
             with lock:
+                self.going_down = True
+                self.sshd = False
+            time.sleep(float(os.environ.get("FAKE_GUEST_SHUTDOWN", "0")))
+            with lock:
+                self.going_down = False
+                typed_early = 0
                 emit("RESET", {"guest": True, "reason": "guest-reset"})
                 self.new_boot()
+            if serial_log:
+                console_says("[    0.000000] Booting Linux on physical CPU 0x0\n")
+                # Long enough for the reset to be on record, as any boot is.
+                time.sleep(1)
+                while not self.ready():
+                    console_says("[    1.000000] a driver\n")
+                    time.sleep(0.3)
+                console_says("localhost login: ")
         threading.Thread(target=later, daemon=True).start()
 
     def run(self, cmd):
@@ -409,14 +437,24 @@ class Guest:
                     self.to_diag(self.journal)
                 return "journal=virtio\n", "", 0
             return "journal=ssh\n", "", 0
+        if c.startswith("{ journalctl -b 0 _PID=1 UNIT="):
+            # The filter behind it is sed's, and runs.
+            entries = [e for e in self.journal if e.get("UNIT") or "_SYSTEMD_UNIT=" in c]
+            text = "".join(json.dumps(e) + "\n" for e in entries)
+            p = subprocess.run(["/bin/sh", "-c", "journalctl() { cat; }; " + c], input=text, capture_output=True, text=True)
+            out = p.stdout
+            if self.state().get("journal_cut"):
+                out = out[:len(out) // 2]
+            return out, p.stderr, p.returncode
         if c.startswith("journalctl -b 0 _PID=1 UNIT="):
             if self.state().get("starts_lost"):
                 return "", "", 0
             return "".join(e["MESSAGE"] + "\n" for e in self.journal if e.get("UNIT")), "", 0
         if c.startswith("journalctl -b 0") or "exec journalctl -b 0" in c:
             entries = self.journal
-            if "-u " in c:
-                entries = [e for e in entries if e.get("UNIT") or e.get("_SYSTEMD_UNIT")]
+            asked = re.search(r'\[ "\$b" = (\S+) \] \|\| exit 0;', c)
+            if asked and asked.group(1) != self.boot.replace("-", ""):
+                return "", "", 0
             m = re.search(r"--after-cursor=('?)([^' ]+)\1", c)
             if m:
                 cur = m.group(2)
@@ -474,6 +512,17 @@ def serve_ssh(conn):
         m = WRAPPED.match(req["command"])
         if m:
             start, cmd, end = m.group(1), m.group(2), m.group(3)
+            if cmd == "journalctl -b 0 -o json --no-pager" and guest.state().get("journal_hangs"):
+                with lock:
+                    text = guest.run(cmd)[0]
+                conn.sendall((json.dumps({"out": text[:-20]}) + "\n").encode())
+                time.sleep(600)
+            if "org.qengine.diag" in cmd:
+                guest.diag_asked += 1
+                if guest.state().get("diag_reboots") == guest.diag_asked:
+                    guest.reboot(0)
+                    conn.close()
+                    return
             # Not with the lock held: it waits for its shim.
             ran = fake_input.surface(cmd, rf, conn)
             if ran is False:
@@ -482,6 +531,10 @@ def serve_ssh(conn):
                 with lock:
                     ran = guest.run(cmd)
             out, err, rc = ran
+            if "org.qengine.diag" in cmd and guest.state().get("diag_dropped") and not guest.diag_dropped:
+                guest.diag_dropped = True
+                conn.close()
+                return
             err = "%s\n%s\n%s %d\n" % (start, err, end, rc)
         else:
             with lock:
@@ -781,7 +834,25 @@ def console_out(conn, text):
     conn.sendall(data)
 
 
+console_conns = set()
+
+
+def console_says(text):
+    """What the guest prints by itself, to the log and to whoever is there."""
+    data = text.replace("\n", "\r\n").encode()
+    with lock:
+        with open(serial_log, "ab") as log:
+            log.write(data)
+        for c in list(console_conns):
+            try:
+                c.sendall(data)
+            except OSError:
+                pass
+
+
 console_files = {}
+noise = [n for n in os.environ.get("FAKE_GUEST_NOISE", "").split(",") if n]
+PRINTK = "[   64.512345] audit: type=1334\n"
 
 MARKED = re.compile(r"^echo (\S+)''BEGIN; (.*); echo \1''END \$\?$", re.S)
 
@@ -797,11 +868,14 @@ def serve_console(conn):
     buf = b""
     with lock:
         console_clients += 1
+        console_conns.add(conn)
     try:
         while True:
             d = conn.recv(4096)
             if not d:
                 return
+            if guest.going_down:
+                continue
             if deaf_after:
                 if not guest.ready():
                     typed_early += len(d)
@@ -846,6 +920,14 @@ def serve_console(conn):
                         guest.authorized = k.group(1).strip() if k else None
                         guest.sshd = guest.authorized is not None
                         out, rc = "qengine-hostkey ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIFAKEFAKEFAKEFAKE root@localhost\n", 0
+                        where = noise.pop(0) if noise else None
+                        if where == "key":
+                            out = out.replace("FAKE", "FAKE" + PRINTK, 1)
+                        if where in ("begin", "end", "status"):
+                            console_out(conn, "%sBEGIN%s\n%s%sEND %s0%s\nroot@localhost:~# " % (
+                                tag, PRINTK if where == "begin" else "", out, tag,
+                                PRINTK if where == "status" else "", PRINTK if where == "end" else ""))
+                            continue
                     elif cmd == "true":
                         out, rc = "", 0
                     else:
@@ -857,6 +939,7 @@ def serve_console(conn):
     finally:
         with lock:
             console_clients -= 1
+            console_conns.discard(conn)
         conn.close()
 
 

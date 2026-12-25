@@ -8,10 +8,14 @@
 # socket path longer than the 104 bytes macOS allows. The capture uses the wav
 # audiodev, which keeps the guest's timing, so a gap in the file is a gap Engine
 # would have played. Extra QEMU arguments in QEMU_EXTRA_ARGS are kept.
+#
+# The guest's VNC, which asks for no password, and its ssh port listen on loopback
+# alone unless LISTEN_ADDR says otherwise.
 set -eu
 source "$(dirname "$0")/common.sh"
 name=$1; wav="$OUT/${2:-$1}.wav"; log="$OUT/qemu-$name.log"
 cd "$ROOT"
+LISTEN_ADDR="${LISTEN_ADDR:-127.0.0.1}" \
 SERIAL="tcp:127.0.0.1:$SERIAL_PORT,server,nowait" \
 QEMU_EXTRA_ARGS="-monitor tcp:127.0.0.1:$MONITOR_PORT,server,nowait ${QEMU_EXTRA_ARGS:-}" \
 AUDIODEV_BACKEND="wav,path=$wav" \

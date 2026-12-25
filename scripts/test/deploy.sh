@@ -25,4 +25,5 @@ rsync -a "$KEY" "$KEY.pub" "$host:$remote/build/test/"
 ssh "$host" "cd $remote && sed -i \"s#$ROOT#\$PWD#\" build/instances/$name/instance.env &&
     scripts/test/boot.sh $name > /dev/null && sleep 75 && scripts/test/sshd.sh &&
     scripts/test/attach.sh $port"
-echo "guest ssh port $port, vnc ${host#*@}::$((5900 + display))"
+echo "on ${host#*@}'s loopback: guest ssh port $port, vnc 127.0.0.1::$((5900 + display))"
+echo "scripts/test/trial.sh -H $host reaches them, or your own: ssh -L $((5900 + display)):127.0.0.1:$((5900 + display)) $host"

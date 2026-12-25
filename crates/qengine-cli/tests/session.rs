@@ -4,7 +4,7 @@
 mod common;
 
 use common::{S, locked};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -196,6 +196,82 @@ fn stale_records_cannot_signal_another_process() {
     assert_eq!(code, 0);
     let removed = v["result"]["removed"].as_array().unwrap();
     assert!(removed.contains(&Value::from(id.as_str())) && removed.contains(&Value::from(id2.as_str())));
+}
+
+/// A QEMU that dies with nobody having asked is a failure, and says how.
+#[test]
+fn a_qemu_that_dies_is_a_failure() {
+    let s = S::new();
+    s.instance("d");
+    for (signal, state) in [(libc::SIGKILL, "failed"), (0, "exited")] {
+        let (code, v) = s.q(&["start", "d", "--audio-backend", "none"]);
+        assert_eq!(code, 0, "{v}");
+        let id = v["result"]["id"].as_str().unwrap().to_string();
+        if signal != 0 {
+            unsafe { libc::kill(v["result"]["qemu"]["pid"].as_i64().unwrap() as i32, signal) };
+        } else {
+            // The guest powering off is an ordinary end.
+            s.q(&["access", "prepare", &id, "--timeout", "20"]);
+            s.q(&["exec", &id, "--", "poweroff"]);
+        }
+        let (code, v) = s.q(&["wait", &id, "--until", "exited", "--timeout", "20"]);
+        assert_eq!(code, 0, "{v}");
+        let r = record_of(&s, &id);
+        assert_eq!(
+            (r["state"].as_str(), &r["exit"]["after_stop"]),
+            (Some(state), &json!(false)),
+            "{r}"
+        );
+        if signal != 0 {
+            assert_eq!(
+                (&r["failure"]["code"], &r["exit"]["signal"]),
+                (&json!("qemu_failed"), &json!(signal))
+            );
+            assert!(r["failure"]["message"].as_str().unwrap().contains("signal: 9"), "{r}");
+        } else {
+            assert!(r["failure"].is_null(), "{r}");
+        }
+        assert!(!locked(&s.lock("d")));
+    }
+}
+
+/// A guest that writes to its console for days leaves both ends of what it said,
+/// and the console goes on being read past what was taken out.
+#[test]
+fn a_console_log_is_held_to_its_limit() {
+    use std::io::Write;
+    let s = S::new();
+    s.instance("d");
+    let env = s.with(&[("QENGINE_TEST_SERIAL_CAP", "80000")]);
+    let (code, v) = s.q_env(&["start", "d", "--audio-backend", "none"], &env);
+    assert_eq!(code, 0, "{v}");
+    let id = v["result"]["id"].as_str().unwrap().to_string();
+    let path = PathBuf::from(v["result"]["paths"]["serial_log"].as_str().unwrap());
+    assert!(record_of(&s, &id).get("serial_cut").is_none());
+    let mut said = 0;
+    for round in 1..=2 {
+        let mut guest = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        for n in 0..5000 {
+            said += guest.write(format!("line {round}.{n:04} of it\n").as_bytes()).unwrap() as u64;
+        }
+        let end = Instant::now() + Duration::from_secs(10);
+        while std::fs::metadata(&path).unwrap().len() >= 80000 {
+            assert!(Instant::now() < end, "never cut");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        guest.write_all(b"localhost login: ").unwrap();
+        let log = std::fs::read_to_string(&path).unwrap();
+        assert!(log.starts_with("fake console: login:\n"), "{}", &log[..100]);
+        assert!(log.contains("bytes of this log were dropped here]\nline "));
+        assert!(log.ends_with(&format!("line {round}.4999 of it\nlocalhost login: ")));
+    }
+    let r = record_of(&s, &id);
+    let cut = r["serial_cut"]["bytes"].as_u64().unwrap();
+    assert!(cut > said - 80000 && cut < said, "{r}");
+    let (code, v) = s.q(&["access", "prepare", &id, "--timeout", "20"]);
+    assert_eq!(code, 0, "{v}");
+    let (code, v) = s.q(&["stop", &id]);
+    assert_eq!(code, 0, "{v}");
 }
 
 #[test]

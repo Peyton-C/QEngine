@@ -158,7 +158,7 @@ if [ -n "${SERIAL_SOCKET:-}" ]; then
     _chardev="socket,id=serial0,path=$SERIAL_SOCKET,server=on,wait=off"
     if [ -n "${SERIAL_LOG:-}" ]; then
         _option_path SERIAL_LOG "$SERIAL_LOG"
-        _chardev="$_chardev,logfile=$SERIAL_LOG"
+        _chardev="$_chardev,logfile=$SERIAL_LOG,logappend=on"
     fi
     SESSION_ARGS="$SESSION_ARGS -chardev $_chardev"
     SERIAL="chardev:serial0"
@@ -243,6 +243,10 @@ AUDIO_ARGS=""
 case "$DEVICE:$ARCH" in engine:*|mpc:*|mpc-sample:*|headrush:arm64) _audio=1 ;; *) _audio=0 ;; esac
 if [ "$_audio" = 1 ] && [ "${QEMU_AUDIO:-on}" != off ]; then
     AUDIO_ARGS="$(arch_audio_devices "$AUDIODEV_ID") -audiodev $AUDIODEV_BACKEND,id=$AUDIODEV_ID"
+fi
+
+if [ -n "${SERIAL_SOCKET:-}" ] && [ -n "${SERIAL_LOG:-}" ]; then
+    { : > "$SERIAL_LOG"; } 2>/dev/null
 fi
 
 # Unquoted on purpose: these hold multiple arguments and must word-split.

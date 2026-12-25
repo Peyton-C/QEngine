@@ -344,6 +344,10 @@ pub struct Record {
     /// QMP RESET events seen: guest reboots and resets.
     #[serde(default)]
     pub resets: u32,
+    /// How much of serial.log there was at the last of them. What comes before
+    /// it is an earlier boot's.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub reset_log: u64,
     /// The data of the last QMP SHUTDOWN event, with when it arrived.
     #[serde(default)]
     pub guest_shutdown: Option<Value>,
@@ -395,10 +399,26 @@ pub struct Record {
     /// lifetime. None while it streams, and in a record from before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub journal_cut: Option<JournalCut>,
+    /// What serial.log lost to its limit. None while it is whole.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_cut: Option<SerialCut>,
     /// Fields a later qengine wrote. Kept, so an update by this one does not
     /// erase them.
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+}
+
+/// What was taken out of the middle of serial.log to keep it to its limit.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SerialCut {
+    /// The last time.
+    pub at: String,
+    /// In all.
+    pub bytes: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 /// Where the journal stream ended while the guest went on.
@@ -1483,6 +1503,7 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         engines: Vec::new(),
         applications: Vec::new(),
         resets: 0,
+        reset_log: 0,
         guest_shutdown: None,
         identity: Value::Null,
         kind: Kind::Boot,
@@ -1499,6 +1520,7 @@ pub fn reserve(repo: &Repo, instance: &str, ttl: Duration) -> Result<Record> {
         drives: Vec::new(),
         drive_warnings: Vec::new(),
         journal_cut: None,
+        serial_cut: None,
         extra: BTreeMap::new(),
     };
     record.event("reserved");
@@ -2612,6 +2634,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         engines: Vec::new(),
         applications: Vec::new(),
         resets: 0,
+        reset_log: 0,
         guest_shutdown: None,
         identity: json!({
             "runtime": crate::identity::runtime_build(),
@@ -2636,6 +2659,7 @@ pub fn start(mut req: StartRequest) -> Result<Record> {
         drives: drives.report(disk_mode, held.as_ref().map_or(&[], |h| &h.added)),
         drive_warnings: Vec::new(),
         journal_cut: None,
+        serial_cut: None,
         extra: std::env::var(START_REQUEST)
             .map(|id| ("start_request".to_string(), Value::String(id)))
             .into_iter()
@@ -3083,8 +3107,10 @@ fn on_qmp_event(paths: &Paths, ev: &Value) {
             });
         }
         Some("RESET") => {
+            let log = fs::metadata(&paths.serial_log).map_or(0, |m| m.len());
             let _ = update(paths, |r| {
                 r.resets += 1;
+                r.reset_log = log;
                 r.event(format!("QMP RESET ({reason})"));
             });
         }
@@ -3096,6 +3122,45 @@ fn on_qmp_event(paths: &Paths, ev: &Value) {
         }
         _ => {}
     }
+}
+
+/// serial.log may take this much. Legacy units write Engine's output to the
+/// console, and a guest that does so for days would fill the host's disk.
+const SERIAL_CAP: u64 = 256 << 20;
+
+/// SERIAL_CAP, or the few bytes a test makes it.
+fn serial_cap() -> u64 {
+    std::env::var("QENGINE_TEST_SERIAL_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(SERIAL_CAP)
+}
+
+/// Take the middle out of a console log at its limit, leaving an eighth of the
+/// limit from its beginning, where the boot is, and as much from its end. QEMU
+/// cannot be told to stop, since it swaps no chardev the PL011 uses, so the file
+/// is cut while QEMU appends to it, and what it writes in that instant can be
+/// lost. The bytes taken out, and where `mark` in the old file is in the new.
+fn cut_serial_log(path: &Path, cap: u64, mark: u64) -> std::io::Result<(u64, u64)> {
+    use std::os::unix::fs::FileExt;
+    let f = OpenOptions::new().read(true).append(true).open(path)?;
+    let (len, keep) = (f.metadata()?.len(), cap / 8);
+    let mut tail = vec![0u8; keep as usize];
+    f.read_exact_at(&mut tail, len - keep)?;
+    // From the start of a line, if there is one.
+    let skip = tail.iter().position(|&b| b == b'\n').map_or(0, |n| n + 1);
+    let tail = &tail[skip..];
+    let out = len - keep - tail.len() as u64;
+    let said = format!("\n[qengine: {out} bytes of this log were dropped here]\n");
+    f.set_len(keep)?;
+    (&f).write_all(&[said.as_bytes(), tail].concat())?;
+    let from = keep + said.len() as u64;
+    let mark = if mark <= keep {
+        mark
+    } else {
+        from + mark.saturating_sub(len - tail.len() as u64)
+    };
+    Ok((out, mark))
 }
 
 /// Puts what a session logs on the disk every few seconds. A Pi that lost its
@@ -3167,6 +3232,8 @@ impl LogSync {
 struct Follower {
     cap: u64,
     child: Option<Child>,
+    /// The boot access was recorded for when the child was started.
+    boot: Option<String>,
     reader: Option<std::thread::JoinHandle<()>>,
     /// The boot (as journald writes it, without dashes) and cursor last seen.
     last: std::sync::Arc<std::sync::Mutex<(String, String)>>,
@@ -3250,6 +3317,7 @@ impl Follower {
         Follower {
             cap: journal_cap(),
             child: None,
+            boot: None,
             reader: None,
             last: Default::default(),
             written: Default::default(),
@@ -3259,9 +3327,21 @@ impl Follower {
 
     fn tick(&mut self, paths: &Paths, r: &Record) {
         use std::sync::atomic::Ordering;
+        // Only the boot access was recorded for: one after it has its journal
+        // from the port or from here once `access prepare` has settled which,
+        // and the file takes one writer.
+        let boot = r
+            .access
+            .as_ref()
+            .filter(|a| a.journal == "ssh")
+            .and_then(|a| a.boot_id.clone());
         if let Some(c) = &mut self.child {
             if matches!(c.try_wait(), Ok(None)) {
-                return;
+                if boot.is_some() && boot == self.boot {
+                    return;
+                }
+                let _ = c.kill();
+                let _ = c.wait();
             }
             self.child = None;
             if let Some(t) = self.reader.take() {
@@ -3273,9 +3353,9 @@ impl Follower {
             return;
         }
         self.next_try = Instant::now() + Duration::from_secs(3);
-        if r.access.as_ref().is_none_or(|a| a.journal != "ssh") {
+        let Some(asked) = boot else {
             return;
-        }
+        };
         let Ok(target) = crate::guest::SshTarget::from_record(r) else {
             return;
         };
@@ -3288,22 +3368,22 @@ impl Follower {
         {
             (boot, cursor) = (b.replace('-', ""), c);
         }
-        let all = "exec journalctl -b 0 -o json --no-pager -n all -f";
-        let remote = if cursor.is_empty() {
-            all.to_string()
+        let id = asked.replace('-', "");
+        let from = if boot == id && !cursor.is_empty() {
+            format!("--after-cursor={}", crate::guest::shell_quote(&cursor))
         } else {
-            format!(
-                "b=$(tr -d - < /proc/sys/kernel/random/boot_id); if [ \"$b\" = {} ]; then exec journalctl -b 0 -o json --no-pager -f --after-cursor={}; else {all}; fi",
-                crate::guest::shell_quote(&boot),
-                crate::guest::shell_quote(&cursor)
-            )
+            "-n all".into()
         };
+        let remote = format!(
+            "b=$(tr -d - < /proc/sys/kernel/random/boot_id); [ \"$b\" = {} ] || exit 0; exec journalctl -b 0 -o json --no-pager -f {from}",
+            crate::guest::shell_quote(&id)
+        );
         let mut cmd = target.command(10, &remote);
         cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
         let Ok(mut child) = cmd.spawn() else { return };
         let out = child.stdout.take().expect("piped");
-        // The same file the diagnostics port writes, which this only follows
-        // into when the guest has no port, so the copy back at exit keeps it.
+        // The same file the diagnostics port writes, so the copy back at exit
+        // keeps it. `ssh` is recorded only once nothing writes to the port.
         let (last, written, file) = (self.last.clone(), self.written.clone(), paths.diag_log.clone());
         let cap = self.cap;
         self.reader = Some(std::thread::spawn(move || {
@@ -3339,6 +3419,7 @@ impl Follower {
             }
         }));
         self.child = Some(child);
+        self.boot = Some(asked);
     }
 
     fn stop(&mut self) {
@@ -3755,9 +3836,11 @@ impl Supervisor<'_> {
                 r.applications.clear();
                 r.engines.clear();
                 r.resets = 0;
+                r.reset_log = 0;
                 r.guest_shutdown = None;
                 // Its QEMU writes a new stream from the start.
                 r.journal_cut = None;
+                r.serial_cut = None;
                 r.event(format!("restore attempt {number} of {attempts}"));
             })?;
             let mut running = false;
@@ -4222,6 +4305,7 @@ impl Supervisor<'_> {
         let mut events_retry = Instant::now();
         let mut follower = Follower::new();
         let mut stream = StreamCap::new();
+        let (serial_max, mut serial_next) = (serial_cap(), Instant::now());
         let mut releaser = crate::input::Releaser::default();
         let mut clock = attempt.map(|_| crate::collect::ClockTail::new(&paths.diag_log));
         let mut clock_next = Instant::now();
@@ -4447,6 +4531,10 @@ impl Supervisor<'_> {
                     crate::snapshot::undo(&paths, &op);
                 }
                 releaser.tick(&paths, &self.current, events.as_mut());
+                if Instant::now() >= serial_next {
+                    let ok = self.hold_serial_log(serial_max);
+                    serial_next = Instant::now() + Duration::from_secs(if ok { 1 } else { 60 });
+                }
                 if let Some(cut) = stream.tick(&paths, events.as_mut()) {
                     let done = self.update(|r| {
                         r.event(format!("journal stream ended at its limit, {} bytes", cut.bytes));
@@ -4532,6 +4620,34 @@ impl Supervisor<'_> {
         })
     }
 
+    /// Keep serial.log to its limit. Under the record's lock, since where the
+    /// guest's last reset is in the log goes with it.
+    fn hold_serial_log(&mut self, cap: u64) -> bool {
+        let log_file = self.paths.serial_log.clone();
+        if fs::metadata(&log_file).map_or(0, |m| m.len()) < cap {
+            return true;
+        }
+        let mut failed = None;
+        let _ = self.update(|r| match cut_serial_log(&log_file, cap, r.reset_log) {
+            Ok((bytes, mark)) => {
+                r.reset_log = mark;
+                let c = r.serial_cut.get_or_insert_default();
+                c.at = now();
+                c.bytes += bytes;
+                if c.bytes == bytes {
+                    r.event(format!(
+                        "serial.log reached its limit, {bytes} bytes taken out of its middle"
+                    ));
+                }
+            }
+            Err(e) => failed = Some(e),
+        });
+        if let Some(e) = &failed {
+            log(&self.paths, &format!("cutting serial.log: {e}"));
+        }
+        failed.is_none()
+    }
+
     /// Record how the session ended and clear up after it.
     fn finish(&mut self, end: Option<VmEnd>) -> Result<()> {
         let paths = self.paths.clone();
@@ -4576,10 +4692,31 @@ impl Supervisor<'_> {
                     });
                 }
                 SessionState::Failed
-            } else if r.failure.is_some() {
-                SessionState::Failed
             } else {
-                SessionState::Exited
+                // A guest that powers off and a window that is closed end QEMU
+                // with 0, and so does a SIGTERM, which it handles.
+                if r.failure.is_none()
+                    && let Some(status) = status.filter(|s| !after_stop && !s.success())
+                {
+                    // What QEMU said, not the launcher's lines from before it.
+                    let said: Vec<&str> = tail
+                        .lines()
+                        .filter(|l| !l.starts_with("===") && !l.is_empty())
+                        .collect();
+                    let mut message = format!("QEMU ended by itself with {status}");
+                    if !said.is_empty() {
+                        message += &format!(": {}", said.join("\n"));
+                    }
+                    r.failure = Some(Failure {
+                        code: "qemu_failed".into(),
+                        message,
+                    });
+                }
+                if r.failure.is_some() {
+                    SessionState::Failed
+                } else {
+                    SessionState::Exited
+                }
             };
             r.interrupted = r.operation.take().or(r.interrupted.take());
             // Nothing is held in a guest that is gone.
@@ -5190,6 +5327,33 @@ pub fn wait(repo: &Repo, id: &str, until: Until, timeout: Duration) -> Result<Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_console_log_keeps_both_ends() {
+        let path = std::env::temp_dir().join(format!("qe-seriallog-{}", new_id().unwrap()));
+        let text: String = (0..1000).map(|n| format!("line {n:04}\n")).collect();
+        for (mark, at) in [(500, Some(500)), (9990, None), (3000, None), (0, Some(0))] {
+            fs::write(&path, &text).unwrap();
+            // As QEMU holds it.
+            let mut qemu = OpenOptions::new().append(true).open(&path).unwrap();
+            let (out, new) = cut_serial_log(&path, 8000, mark).unwrap();
+            qemu.write_all(b"after\n").unwrap();
+            let left = fs::read_to_string(&path).unwrap();
+            assert_eq!(&left[..1000], &text[..1000]);
+            assert!(left.contains(&format!(
+                "\n[qengine: {out} bytes of this log were dropped here]\nline "
+            )));
+            assert!(left.ends_with("line 0999\nafter\n"));
+            assert!(left.len() < 2200, "{}", left.len());
+            match at {
+                Some(at) => assert_eq!(new, at),
+                // The same line as before, or the first one kept after it.
+                None if mark == 9990 => assert!(left[new as usize..].starts_with("line 0999\n")),
+                None => assert!(left[..new as usize].ends_with("dropped here]\n")),
+            }
+        }
+        fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn logs_are_flushed_once_for_each_change() {

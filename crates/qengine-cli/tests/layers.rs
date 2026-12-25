@@ -628,7 +628,7 @@ fn a_stop_waits_for_the_create_it_ends() {
             let qemu = record(&s, &sid)["qemu"]["pid"].as_i64().unwrap() as i32;
             // SAFETY: this test's own QEMU.
             unsafe { libc::kill(qemu, libc::SIGKILL) };
-            until("the end", || record(&s, &sid)["state"] == "exited");
+            until("the end", || record(&s, &sid)["state"] == "failed");
         }
         stop(&s, &sid);
         let (c, v) = s.q(&["instance", "remove", "i", "--remove-dependents"]);
@@ -675,7 +675,7 @@ fn an_end_while_saving_keeps_the_layer() {
         if how == "dies" {
             let (c, v) = s.q(&["snapshot", "create", &sid, "snap"]);
             assert_eq!(c, 5, "{v}");
-            until("the session to end", || record(&s, &sid)["state"] == "exited");
+            until("the session to end", || record(&s, &sid)["state"] == "failed");
         } else {
             let mut maker = creating(&s, &sid);
             if how == "is stopped" {

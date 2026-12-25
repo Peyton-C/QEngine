@@ -519,7 +519,7 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
         guest::run(
             &r,
             &target,
-            &format!("journalctl -b 0 -u {} -o json --no-pager", guest::shell_quote(u)),
+            &collect::quit_lines_script(u, app.is_engine()),
             qat + Duration::from_secs(10),
             16 << 20,
         )
@@ -533,7 +533,22 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
             None,
             json!({ "reason": app.unknown_reason() }),
         ),
-        Some(Ok(o)) if o.exit_code == 0 => {
+        // journalctl prints the oldest first, so what a cut takes is the newest,
+        // a crash a moment ago among it.
+        Some(Ok(o)) if !collect::quit_lines_whole(&o) => obs(
+            "quit_history",
+            "journal",
+            "unavailable",
+            Some(qat),
+            json!({
+                "error": "journal_incomplete",
+                "message": "the unit's journal did not come back whole",
+                "bytes": o.stdout.len(),
+                "truncated": o.truncated,
+                "stderr": o.stderr,
+            }),
+        ),
+        Some(Ok(o)) => {
             let mut lines = o.stdout.lines().filter_map(|l| serde_json::from_str::<Value>(l).ok());
             let events = collect::quit_events(&r, unit.unwrap_or_default(), app.is_engine(), &mut lines);
             starts = Some(events.iter().filter(|e| e.kind == "unit_started").count());
@@ -556,13 +571,6 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
                 json!({ "boot": "current", "exits": exits, "events": events }),
             )
         }
-        Some(Ok(o)) => obs(
-            "quit_history",
-            "journal",
-            "unavailable",
-            Some(qat),
-            json!({ "exit_code": o.exit_code, "stderr": o.stderr }),
-        ),
         Some(Err(e)) => obs(
             "quit_history",
             "journal",
@@ -584,7 +592,7 @@ pub fn health(repo: &Repo, id: &str, req: HealthRequest) -> Result<Value> {
         );
         starts = guest::run(&r, &target, &cmd, Instant::now() + Duration::from_secs(10), 1 << 20)
             .ok()
-            .filter(|o| o.exit_code == 0)
+            .filter(|o| o.exit_code == 0 && !o.truncated)
             .map(|o| o.stdout.lines().filter(|l| l.starts_with("Started ")).count())
             .or(starts);
     }

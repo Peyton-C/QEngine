@@ -912,6 +912,34 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     let help = |args: &[&str]| -> Option<String> { trusted_qemu.and_then(|p| host.qemu_help(p, args)) };
     let probed = host.probes_qemu() && trusted_qemu.is_some();
 
+    // arch_devices.sh's _kvm_ok.
+    let kvm_ok = |warnings: &mut Vec<Note>| {
+        host.os() == "Linux"
+            && host.kvm_accessible()
+            && match help(&["-accel", "help"]) {
+                Some(h) => h.split_whitespace().any(|w| w == "kvm"),
+                // A binary that cannot answer fails the script's grep.
+                None if probed => false,
+                None => {
+                    warnings.push(note(
+                        "accel_unprobed",
+                        "QEMU was not asked whether it can use KVM; assuming /dev/kvm decides",
+                    ));
+                    true
+                }
+            }
+    };
+    let arm64_linux = host.os() == "Linux" && matches!(host.machine(), "aarch64" | "arm64");
+    // And its _say_tcg.
+    let say_tcg = |warnings: &mut Vec<Note>| {
+        if arm64_linux {
+            warnings.push(note(
+                "kvm_unavailable",
+                "KVM is not available to this QEMU or this user, so the guest runs under TCG, many times slower",
+            ));
+        }
+    };
+
     let mut mem = input("MEM");
     let mut smp = input("SMP");
     let mut accel = input("ACCEL");
@@ -939,21 +967,11 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
                 ));
             }
             smp.get_or_insert_with(|| sourced("4".into(), Source::Default));
-            let kvm_ok = host.os() == "Linux"
-                && host.kvm_accessible()
-                && match help(&["-accel", "help"]) {
-                    Some(h) => h.split_whitespace().any(|w| w == "kvm"),
-                    // A binary that cannot answer fails the script's grep.
-                    None if probed => false,
-                    None => {
-                        warnings.push(note(
-                            "accel_unprobed",
-                            "KVM support for a 32-bit guest was not probed; assuming /dev/kvm decides",
-                        ));
-                        true
-                    }
-                };
+            let kvm_ok = kvm_ok(&mut warnings);
             let accel = accel.get_or_insert_with(|| {
+                if !kvm_ok {
+                    say_tcg(&mut warnings);
+                }
                 let a = if kvm_ok { "kvm" } else { "tcg" };
                 sourced(a.into(), Source::Derived)
             });
@@ -1312,12 +1330,22 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
     }
 
     let (accel, cpu) = {
-        let (a, c) = match (host.os(), host.machine()) {
-            ("Darwin", "arm64") => ("hvf", "host"),
-            ("Linux", "aarch64" | "arm64") => ("kvm", "host"),
-            _ => ("tcg", arch_cpu_default),
+        let c = match (host.os(), host.machine()) {
+            ("Darwin", "arm64") => "host",
+            _ if arm64_linux => "host",
+            _ => arch_cpu_default,
         };
-        let accel = accel.unwrap_or_else(|| sourced(a.into(), Source::Derived));
+        let accel = accel.unwrap_or_else(|| {
+            let a = match (host.os(), host.machine()) {
+                ("Darwin", "arm64") => "hvf",
+                _ if arm64_linux && kvm_ok(&mut warnings) => "kvm",
+                _ => {
+                    say_tcg(&mut warnings);
+                    "tcg"
+                }
+            };
+            sourced(a.into(), Source::Derived)
+        });
         let c = if takes_host_cpu(&accel.value) {
             c
         } else {
@@ -1528,7 +1556,7 @@ pub fn resolve(file: &EnvFile, req: &LaunchRequest, host: &dyn Host) -> LaunchPl
         }
         let mut chardev = format!("socket,id=serial0,path={s},server=on,wait=off");
         if let Some(l) = &log {
-            chardev.push_str(&format!(",logfile={l}"));
+            chardev.push_str(&format!(",logfile={l},logappend=on"));
         }
         session_args.push("-chardev".into());
         session_args.push(chardev);

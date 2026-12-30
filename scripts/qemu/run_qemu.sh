@@ -14,6 +14,8 @@
 # ROOTFS_IMG, DATA_IMG, SD_IMG (unset for no third drive), KERNEL_IMG, INITRD_IMG, SSH_PORT, VNC_DISPLAY, QEMU_BIN,
 # ACCEL, CPU, MEM, SMP, RENDERNODE, KERNEL_EXTRA_ARGS.
 # QEMU_AUDIO=off omits the emulated sound card; guest loopback audio remains.
+# QEMU_NET=off omits the NIC and port forwards. See docs/ROOTSTOCK.md for
+# ROOTSTOCK_MONITOR and ROOTSTOCK_STORE.
 #
 # This replaced seven near-identical launcher scripts. They differed only in the two
 # values above and in whether the display backend needed GL, and the copies had
@@ -46,6 +48,10 @@ case "$DEVICE:${ARCH:-arm64}" in
     *) SCREEN="${SCREEN:-1280x800}" ;;
 esac
 SCREEN_W="${SCREEN%x*}" SCREEN_H="${SCREEN#*x}"
+
+ROOTFS_IMG="${ROOTFS_IMG:-$BUILD_DIR/rootfs_out.img}"
+# shellcheck source=rootstock.sh
+. "$QEMU_DIR/rootstock.sh"
 
 # Resolves QEMU_BIN plus the architecture-dependent machine, GPU, input and net
 # devices from ARCH — and, for armhf, a lower default MEM than the one below, which
@@ -80,7 +86,6 @@ case "$DEVICE:$ARCH" in
     *) echo "ERROR: unknown DEVICE '$DEVICE' (expected engine, mpc, mpc-sample, drummodule or headrush)." >&2; exit 1 ;;
 esac
 
-ROOTFS_IMG="${ROOTFS_IMG:-$BUILD_DIR/rootfs_out.img}"
 DATA_IMG="${DATA_IMG:-$BUILD_DIR/$_data}"
 KERNEL_IMG="${KERNEL_IMG:-$BUILD_DIR/$_kern}"
 INITRD_IMG="${INITRD_IMG:-$BUILD_DIR/$_init}"
@@ -126,14 +131,26 @@ done
 ROOT_UUID="$($DUMPE2FS -h "$ROOTFS_IMG" 2>/dev/null | awk -F': *' '/Filesystem UUID/{print $2}')"
 [ -n "$ROOT_UUID" ] || { echo "ERROR: could not read a filesystem UUID from $ROOTFS_IMG" >&2; exit 1; }
 
-# -accel kvm/hvf needs a host of the guest's own architecture, and `-cpu host` is
-# accelerator-only, so an x86_64 host can use neither for an ARM guest. arch_devices.sh
-# has already pinned TCG for a 32-bit guest, and ${ACCEL:-...} leaves that in place.
+# The CPU follows the accelerator in use, which with ACCEL set is not the host's own:
+# TCG refuses `-cpu host`.
+_host_cpu=host
 case "$(uname -s):$(uname -m)" in
-    Darwin:arm64)          ACCEL="${ACCEL:-hvf}"; CPU="${CPU:-host}" ;;
-    Linux:aarch64|Linux:arm64) ACCEL="${ACCEL:-kvm}"; CPU="${CPU:-host}" ;;
-    *)                     ACCEL="${ACCEL:-tcg}"; CPU="${CPU:-$ARCH_CPU_DEFAULT}" ;;
+    Darwin:arm64)              ACCEL="${ACCEL:-hvf}" ;;
+    Linux:aarch64|Linux:arm64)
+        # Not in a container, a VM without nested virtualization, or for a user
+        # /dev/kvm is closed to.
+        if [ -z "${ACCEL:-}" ]; then
+            if _kvm_ok; then ACCEL=kvm; else ACCEL=tcg; _say_tcg; fi
+        fi ;;
+    *)                         ACCEL="${ACCEL:-tcg}"; _host_cpu="$ARCH_CPU_DEFAULT" ;;
 esac
+case "$ACCEL" in
+    kvm|kvm,*|hvf|hvf,*) CPU="${CPU:-$_host_cpu}" ;;
+    *)                   CPU="${CPU:-$ARCH_CPU_DEFAULT}" ;;
+esac
+
+echo "=== accelerator: $ACCEL"
+echo "=== kernel   : $KERNEL_IMG"
 
 # A third drive, for a family whose registry row in new_instance.sh names one: the
 # drum module's internal SD card. Its order among the virtio drives does not matter,
@@ -154,6 +171,9 @@ if [ -n "${ENGINE_VNC_PORT:-}" ]; then
         echo "ERROR: ENGINE_VNC_PORT must be between 1 and 65535." >&2; exit 1; }
     NETDEV="$NETDEV,hostfwd=tcp:127.0.0.1:${ENGINE_VNC_PORT}-:5900"
 fi
+
+NET_ARGS=(-netdev "$NETDEV" -device "$NET_DEV,netdev=net0")
+if [ "${QEMU_NET:-on}" = off ]; then NET_ARGS=(-nic none); fi
 
 # Engine plays on the card itself, MPC, MPC Sample and VX5 through alsashim's copy of what
 # they play on snd-dummy (build_mpc_rootfs.sh). The other families have no use for one yet.
@@ -179,7 +199,7 @@ exec "$QEMU_BIN" \
   -drive if=none,file="$DATA_IMG",format=raw,id=data \
   -device virtio-blk-device,drive=data \
   $SD_ARGS \
-  -netdev "$NETDEV" -device "$NET_DEV",netdev=net0 \
+  "${NET_ARGS[@]}" \
   $DISPLAY_ARGS \
   -serial "$SERIAL" \
   $QEMU_EXTRA_ARGS \

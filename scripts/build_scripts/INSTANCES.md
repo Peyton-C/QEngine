@@ -75,7 +75,7 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `VNC_DISPLAY` | QEMU VNC display number |
 | `ENGINE_VNC_PORT` | Legacy Engine's host port forwarded to its VNC touch bridge |
 | `SMP` | CPU count; the launcher defaults to 4 for armv7 and 8 for arm64, and legacy instances record 4 |
-| `GPU_MAX_OUTPUTS` | Optional display count; set 3 for JP22 |
+| `GPU_MAX_OUTPUTS` | Display count, set automatically to 3 for JP22 |
 
 Changing `PRODUCT_CODE` or `MONTERO` in this file does not modify an existing rootfs. Rebuild with the corresponding options. `DEVICE` and `ARCH` must agree with the built firmware; use another instance for a different target.
 
@@ -88,7 +88,7 @@ MEM=2048 QEMU_AUDIO=off scripts/qemu/run_instance.sh --name rmz2-5.0.4
 | Override | Effect |
 | --- | --- |
 | `QEMU_BIN` | Selects the QEMU executable |
-| `ACCEL`, `CPU` | Overrides automatic accelerator and CPU selection |
+| `ACCEL`, `CPU` | Override automatic selection. `--accel rootstock`, `tcg`, `kvm` or `hvf` takes precedence over `ACCEL`. See [Rootstock](../../docs/ROOTSTOCK.md) for amd64 Linux |
 | `MEM` | RAM in MiB, default 4096 on arm64 or 2048 on armhf; armhf accepts at most 3072 |
 | `QEMU_AUDIO=off` | Omits the emulated output card; guest dummy or loopback cards remain |
 | `AUDIODEV_BACKEND` | Overrides the host audio backend and its options |

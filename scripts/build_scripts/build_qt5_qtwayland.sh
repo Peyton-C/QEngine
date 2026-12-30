@@ -89,8 +89,11 @@ STAGE="$(mktemp -d /tmp/build-qt5-qtwayland.XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
 cp "$PATCH" "$STAGE/engine.patch"
 
-docker run --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -v "$STAGE:/out" \
+docker run --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "$STAGE:/out" \
     debian:bookworm bash -euo pipefail -c '
+        # Root writes /out, which on Linux leaves files the host user cannot move
+        # or delete. Docker Desktop maps ownership, so macOS never shows it.
+        trap "chown -R $HOST_UID:$HOST_GID /out 2>/dev/null || true" EXIT
         export DEBIAN_FRONTEND=noninteractive
         dpkg --add-architecture armhf
         apt-get update -qq

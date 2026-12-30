@@ -71,7 +71,7 @@ QEngine reads the firmware container directly and checks its embedded rootfs dig
 The readers live in [scripts/build_scripts/](../scripts/build_scripts/). Use `--binwalk` only for a container QEngine cannot read or to compare extraction results. That path does not verify the rootfs. Binwalk 3 cannot unpack plain FIT firmware, and binwalk 2 produces a broken rootfs from SYSTEM ONE 5.2.0. QEngine does not record this extraction override in `instance.env`.
 
 ## Rootfs
-The family registry in `new_instance.sh` selects a builder from rootfs markers and the dynamic loader's architecture. `ld-linux-aarch64.so.1` selects arm64; `ld-linux-armhf.so.3` selects armhf. The firmware filename and product code do not determine the architecture.
+`new_instance.sh` reads `registry/families.txt` and selects a builder from rootfs markers and the dynamic loader's architecture. `ld-linux-aarch64.so.1` selects arm64; `ld-linux-armhf.so.3` selects armhf. The firmware filename and product code do not determine the architecture.
 
 The builder grows the raw image with `qemu-img`, checks the filesystem with `e2fsck`, and grows it with `resize2fs`. It compiles shims from source, installs the matching graphics libraries, and configures the application service and hardware stand-ins. Every builder runs the shared telemetry-blocking step. The firmware's application binary stays unmodified.
 
@@ -107,19 +107,21 @@ Raw images are sparse. Use `du -h build/instances/*/rootfs.img` to see allocated
 
 | Architecture | Shared files in `build/` | QEMU machine |
 | --- | --- | --- |
+| arm64 with [Rootstock](ROOTSTOCK.md) | `vmlinuz-rootstock-arm64`, `initrd-rootstock-arm64` if built, otherwise the arm64 pair | `virt,gic-version=3` |
 | arm64 | `vmlinuz-generic-arm64`, `initrd-generic-arm64` | `virt,highmem=on` |
 | armhf | `vmlinuz-generic-armhf`, `initrd-generic-armhf` | `virt,highmem=off` |
 
-QEngine builds missing kernel files on demand. To refresh one architecture's pair, run `scripts/build_scripts/get_kernel.sh --arch arm64` or `--arch armhf`. Existing instances reference those shared paths.
+QEngine builds missing generic kernel files on demand. The Rootstock pair is optional and built separately. To refresh one architecture's pair, run `scripts/build_scripts/get_kernel.sh --arch arm64` or `--arch armhf`. Existing instances reference those shared paths.
 
 | `--distro` | Kernel | Use |
 | --- | --- | --- |
 | `ubuntu` | Ubuntu 26.04, 7.0 | The default. Has the HDA sound driver on both architectures |
 | `debian` | Debian 13, 6.12 | The earlier kernel. Its armv7 build has no HDA driver |
+| `debian-16k` | Debian 13, 6.12 | Separate arm64 kernel and initrd, faster under Rootstock |
 
-Both write the same files, so the last one built is the kernel every instance of that architecture boots. `vmlinuz-generic-<arch>.info` beside the kernel records which it is. Ubuntu's kernel was booted with Modern and Classic Engine and with MPC; Legacy Engine, HeadRush and the Alesis drum module were not tried on it, so build Debian's if one of those fails to start.
+Ubuntu and plain Debian write the same files, so the last one built is the kernel every instance of that architecture boots. `vmlinuz-generic-<arch>.info` beside the kernel records which it is. Ubuntu's kernel was booted with Modern and Classic Engine and with MPC; Legacy Engine, HeadRush and the Alesis drum module were not tried on it, so build Debian's if one of those fails to start.
 
-Armv7 needs `highmem=off` for its PCI devices, accepts at most 3072 MiB of RAM and defaults to four cores, as the RK3288 has. Its default accelerator is TCG unless an arm64 Linux host and QEMU support AArch32 guests under KVM. Apple Silicon cannot accelerate armv7 guests. Arm64 uses HVF or KVM where available, otherwise TCG.
+Armv7 needs `highmem=off` for its PCI devices, accepts at most 3072 MiB of RAM and defaults to four cores, as the RK3288 has. Its default accelerator is TCG unless an arm64 Linux host and QEMU support AArch32 guests under KVM. Apple Silicon cannot accelerate armv7 guests. Arm64 uses HVF on Apple Silicon, KVM on arm64 Linux or [Rootstock](ROOTSTOCK.md) on amd64 Linux when available, otherwise TCG.
 
 ## Display
 ```sh
@@ -140,7 +142,7 @@ scripts/qemu/run_instance.sh --name rmz2-5.0.4 --no-gl
 
 Virgl needs both the guest Mesa driver and a QEMU built with virglrenderer and OpenGL. If QEMU lacks the required device or display backend, the launcher prints a warning and falls back to software rendering. On Linux, use a QEMU build with `virtio-gpu-gl-pci` and `egl-headless` or SDL OpenGL support. Debian ships those as modules, so install `qemu-system-modules-opengl` and `libegl1` alongside `qemu-system-arm`; a Raspberry Pi 4 serves `egl-vnc` this way on its V3D. On macOS, follow [macOS virgl](MACOS_VIRGL.md).
 
-For JP22, set `GPU_MAX_OUTPUTS=3` in `instance.env`. Engine creates three windows and aborts if they share one EGLFS screen. QEngine supplies one connector and tablet per head; the rootfs configures matching screen names and touch-device links. Changing the screen JSON to one output does not reduce Engine's window count. Multi-head operation has only been tried on arm64.
+For JP22, `new_instance.sh` records `GPU_MAX_OUTPUTS=3` in `instance.env`, from the display count in `registry/products.txt`. Engine creates three windows and aborts if they share one EGLFS screen. QEngine supplies one connector and tablet per head; the rootfs configures matching screen names and touch-device links. Changing the screen JSON to one output does not reduce Engine's window count. Multi-head operation has only been tried on arm64.
 
 ## Changes
 Use `new_instance.sh --force` to rebuild after editing a shim or builder. For manual image work, stop the guest before using `debugfs` or other filesystem tools. To install a diagnostic file while the guest runs, transfer it through the guest instead; [Remote access](REMOTE_ACCESS.md) covers that workflow. Remount `/` writable if the destination requires it.

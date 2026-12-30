@@ -51,7 +51,7 @@ The Sample presents its UART panel as a sound card named `Control Surface`. With
 | `turn dial <steps>` | The data dial |
 | `set <k1\|k2\|k3\|volume\|fader> <0-127>` | Move a knob or the fader to a position |
 
-The Sample map follows [virtual-mpc-sample](https://github.com/orrpunk-art/virtual-mpc-sample). Pads, screen buttons, `seq`, `play`, `sample-select`, the dial and volume were checked here on 1.3.0; the remaining controls are unverified.
+On 1.4.0, pad strikes produced host audio. The Sample map follows [virtual-mpc-sample](https://github.com/orrpunk-art/virtual-mpc-sample). Pads, screen buttons, `seq`, `play`, `sample-select`, the dial and volume were checked here on 1.3.0; the remaining controls are unverified.
 
 ## Settings
 Set these in the application's service environment, `acvs.service` for MPC or `ac50.service` for MPC Sample.

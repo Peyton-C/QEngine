@@ -10,6 +10,7 @@ Every Engine OS release, the devices it shipped for, whether QEngine boots it on
 | `!` | Not tried, no build available |
 | `F` | Factory build, preinstalled only and not tried |
 | `-` | Not released for that device |
+| `U` | Not released for that device but Engine can boot using other images. |
 
 A build counts as available when QEngine has that device's image or a known download for it, or, from 1.6.0, either of those for any device of the same signing at that version, since from 1.6.0 inMusic ships one Engine binary per architecture and signing.
 
@@ -57,7 +58,7 @@ Each update image carries one family. Engine 1.6.0+ use a single binary for unsi
 | 1.5.2        | Aug 2020     | Y | Y | Y | Y | Y | Y | Y | 2026-11-18 |
 | 1.5.3        | By Sep 2020  | - | - | - | - | - | Y | - | 2026-11-10 |
 | 1.5.4        | By Feb 2021  | ! | ! | - | F | - | ! | - | - |
-| 1.6.0 Beta 2 | Sept 2020     | Y | Y | Y | Y | Y | Y | Y | 2026-11-18 |
+| 1.6.0 Beta 2 | Sept 2020    | Y | Y | Y | Y | Y | Y | Y | 2026-11-18 |
 | 1.6.0        | 2021-02-23   | Y | Y | Y | Y | Y | Y | Y | 2026-11-18 |
 | 1.6.1        | 2021-04-13   | Y | Y | Y | Y | Y | Y | Y | 2026-11-18 |
 | 1.6.2        | 2021-06-08   | Y | Y | Y | Y | Y | Y | Y | 2026-11-18 |
@@ -112,30 +113,34 @@ Mixstream Pro Go 3.1.0 was booted from the SC LIVE 4 image, whose Engine differs
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 4.0.0 | 2024-06-13     | ? | ? | ? | Y | ? | ? | ? | ? | ? | - | ? | ? | ? | ? | - | - | 2026-11-08 |
 | 4.0.1 | 2024-09-16     | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | ? | ? | ? | ? | - | - | - |
-| 4.1.0 | 2024-10-18     | ? | ? | ? | Y | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | - | 2026-11-08 |
-| 4.2.0 | 2024-11-26     | ? | ? | ? | Y | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | - | 2026-11-08 |
-| 4.3.0 | 2025-03-26     | ? | ? | Y | Y | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | - | 2026-11-16 |
-| 4.3.1 | 2025-03-26     | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | - | - |
-| 4.3.2 | 2025-06-17     | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | - | - |
-| 4.3.3 | 2025-08-21     | - | - | - | - | - | - | - | - | ? | ? | ? | ? | ? | ? | - | - | - |
-| 4.3.4 | 2025-11-18     | ? | ? | ? | ? | ? | ? | ? | ? | ? | Y | ? | Y | ? | ? | - | - | 2026-11-16 |
+| 4.1.0 | 2024-10-18     | ? | ? | ? | Y | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | U | 2026-11-19 |
+| 4.2.0 | 2024-11-26     | ? | ? | ? | Y | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | U | 2026-11-19 |
+| 4.3.0 | 2025-03-26     | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | - | U | 2026-11-19 |
+| 4.3.1 | 2025-03-26     | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | - | - | 2026-11-19 |
+| 4.3.2 | 2025-06-17     | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | - | - | 2026-11-19 |
+| 4.3.3 | 2025-08-21     | - | - | - | - | - | - | - | - | Y | Y | Y | Y | Y | Y | - | - | 2026-11-19 |
+| 4.3.4 | 2025-11-18     | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | - | - | 2026-11-19 |
 | 4.4.0 | 2026 (factory) | - | - | - | - | - | - | - | - | - | - | - | - | - | - | F | F | - |
-| 4.5.0 | 2026-01-21     | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Y | 2026-08-19 |
-| 4.6.0 | 2026-02-26     | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Y | 2026-08-13 |
+| 4.5.0 | 2026-01-21     | - | - | - | - | - | - | - | - | - | - | - | - | - | - | U | Y | 2026-11-19 |
+| 4.6.0 | 2026-02-26     | - | - | - | - | - | - | - | - | - | - | - | - | - | - | U | Y | 2026-11-19 |
 
+SYSTEM ONE (`RMZ2`) on 4.1.0 to 4.3.0 boots from the unsigned Prime 4 and Prime GO images. The signed 4.3.0 image exits before the GUI and powers off, and 4.0.0 does not know the product.
 4.4.0 for RANE SYSTEM ONE and Prime 4 G2 came from reviews.
 4.3.1 uses the Engine DJ download page date. Public use is independently documented by April 16, 2025.
 
 ## 5.x
 | Version | Release date | JP07 | JP08 | JP11 | JC11 | JC16 | NH08 | JP13 | JP14 | JC11S | JP11S | JP20 | JP21 | NH08S | NH10 | JP24 | RMZ2 | Last tested |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 5.0.0 | 2026-05-13 | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | ? | - |
-| 5.0.1 | 2026-05-15 | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | ? | - |
-| 5.0.2 | 2026-06-24 | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | ? | - |
-| 5.0.3 | 2026-07-06 | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | ? | - | ? | - |
-| 5.0.4 | 2026-07-28 | Y | ? | Y | ? | ? | ? | Y | ? | Y | ? | ? | ? | ? | ? | - | Y | 2026-11-15 |
-| 5.1.0 | 2026-09-01 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Y | - | 2026-11-06 |
-| 5.1.1 | 2026-09-28 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Y | - | 2026-11-06 |
-| 5.2.0 | 2026-09-23 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Y | 2026-10-08 |
+| 5.0.0 | 2026-05-13 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | U | Y | 2026-11-19 |
+| 5.0.1 | 2026-05-15 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | U | Y | 2026-11-19 |
+| 5.0.2 | 2026-06-24 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | U | Y | 2026-11-19 |
+| 5.0.3 | 2026-07-06 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | U | Y | 2026-11-19 |
+| 5.0.4 | 2026-07-28 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | U | Y | 2026-11-19 |
+| 5.1.0 | 2026-09-01 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Y | - | 2026-11-19 |
+| 5.1.1 | 2026-09-28 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | Y | - | 2026-11-19 |
+| 5.2.0 | 2026-09-23 | - | - | - | - | - | - | - | - | - | - | - | - | - | - | U | Y | 2026-11-19 |
 | 5.3.0 | 2026-11-05 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | 2026-11-19 |
+| 5.4.0 | 2026-12-02 | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | Y | 2026-12-30 |
+
+Prime 4 G2 (`JP24`) before 5.1.0 boots from the SYSTEM ONE image, which carries no JP24 controller assignments, so Engine starts with its hardware controls unmapped.
 

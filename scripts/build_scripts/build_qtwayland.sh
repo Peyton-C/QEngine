@@ -78,9 +78,12 @@ cp "$PATCH" "$STAGE/engine.patch"
 
 # debian:bookworm for a glibc and libstdc++ older than the rootfs's, as for the
 # shims.
-docker run --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -e MACHINE="$MACHINE" -v "$STAGE:/out" \
+docker run --rm --platform "$PLATFORM" -e QT_VER="$QT_VER" -e MACHINE="$MACHINE" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "$STAGE:/out" \
     ${CHECK_DIR:+-v "$CHECK_DIR:/engine-qt:ro"} \
     debian:bookworm bash -euo pipefail -c '
+        # Root writes /out, which on Linux leaves files the host user cannot move
+        # or delete. Docker Desktop maps ownership, so macOS never shows it.
+        trap "chown -R $HOST_UID:$HOST_GID /out 2>/dev/null || true" EXIT
         uname -m | grep -qxE "$MACHINE" || {
             echo "ERROR: builder is $(uname -m), expected $MACHINE." >&2; exit 1; }
         export DEBIAN_FRONTEND=noninteractive

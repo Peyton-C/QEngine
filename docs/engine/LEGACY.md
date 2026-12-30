@@ -9,12 +9,12 @@ Legacy Engine OS covers armv7 firmware with glibc older than 2.34, including Eng
 | Qt 5.15.2 with older glibc | Qt VNC and `vnctouchbridge`; no rotation shim needed |
 | Qt 5.12.6, 1.5.1 to 2.0.0 | Guest-linked `alsashim`, four-channel playback-only loopback at buffer scale 4 |
 
-Early SC5000 firmware runs `/usr/JP07/JP07`. Later firmware uses product-named entries under `/usr/Engine`, such as `JP07`, `JC11` or `NH08`; some are links to `Engine`. QEngine checks the old layout and glibc, so a product-named executable alone does not select legacy mode.
+Early SC5000 firmware, 1.0.1 to 1.2.0, runs `/usr/JP07/JP07` from `jp07.service`. Later firmware uses product-named entries under `/usr/Engine`, such as `JP07`, `JC11` or `NH08`, some links to `Engine`, and every product starts its entry from `engine.service` as `runengine CODE`. QEngine checks the old layout and glibc, so a product-named executable alone does not select legacy mode.
 
 ## Display and input
 Connect to the `Engine VNC` address printed by `run_instance.sh`. QEMU VNC shows the console. `ENGINE_VNC_PORT` in `instance.env` records the forwarded port; QEngine supplies four virtual CPUs for Engine's affinity setup.
 
-The bridge turns VNC pointer events into a uinput touchscreen for Qt's `evdevtouch` handler. Use a viewer that negotiates RichCursor, since Qt 5.9 can crash when a viewer without cursor support disconnects. On Qt 5.5, a blank startup dialog may need a tap to redraw.
+The bridge turns VNC pointer events into a uinput touchscreen for Qt's `evdevtouch` handler. On Qt 5.9 and 5.12, Qt's VNC server crashes Engine when a viewer keeps the pixel format it announces, on the first connection after a cold boot, or disconnects without having taken the cursor. Use a viewer that asks for 32-bit colour and the cursor; with vncdo, pass `--pixel-format bgrx8888`. `qt55vnc` on Qt 5.5 has neither problem. On Qt 5.5, a blank startup dialog may need a tap to redraw.
 
 Software rendering cannot draw shader-based icons, waveforms or effects. `qt55vnc` supplies transparent raster placeholders for OpenGL textures, preserving the native Qt 5.5 runtime. See [qt55vnc](../../shims/rk3288/qt55vnc/README.md).
 

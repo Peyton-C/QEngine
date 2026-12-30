@@ -163,8 +163,11 @@ docker run --rm --platform linux/amd64 \
     -e CPU_FAMILY="$CPU_FAMILY" -e CPU="$CPU" \
     -e GALLIUM_DRIVERS="$GALLIUM_DRIVERS" -e ARTIFACT="$ARTIFACT" \
     -e PLATFORMS="$PLATFORMS" \
-    -v "$STAGE:/out" \
+    -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "$STAGE:/out" \
     debian:trixie bash -euo pipefail -c '
+        # Root writes /out, which on Linux leaves files the host user cannot move
+        # or delete. Docker Desktop maps ownership, so macOS never shows it.
+        trap "chown -R $HOST_UID:$HOST_GID /out 2>/dev/null || true" EXIT
         case "$(uname -m)" in x86_64|amd64) ;; *)
             echo "ERROR: builder is $(uname -m); a cross build needs a native host." >&2
             exit 1 ;;

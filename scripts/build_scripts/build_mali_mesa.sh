@@ -101,8 +101,11 @@ docker pull -q --platform "$PLATFORM" "debian:$BASE" >/dev/null
 STAGE="$(mktemp -d /tmp/build-mali-mesa.XXXXXX)"
 trap 'rm -rf "$STAGE"' EXIT
 
-docker run --rm --platform "$PLATFORM" -e MESA_VER="$MESA_VER" -e GALLIUM_DRIVERS="$GALLIUM_DRIVERS" -e PLATFORMS="$PLATFORMS" -e BASE="$BASE" -v "$STAGE:/out" \
+docker run --rm --platform "$PLATFORM" -e MESA_VER="$MESA_VER" -e GALLIUM_DRIVERS="$GALLIUM_DRIVERS" -e PLATFORMS="$PLATFORMS" -e BASE="$BASE" -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -v "$STAGE:/out" \
     "debian:$BASE" bash -euo pipefail -c '
+        # Root writes /out, which on Linux leaves files the host user cannot move
+        # or delete. Docker Desktop maps ownership, so macOS never shows it.
+        trap "chown -R $HOST_UID:$HOST_GID /out 2>/dev/null || true" EXIT
         export DEBIAN_FRONTEND=noninteractive
         # Bullseye'"'"'s security pool, past its LTS, has served indexes naming
         # files it no longer holds; archive.debian.org has them.

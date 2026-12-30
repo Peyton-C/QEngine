@@ -5,8 +5,9 @@
 # those values, and execs run_qemu.sh. The QEMU command line stays in exactly one
 # place, which is why run_qemu.sh takes everything that varies from the environment.
 #
-# Usage: run_instance.sh --name <name> [--display <mode>] [--list]
+# Usage: run_instance.sh --name <name> [--accel <name>] [--display <mode>] [--list]
 #   --name      instance under build/instances/ to boot
+#   --accel     rootstock, tcg, kvm or hvf for this run
 #   --display   override the display backend recorded in instance.env for this run
 #   --gl        render on the host GPU through virgl, promoting the display mode to
 #               its GL variant. Already the default where QEMU can serve it.
@@ -27,6 +28,12 @@ VIRGL_OVERRIDE=""
 while [ $# -gt 0 ]; do
     case "$1" in
         --name) NAME="$2"; shift 2 ;;
+        --accel)
+            case "${2:-}" in
+                rootstock|tcg|kvm|hvf) export ACCEL="$2" ;;
+                *) echo "ERROR: --accel takes rootstock, tcg, kvm or hvf." >&2; exit 1 ;;
+            esac
+            shift 2 ;;
         --display) DISPLAY_OVERRIDE="$2"; shift 2 ;;
         # --gl / --no-gl move within the display mode's pair (sdl <-> sdl-gl,
         # vnc <-> egl-vnc), so they compose with --display and with whatever the
@@ -105,9 +112,10 @@ echo "=== instance : $NAME (${DEVICE:-?}, from $(basename "${FIRMWARE_IMG:-unkno
 # so on its own line when it does.
 echo "=== display  : $DISPLAY_MODE${VIRGL_OVERRIDE:+ (virgl $VIRGL_OVERRIDE)}"
 echo "=== rootfs   : $ROOTFS_IMG (${ARCH:-arch unrecorded})"
-echo "=== kernel   : ${KERNEL_IMG:-<launcher default>}"
 echo "=== root UUID: ${ROOT_UUID:-<derived by the launcher>}"
-echo "=== ssh      : ssh -p ${SSH_PORT:-2225} root@localhost"
+if [ "${QEMU_NET:-on}" != off ]; then
+    echo "=== ssh      : ssh -p ${SSH_PORT:-2225} root@localhost"
+fi
 
 # 5900 + N
 _vnc_display="${VNC_DISPLAY:-1}"
@@ -124,7 +132,7 @@ esac
 if [ -n "$_vnc_port" ]; then
     echo "=== vnc      : localhost:$_vnc_port (display :$_vnc_display)"
 fi
-if [ -n "${ENGINE_VNC_PORT:-}" ]; then
+if [ "${QEMU_NET:-on}" != off ] && [ -n "${ENGINE_VNC_PORT:-}" ]; then
     echo "=== Engine VNC: localhost:$ENGINE_VNC_PORT (touch bridge; QEMU VNC is the console)"
 fi
 echo ""

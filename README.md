@@ -14,7 +14,7 @@ Point `--firmware` at an update image or desktop updater. QEngine detects the fa
 
 The launcher prints connection details; the serial-console root login has no password. Legacy Engine uses the separate `Engine VNC` address for its interface. Run `poweroff` in the guest when finished.
 
-See [Build](docs/BUILDING.md) for requirements, rebuilds and display options. On macOS, use the [virgl guide](docs/MACOS_VIRGL.md) for GPU rendering.
+See [Build](docs/BUILDING.md) for requirements, rebuilds and display options. On amd64 Linux, [set up Rootstock](docs/ROOTSTOCK.md) to accelerate arm64 guests. On macOS, use the [virgl guide](docs/MACOS_VIRGL.md) for GPU rendering.
 
 ## Engine OS support matrix
 Y means supported in the builds tried, N means unavailable, and ? means unverified or unresolved. Results do not cover every device and firmware combination. The [era guides](docs/engine/README.md) describe the runtime limits.

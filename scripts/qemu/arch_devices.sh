@@ -66,9 +66,38 @@ fi
 # other caller.
 SCREEN_W="${SCREEN_W:-1280}" SCREEN_H="${SCREEN_H:-800}"
 
+# Whether this QEMU can run a guest under KVM here.
+#
+# Asked of QEMU rather than inferred from uname, because which binary can use KVM
+# is a packaging decision and distributions differ. `-accel help` answers it
+# exactly: QEMU only compiles KVM into a target when the host can host it, so the
+# same qemu-system-aarch64 lists "kvm tcg" on an arm64 host and "tcg" alone on
+# x86_64 -- verified on both. That also means a distribution shipping a KVM-enabled
+# qemu-system-arm is picked up here without this needing to know about it.
+#
+# /dev/kvm is checked too: the binary advertising KVM says nothing about whether
+# this kernel exposes a usable device (containers and hosts with virtualization
+# disabled do not) or lets this user at it.
+_kvm_ok() {
+    [ "$(uname -s)" = Linux ] &&
+        "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm &&
+        [ -w /dev/kvm ] && [ -r /dev/kvm ]
+}
+
+# Said only where KVM was to be expected: TCG on amd64 is normal without Rootstock.
+_say_tcg() {
+    case "$(uname -s):$(uname -m)" in
+        Linux:aarch64|Linux:arm64)
+            echo "KVM is not available to this QEMU or this user, so the guest runs under TCG, many times slower." >&2 ;;
+    esac
+}
+
 case "$ARCH" in
     arm64)
-        MACHINE="virt,highmem=on"
+        case "${ACCEL:-}" in
+            rootstock,*) MACHINE="virt,gic-version=3" ;;
+            *)           MACHINE="virt,highmem=on" ;;
+        esac
         # The default when nothing else picks one. Deliberately not assigned to CPU
         # itself: the launchers' own host check sets CPU=host for KVM/HVF, and a
         # value here would win over it via ${CPU:-...} and silently disable it.
@@ -180,18 +209,6 @@ case "$ARCH" in
         # Apple Silicon stays on TCG deliberately: M-series cores dropped AArch32
         # entirely, so HVF cannot run a 32-bit guest there at all.
         #
-        # Asked of QEMU rather than inferred from uname, because which binary can
-        # use KVM is a packaging decision and distributions differ. `-accel help`
-        # answers it exactly: QEMU only compiles KVM into a target when the host
-        # can host it, so the same qemu-system-aarch64 lists "kvm tcg" on an arm64
-        # host and "tcg" alone on x86_64 -- verified on both. That also means a
-        # distribution shipping a KVM-enabled qemu-system-arm is picked up here
-        # without this needing to know about it.
-        #
-        # /dev/kvm is checked too: the binary advertising KVM says nothing about
-        # whether this kernel exposes a usable device (containers and hosts with
-        # virtualization disabled do not).
-        #
         # The CPU model comes from the target the binary runs, which its name
         # states outright. A 64-bit target needs AArch64 explicitly switched off to
         # give a 32-bit vCPU; a 32-bit target is already 32-bit and has no such
@@ -199,23 +216,22 @@ case "$ARCH" in
         #
         # Set here rather than in each launcher's host check, which uses
         # ${ACCEL:-...} defaults and so leaves these in place. Both stay overridable
-        # from the environment.
-        _kvm_ok=0
-        if [ "$(uname -s)" = Linux ] &&
-           "$QEMU_BIN" -accel help 2>/dev/null | grep -qw kvm &&
-           [ -w /dev/kvm ] && [ -r /dev/kvm ]; then
-            _kvm_ok=1
-        fi
-        if [ "$_kvm_ok" = 1 ]; then
+        # from the environment. The accelerator is settled first, since TCG
+        # refuses `host` and ACCEL=tcg is what gets a guest going on a core
+        # without AArch32.
+        if _kvm_ok; then
             ACCEL="${ACCEL:-kvm}"
-            case "${QEMU_BIN##*/}" in
-                *aarch64*) CPU="${CPU:-host,aarch64=off}" ;;
-                *)         CPU="${CPU:-host}" ;;
+            case "$ACCEL:${QEMU_BIN##*/}" in
+                kvm:*aarch64*|kvm,*:*aarch64*|hvf:*aarch64*|hvf,*:*aarch64*)
+                    CPU="${CPU:-host,aarch64=off}" ;;
+                kvm:*|kvm,*|hvf:*|hvf,*)
+                    CPU="${CPU:-host}" ;;
             esac
         else
+            [ -n "${ACCEL:-}" ] || _say_tcg
             ACCEL="${ACCEL:-tcg}"
-            CPU="${CPU:-cortex-a15}"
         fi
+        CPU="${CPU:-$ARCH_CPU_DEFAULT}"
         # One case this cannot see: an arm64 core that implements no AArch32 at all
         # still advertises KVM, and a 32-bit guest on it fails at startup instead of
         # being caught here. Graviton, Ampere Altra and Apple Silicon are all like
@@ -238,8 +254,8 @@ esac
 # Left at 1 by default rather than raised for everyone: each scanout is another
 # QemuConsole, and how a display backend surfaces the extra ones varies (cocoa
 # has no multi-head window management to speak of), so a device that only ever
-# had one screen should not grow two dormant ones. Set GPU_MAX_OUTPUTS=3 in an
-# instance.env to opt that instance in.
+# had one screen should not grow two dormant ones. new_instance.sh records
+# GPU_MAX_OUTPUTS=3 for JP22 from the product registry.
 
 # Referenced by the per-head tablets' display= property below.
 GPU_ID="qengine-gpu"
@@ -273,6 +289,22 @@ if [ "$GPU_MAX_OUTPUTS" -gt 1 ]; then
         _tablets="$_tablets -device usb-tablet,display=$GPU_ID,head=$_head"
         _head=$((_head + 1))
     done
+
+    # The Rootstock fork enables only head zero under VNC if max_outputs
+    # alone is given. JP22 5.3.0 then aborts as its second window opens.
+    # Its QEMU 11.2 accepts a mode per output, which 11.1 rejects.
+    case "${ACCEL:-}" in
+        rootstock,*)
+            _outputs=""
+            for ((_i=1; _i<=GPU_MAX_OUTPUTS; _i++)); do
+                printf -v _mode '{"name":"Virtual%d","xres":%d,"yres":%d}' "$_i" "$SCREEN_W" "$SCREEN_H"
+                _outputs="${_outputs}${_outputs:+,}$_mode"
+            done
+            printf -v GPU_DEV '{"driver":"virtio-gpu-pci","id":"%s","edid":false,"max_outputs":%d,"outputs":[%s]}' \
+                "$GPU_ID" "$GPU_MAX_OUTPUTS" "$_outputs"
+            GPU_GL_DEV="${GPU_DEV/virtio-gpu-pci/virtio-gpu-gl-pci}"
+            ;;
+    esac
 
     # Replace the single default tablet rather than adding to it, so head 0 does
     # not end up with two. Checked rather than assumed: a silent no-op here would

@@ -2,7 +2,7 @@
 # get_kernel.sh — builds a distribution kernel and initrd for booting this
 # project's targets under QEMU, with the modules it actually needs bundled in.
 #
-# Usage: get_kernel.sh --arch <arm64|armhf> [--distro <ubuntu|debian>]
+# Usage: get_kernel.sh --arch <arm64|armhf> [--distro <ubuntu|debian|debian-16k>]
 #   arm64 boots the RK3588 targets (RANE SYSTEM ONE / RMZ2), armhf the RK3288 ones
 #   (Akai MPC, and the armv7 Engine OS devices).
 #   Writes vmlinuz-generic-<arch> and initrd-generic-<arch> to the repo's build/,
@@ -10,7 +10,11 @@
 #   Requires Docker.
 #
 #   --distro picks whose kernel: ubuntu (26.04, the default) or debian (trixie).
-#   Both write the same two files, since instances reference those shared paths;
+#   debian-16k selects Debian's arm64 kernel for Rootstock. The ordinary
+#   4 KiB kernel requests 48 bits of virtual address space, one too many for
+#   the monitor. Keep its replacement separate so TCG can still boot the same
+#   instance without rebuilding anything.
+#   Ubuntu and plain Debian share paths across instances, so
 #   whichever ran last is the kernel every instance of that architecture boots.
 #
 # Why Ubuntu is the default. Debian's armhf kernel (linux-image-armmp) builds no
@@ -99,16 +103,26 @@ case "$DISTRO" in
         KERNEL_PKG="linux-image-generic"
         EXPECTED_ABSENT=""
         ;;
+    debian-16k)
+        [ "$ARCH" = arm64 ] || { echo "ERROR: debian-16k requires arm64." >&2; exit 1; }
+        IMAGE="debian:trixie"
+        KERNEL_PKG="linux-image-arm64-16k"
+        EXTRA_MODULES=(virtio_mmio virtio_blk virtio_net overlay)
+        ;;
     debian)
         IMAGE="debian:trixie"
         ;;
     *)
-        echo "ERROR: --distro must be 'ubuntu' or 'debian' (got '$DISTRO')." >&2
+        echo "ERROR: --distro must be ubuntu, debian or debian-16k (got '$DISTRO')." >&2
         exit 1 ;;
 esac
 
 VMLINUZ="vmlinuz-generic-$ARCH"
 INITRD="initrd-generic-$ARCH"
+if [ "$DISTRO" = debian-16k ]; then
+    VMLINUZ=vmlinuz-rootstock-arm64
+    INITRD=initrd-rootstock-arm64
+fi
 
 echo Getting Kernel...
 
@@ -176,7 +190,7 @@ case "\$(uname -m)" in $EXPECTED_UNAME) ;; *)
 esac
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq initramfs-tools $KERNEL_PKG >/dev/null 2>&1
+apt-get install -y -qq initramfs-tools $KERNEL_PKG >/dev/null
 
 KVER=\$(ls /lib/modules/)
 echo "Kernel version: \$KVER"
@@ -187,7 +201,7 @@ echo "Kernel version: \$KVER"
 # 10 ms. MPC will not run on any other period size, and snd-dummy's hrtimer
 # mode is the one card here that keeps that time.
 echo "--- building snd-dummy ---"
-apt-get install -y -qq gcc make curl linux-headers-"\$KVER" >/dev/null 2>&1
+apt-get install -y -qq gcc make curl linux-headers-"\$KVER" >/dev/null
 mkdir -p /tmp/snd-dummy
 # Debian's version is the stable release plus its own suffix, 6.12.116+deb13-armmp,
 # and names a tag outright. Ubuntu's, 7.0.0-43-generic, counts its own uploads in
@@ -353,7 +367,7 @@ if [ -n "\$MISSING" ]; then
     echo "WARNING: these modules didn't make it into the built initrd:\$MISSING" >&2
 fi
 
-cp /tmp/$INITRD /out/$INITRD
+cp /tmp/$INITRD /out/.$INITRD.part
 cp /boot/vmlinuz-"\$KVER" /tmp/$VMLINUZ
 
 # QEMU's -kernel wants a plain arm64 Image, which carries "ARMd" at offset 56.
@@ -397,23 +411,30 @@ if data[56:60] != b"ARMd":
 open(path, "wb").write(data)
 PYEOF_INNER
 fi
-cp /tmp/$VMLINUZ /out/$VMLINUZ
-chmod 644 /out/$VMLINUZ /out/$INITRD
+cp /tmp/$VMLINUZ /out/.$VMLINUZ.part
+chmod 644 /out/.$VMLINUZ.part /out/.$INITRD.part
 
 # Which kernel these two files are. Both distributions write the same names, and
 # what a guest can be given depends on which it is: KERNEL_HDA says whether this
 # kernel can drive QEMU's ich9-intel-hda.
 if find /tmp/verify -name 'snd-hda-intel.ko*' | grep -q .; then HDA=1; else HDA=0; fi
-cat > /out/$VMLINUZ.info <<EOF
+cat > /out/.$VMLINUZ.info.part <<EOF
 KERNEL_DISTRO=$DISTRO
 KERNEL_IMAGE=$IMAGE
 KERNEL_VERSION=\$KVER
 KERNEL_HDA=\$HDA
 EOF
-if [ ! -s /out/$INITRD ] || [ ! -s /out/$VMLINUZ ]; then
+if [ ! -s /out/.$INITRD.part ] || [ ! -s /out/.$VMLINUZ.part ]; then
     echo "ERROR: output file(s) missing or empty" >&2
     exit 1
 fi
+# The old kernel goes first and the new one comes last, so a build stopped
+# between the renames leaves no kernel, which the next build rebuilds, rather
+# than an old kernel beside a new initrd.
+rm -f /out/$VMLINUZ
+mv -f /out/.$VMLINUZ.info.part /out/$VMLINUZ.info
+mv -f /out/.$INITRD.part /out/$INITRD
+mv -f /out/.$VMLINUZ.part /out/$VMLINUZ
 echo "--- done: kernel \$KVER ---"
 DOCKER_SCRIPT
 

@@ -4,7 +4,7 @@ QEngine blocks configured inMusic crash-reporting and analytics hosts in every r
 ## Hosts
 [block_telemetry.sh](../scripts/build_scripts/rootfs_steps/block_telemetry.sh) owns the hostname list. Add new endpoints there, one hostname per line, with a comment describing their purpose. Keep the list out of other scripts and documentation.
 
-The shared `block_telemetry` step writes each host as `127.0.0.1 HOST` in the rootfs's `/etc/hosts`. It skips entries already present, so builders can apply it again without duplicating those lines.
+The shared `block_telemetry` step writes each host as `127.0.0.1 HOST` in the rootfs's `/etc/hosts`. It skips entries already present, so builders can apply it again without duplicating those lines. The build fails if a second entry points a blocked name elsewhere or the resolver can continue to DNS after a match.
 
 Hosts entries cannot express wildcards, URL paths or ports. List each resolved subdomain separately. This mechanism does not block connections made directly to an external IP address.
 

@@ -19,6 +19,9 @@ QEngine detects the image's generation and architecture. Use `--product-code` to
 
 The [device table](../../README.md#mpc) lists booted versions and Gen 1 codes.
 
+## Mods
+QEngine keeps its shims loaded alongside mods that set `LD_PRELOAD` in a systemd drop-in. A launcher that replaces `LD_PRELOAD` after systemd starts it can still drop the shims.
+
 ## MPC 2.x
 MPC 2.x is Gen 1 on Buildroot, with glibc 2.28 to 2.32, and starts MPC from `inmusic-mpc.service` rather than `acvs.service`. QEngine links the shims against the image's own libraries and attaches them to that unit, so the same build command works. 2.7.0, 2.9.1 and 2.11.7 boot as `ACV5` with touch, the panel and output; other codes are untried on 2.x.
 

@@ -2,13 +2,11 @@
 # alone. The monitor checks the CPU, KVM access, clock and ABI together. A CPU
 # feature list alone misses hosts on which Rootstock cannot safely run.
 rootstock_probe() {
-    local file dir="$BUILD_DIR/rootstock" bin monitor store kernel initrd
+    local dir="$BUILD_DIR/rootstock" bin monitor store kernel initrd
     monitor="${ROOTSTOCK_MONITOR:-$dir/rootstock.bin}"
     kernel="$BUILD_DIR/vmlinuz-rootstock-arm64"
     initrd="$BUILD_DIR/initrd-rootstock-arm64"
-    for file in "$monitor" "$kernel" "$initrd"; do
-        [[ -f "$file" && -r "$file" && -s "$file" ]] || { echo "missing or unreadable $file"; return 1; }
-    done
+    [[ -f "$monitor" && -r "$monitor" && -s "$monitor" ]] || { echo "missing or unreadable $monitor"; return 1; }
     bin="${QEMU_BIN:-$dir/qemu-system-aarch64}"
     if [[ -z ${QEMU_BIN:-} && ! -x $bin ]]; then bin=qemu-system-aarch64; fi
     if [[ ${QEMU_NET:-on} != off ]] && ! "$bin" -machine virt -netdev help 2>&1 | grep -x user >/dev/null; then
@@ -21,11 +19,16 @@ rootstock_probe() {
     # instances can run concurrently, including direct run_qemu.sh launches.
     store="${ROOTSTOCK_STORE:-$(dirname "$ROOTFS_IMG")/rootstock.store}"
     QEMU_BIN="$bin"
-    # Read by run_qemu.sh after sourcing this file.
-    # shellcheck disable=SC2034
-    KERNEL_IMG="$kernel"
-    # shellcheck disable=SC2034
-    INITRD_IMG="$initrd"
+    # Since beta 6 the monitor also runs the generic kernels, whose 48 bits of
+    # address it refused before. Debian's 16 KiB kernel is still faster, so it
+    # is used wherever it was built. See docs/ROOTSTOCK.md.
+    if [[ -s "$kernel" && -s "$initrd" ]]; then
+        # Read by run_qemu.sh after sourcing this file.
+        # shellcheck disable=SC2034
+        KERNEL_IMG="$kernel"
+        # shellcheck disable=SC2034
+        INITRD_IMG="$initrd"
+    fi
     ACCEL="rootstock,monitor=${monitor//,/,,},store=${store//,/,,}"
     SMP="${SMP:-4}"
     MEM="${MEM:-3072}"

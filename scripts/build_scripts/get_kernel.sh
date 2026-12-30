@@ -11,9 +11,11 @@
 #
 #   --distro picks whose kernel: ubuntu (26.04, the default) or debian (trixie).
 #   debian-16k selects Debian's arm64 kernel for Rootstock. The ordinary
-#   4 KiB kernel requests 48 bits of virtual address space, one too many for
-#   the monitor. Keep its replacement separate so TCG can still boot the same
-#   instance without rebuilding anything.
+#   4 KiB kernels use 48 bits of virtual address space, which the monitor
+#   runs only since beta 6 and more slowly. JP24 5.4.0 reached its login in
+#   6.4 s on this one every time, against 8 to 28 s on Ubuntu's. Keep it
+#   separate so TCG can still boot the same instance without rebuilding
+#   anything.
 #   Ubuntu and plain Debian share paths across instances, so
 #   whichever ran last is the kernel every instance of that architecture boots.
 #

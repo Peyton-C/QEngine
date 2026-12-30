@@ -107,17 +107,17 @@ Raw images are sparse. Use `du -h build/instances/*/rootfs.img` to see allocated
 
 | Architecture | Shared files in `build/` | QEMU machine |
 | --- | --- | --- |
-| arm64 with [Rootstock](ROOTSTOCK.md) | `vmlinuz-rootstock-arm64`, `initrd-rootstock-arm64` | `virt,gic-version=3` |
+| arm64 with [Rootstock](ROOTSTOCK.md) | `vmlinuz-rootstock-arm64`, `initrd-rootstock-arm64` if built, otherwise the arm64 pair | `virt,gic-version=3` |
 | arm64 | `vmlinuz-generic-arm64`, `initrd-generic-arm64` | `virt,highmem=on` |
 | armhf | `vmlinuz-generic-armhf`, `initrd-generic-armhf` | `virt,highmem=off` |
 
-QEngine builds missing generic kernel files on demand. Build the Rootstock pair separately. To refresh one architecture's pair, run `scripts/build_scripts/get_kernel.sh --arch arm64` or `--arch armhf`. Existing instances reference those shared paths.
+QEngine builds missing generic kernel files on demand. The Rootstock pair is optional and built separately. To refresh one architecture's pair, run `scripts/build_scripts/get_kernel.sh --arch arm64` or `--arch armhf`. Existing instances reference those shared paths.
 
 | `--distro` | Kernel | Use |
 | --- | --- | --- |
 | `ubuntu` | Ubuntu 26.04, 7.0 | The default. Has the HDA sound driver on both architectures |
 | `debian` | Debian 13, 6.12 | The earlier kernel. Its armv7 build has no HDA driver |
-| `debian-16k` | Debian 13, 6.12 | Separate arm64 kernel and initrd for Rootstock |
+| `debian-16k` | Debian 13, 6.12 | Separate arm64 kernel and initrd, faster under Rootstock |
 
 Ubuntu and plain Debian write the same files, so the last one built is the kernel every instance of that architecture boots. `vmlinuz-generic-<arch>.info` beside the kernel records which it is. Ubuntu's kernel was booted with Modern and Classic Engine and with MPC; Legacy Engine, HeadRush and the Alesis drum module were not tried on it, so build Debian's if one of those fails to start.
 

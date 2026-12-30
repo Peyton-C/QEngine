@@ -65,7 +65,7 @@ Engine itself is never patched. Everything QEngine changes is done around it: sh
 
 Telemetry stays blocked. Every rootfs a builder writes goes through `block_telemetry`, so nothing a guest does reaches inMusic's Sentry or analytics. A new host goes in the list in `rootfs_steps/block_telemetry.sh`, which is the only list.
 
-An instance owns everything that differs between devices, so two can be built and booted side by side. Kernels are the one thing shared, one per architecture. A build option that should survive `--force` is recorded in `instance.env`, as `--product-code` and `--montero` are. Device families are rows in the registry in `new_instance.sh`, so a new family or architecture is a new row, not a new script.
+An instance owns everything that differs between devices, so two can be built and booted side by side. Kernels are the one thing shared, one per architecture and kernel flavour. A build option that should survive `--force` is recorded in `instance.env`, as `--product-code` and `--montero` are. Device families are rows in the registry in `scripts/build_scripts/registry/families.txt`, so a new family or architecture is a new row, not a new script.
 
 A rootfs step is sourced, never run on its own, and must be safe to run twice over the same image. Shims are built by the builders for the target architecture inside Docker. A shim that differs by SoC keeps one source and picks with `-DSOC_RK3588`, `-DSOC_RK3566` or `-DSOC_RK3288`, as `dtshim` does, rather than being copied. A new shim gets its line in `shims/README.md`.
 

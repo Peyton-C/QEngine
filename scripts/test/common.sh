@@ -25,9 +25,14 @@ instance_var() {
     grep "^$2=" "$ROOT/build/instances/$1/instance.env" | cut -d= -f2-
 }
 
-# vnc HOST::PORT args... : vncdo, with --nocursor because Qt's VNC server
-# crashes Legacy Engine when a client that took the rich cursor disconnects.
+# vnc HOST::PORT args... : vncdo, asking for 32-bit pixels. Qt's VNC server in
+# Legacy Engine (Qt 5.9 and 5.12, Prime 4 1.3.3 and 1.4.1) segfaults when a
+# client keeps the pixel format it announces: every time on the first capture
+# after a cold boot, whatever the cursor settings. It also segfaults when a
+# client that never took the cursor disconnects; vncdo takes it unless told
+# --cursor server, and --nocursor only keeps it out of captures. Decoding the
+# announced format is also what swapped red and blue.
 vnc() {
     local srv=$1; shift
-    uv run -q --with vncdotool vncdo --nocursor -s "$srv" "$@"
+    uv run -q --with vncdotool vncdo --nocursor --pixel-format bgrx8888 -s "$srv" "$@"
 }

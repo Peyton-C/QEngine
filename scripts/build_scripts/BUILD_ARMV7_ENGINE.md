@@ -22,7 +22,7 @@ QEngine recognises `/usr/JP07/JP07`, or a product-named application under `/usr/
 
 SC5000 1.0.x keeps its native Qt 5.5.1 runtime. QEngine builds a matching raster scenegraph plugin and adds `qt55vnc` to serve its offscreen display. OpenGL textures receive transparent raster placeholders, so shader-drawn waveforms and effects are unavailable. The first build downloads the pinned Qt sources; later builds reuse the matching artifacts.
 
-Connect your VNC viewer to the `Engine VNC` address printed by `run_instance.sh`. The separate QEMU VNC address shows the guest console. A Qt 5.5 startup dialog can appear blank until a tap redraws it. Use a viewer that negotiates RichCursor; Qt 5.9 can crash when a client without cursor support disconnects.
+Connect your VNC viewer to the `Engine VNC` address printed by `run_instance.sh`. The separate QEMU VNC address shows the guest console. A Qt 5.5 startup dialog can appear blank until a tap redraws it. On Qt 5.9 and 5.12, use a viewer that asks for 32-bit colour and the cursor: Qt's VNC server crashes Engine when a viewer keeps its announced pixel format or leaves without having taken the cursor. With vncdo, pass `--pixel-format bgrx8888`.
 
 | Firmware | Product code | Application | Display and input |
 | --- | --- | --- | --- |

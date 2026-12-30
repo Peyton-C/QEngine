@@ -13,7 +13,8 @@ length then padded to 4:
   header   "AZ01", u32 version (1), u32 header length, string build tag,
            u32 count + strings compatible, u32 count + u32s device IDs,
            string description
-  records  from the header length, each starting on an 8-byte boundary:
+  records  after the header, each starting on an 8-byte boundary, which the
+           header's length is not always on (Force 3.5.0.54 and 3.10.0):
            "PART", u32 record header length, u64 data size, string name,
            string compression, u32 count + (string algo, blob digest),
            then the data
@@ -111,7 +112,7 @@ def read_records(image, image_size):
         raise ValueError(f"AZ01 header ends at 0x{image.tell():x}, not 0x{header_len:x}")
 
     records = []
-    pos = header_len
+    pos = (header_len + 7) & ~7
     while True:
         if pos + 16 > image_size:
             raise ValueError("AZ01 image ends without an EOF record")

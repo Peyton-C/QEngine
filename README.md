@@ -54,45 +54,45 @@ Code selects the product identity with `--product-code`. Version cells list firm
 
 |                         | Code  | SoC    | Signed | Arch  | 1.x         | 2.x   | 3.x   | 4.x           | 5.x         |
 |-------------------------|-------|--------|--------|-------|-------------|-------|-------|---------------|-------------|
-| Denon DJ Prime 2        | JC16  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | ?             | 5.3.0 |
-| Denon DJ Prime 4        | JC11  | RK3288 | N      | armv7 | 1.3.2-1.6.2 | 2.0.0, 2.4.0 | 3.4.0 | 4.0.0-4.3.0   | 5.3.0       |
-| Denon DJ Prime 4+       | JC11S | RK3288 | Y      | armv7 | –           | –     | ?     | ?             | 5.0.4-5.3.0 |
-| Denon DJ Prime 4 G2     | JP24  | RK3588 | Y      | arm64 | –           | –     | –     | –             | 5.1.0-5.3.0 |
-| Denon DJ Prime GO       | JP11  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | 4.3.0         | 5.0.4-5.3.0 |
-| Denon DJ Prime GO+      | JP11S | RK3288 | Y      | armv7 | –           | –     | –     | 4.3.4         | 5.3.0       |
-| Denon DJ SC5000 Prime   | JP07  | RK3288 | N      | armv7 | 1.0.1-1.6.2 | 2.0.0 | ?     | ?             | 5.0.4-5.3.0 |
-| Denon DJ SC5000M Prime  | JP08  | RK3288 | N      | armv7 | 1.3.1-1.6.2 | 2.0.0 | ?     | ?             | 5.3.0       |
-| Denon DJ SC6000 Prime   | JP13  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | ?             | 5.0.4-5.3.0 |
-| Denon DJ SC6000M Prime  | JP14  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | ?             | 5.3.0       |
-| Denon DJ SC Live 2      | JP20  | RK3288 | Y      | armv7 | –           | 2.3.3 | 3.0.1 | ?             | 5.3.0 |
-| Denon DJ SC Live 4      | JP21  | RK3288 | Y      | armv7 | –           | ?     | 3.0.1 | 4.3.4         | 5.3.0 |
-| Numark Mixstream Pro    | NH08  | RK3288 | N      | armv7 | –           | 2.0.1-2.3.2 | 3.0.0 | ?             | 5.3.0 |
-| Numark Mixstream Pro+   | NH08S | RK3288 | Y      | armv7 | –           | 2.4.0 | 3.0.1 | ?             | 5.3.0 |
-| Numark Mixstream Pro GO | NH10  | RK3288 | Y      | armv7 | –           | –     | 3.0.0-3.1.0 | ?       | 5.3.0 |
-| RANE SYSTEM ONE         | RMZ2  | RK3588 | Y      | arm64 | –           | –     | –     | 4.5.0-4.6.0   | 5.0.4-5.3.0 |
+| Denon DJ Prime 2        | JC16  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | ?             | 5.3.0, 5.4.0 |
+| Denon DJ Prime 4        | JC11  | RK3288 | N      | armv7 | 1.3.2-1.6.2 | 2.0.0, 2.4.0 | 3.4.0 | 4.0.0-4.3.0   | 5.3.0, 5.4.0 |
+| Denon DJ Prime 4+       | JC11S | RK3288 | Y      | armv7 | –           | –     | ?     | ?             | 5.0.4-5.4.0 |
+| Denon DJ Prime 4 G2     | JP24  | RK3588 | Y      | arm64 | –           | –     | –     | –             | 5.1.0-5.4.0 |
+| Denon DJ Prime GO       | JP11  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | 4.3.0         | 5.0.4-5.4.0 |
+| Denon DJ Prime GO+      | JP11S | RK3288 | Y      | armv7 | –           | –     | –     | 4.3.4         | 5.3.0, 5.4.0 |
+| Denon DJ SC5000 Prime   | JP07  | RK3288 | N      | armv7 | 1.0.1-1.6.2 | 2.0.0 | ?     | ?             | 5.0.4-5.4.0 |
+| Denon DJ SC5000M Prime  | JP08  | RK3288 | N      | armv7 | 1.3.1-1.6.2 | 2.0.0 | ?     | ?             | 5.3.0, 5.4.0 |
+| Denon DJ SC6000 Prime   | JP13  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | ?             | 5.0.4-5.4.0 |
+| Denon DJ SC6000M Prime  | JP14  | RK3288 | N      | armv7 | 1.5.1-1.6.2 | 2.0.0 | ?     | ?             | 5.3.0, 5.4.0 |
+| Denon DJ SC Live 2      | JP20  | RK3288 | Y      | armv7 | –           | 2.3.3 | 3.0.1 | ?             | 5.3.0, 5.4.0 |
+| Denon DJ SC Live 4      | JP21  | RK3288 | Y      | armv7 | –           | ?     | 3.0.1 | 4.3.4         | 5.3.0, 5.4.0 |
+| Numark Mixstream Pro    | NH08  | RK3288 | N      | armv7 | –           | 2.0.1-2.3.2 | 3.0.0 | ?             | 5.3.0, 5.4.0 |
+| Numark Mixstream Pro+   | NH08S | RK3288 | Y      | armv7 | –           | 2.4.0 | 3.0.1 | ?             | 5.3.0, 5.4.0 |
+| Numark Mixstream Pro GO | NH10  | RK3288 | Y      | armv7 | –           | –     | 3.0.0-3.1.0 | ?       | 5.3.0, 5.4.0 |
+| RANE SYSTEM ONE         | RMZ2  | RK3588 | Y      | arm64 | –           | –     | –     | 4.5.0-4.6.0   | 5.0.4-5.4.0 |
 
-QEngine supplies a full battery on AC for Prime GO, Prime GO+ and Mixstream Pro GO. Their native identities boot on 5.3.0, Prime GO's also on 1.5.1 to 2.0.0, 4.3.0 and 5.0.4, Prime GO+'s on 4.3.4 and Mixstream Pro GO's on 3.0.0 to 3.1.0 and 5.1.0; other older releases remain unverified with the fake battery. Mixstream Pro, Pro+ and Pro GO on 2.4.0 to 3.0.1 boot but play corrupt audio, and segfault once audio starts unless `ALSASHIM_CAPTURE_PCM=null` is set; 3.1.0 and 5.3.0 play cleanly. Early Prime 4 builds have input limits. See [Identity](docs/engine/IDENTITY.md#battery-identities) and the [armv7 guide](scripts/build_scripts/BUILD_ARMV7_ENGINE.md#legacy-firmware) before choosing those targets.
+QEngine supplies a full battery on AC for Prime GO, Prime GO+ and Mixstream Pro GO. Their native identities boot on 5.3.0 and 5.4.0, Prime GO's also on 1.5.1 to 2.0.0, 4.3.0 and 5.0.4, Prime GO+'s on 4.3.4 and Mixstream Pro GO's on 3.0.0 to 3.1.0 and 5.1.0; other older releases remain unverified with the fake battery. Mixstream Pro, Pro+ and Pro GO on 2.4.0 to 3.0.1 boot but play corrupt audio, and segfault once audio starts unless `ALSASHIM_CAPTURE_PCM=null` is set; 3.1.0 and 5.3.0 play cleanly. Early Prime 4 builds have input limits. See [Identity](docs/engine/IDENTITY.md#battery-identities) and the [armv7 guide](scripts/build_scripts/BUILD_ARMV7_ENGINE.md#legacy-firmware) before choosing those targets.
 
 ## MPC
 Gen 1 and Gen 2 firmware use the same build command, with architecture detected from the image. The table lists booted versions, not full hardware support; MPC 2.x has been booted as `ACV5` only.
 
 |                    | Code  | SoC    | Signed | Arch  | 2.x | 3.x          |
 |--------------------|-------|--------|-----------|-------|-----|--------------|
-| MPC X              | ACV5  | RK3288 | 3.x only  | armv7 | 2.7.0, 2.9.1, 2.11.7 | 3.9.1-3.10.0 |
-| MPC X SE           | ACV5S | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC XL             | ACVC  | RK3588 | Y         | arm64 | –   | 3.10.0       |
-| MPC Live           | ACV8  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC Live Mk 2      | ACVB  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC Live III       | ACVG  | RK3588 | Y         | arm64 | –   | 3.10.0       |
-| MPC One            | ACVA  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC One+           | ACVA2 | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC One (Gen 2)    | ACVA3 | RK3588 | Y         | arm64 | –   | 3.10.0       |
-| MPC Key 61         | ACVM  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC Key 61 (Gen 2) | ACVM2 | RK3588 | Y         | arm64 | –   | 3.10.0       |
-| MPC Key 37         | ACVR  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.10.0 |
-| MPC Key 37 (Gen 2) | ACVR2 | RK3588 | Y         | arm64 | –   | 3.10.0       |
-| Force              | ADA2  | RK3288 | ?         | armv7 | –   | 3.10.0       |
-| Force (Gen 2)      | ADA2S | RK3588 | Y         | arm64 | –   | 3.10.0       |
+| MPC X              | ACV5  | RK3288 | 3.x only  | armv7 | 2.7.0, 2.9.1, 2.11.7 | 3.9.1-3.11.0 |
+| MPC X SE           | ACV5S | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.11.0 |
+| MPC XL             | ACVC  | RK3588 | Y         | arm64 | –   | 3.10.0, 3.11.0 |
+| MPC Live           | ACV8  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.11.0 |
+| MPC Live Mk 2      | ACVB  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.11.0 |
+| MPC Live III       | ACVG  | RK3588 | Y         | arm64 | –   | 3.10.0, 3.11.0 |
+| MPC One            | ACVA  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.11.0 |
+| MPC One+           | ACVA2 | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.11.0 |
+| MPC One (Gen 2)    | ACVA3 | RK3588 | Y         | arm64 | –   | 3.10.0, 3.11.0 |
+| MPC Key 61         | ACVM  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.11.0 |
+| MPC Key 61 (Gen 2) | ACVM2 | RK3588 | Y         | arm64 | –   | 3.10.0, 3.11.0 |
+| MPC Key 37         | ACVR  | RK3288 | 3.x only  | armv7 | ?   | 3.9.1-3.11.0 |
+| MPC Key 37 (Gen 2) | ACVR2 | RK3588 | Y         | arm64 | –   | 3.10.0, 3.11.0 |
+| Force              | ADA2  | RK3288 | ?         | armv7 | –   | 3.10.0, 3.11.0 |
+| Force (Gen 2)      | ADA2S | RK3588 | Y         | arm64 | –   | 3.10.0, 3.11.0 |
 
 QEngine supplies a virtual panel and host audio with silent inputs. Audio was heard on arm64 `ACVA3`, 3.10.0; Gen 1 output was recorded but not listened to. Keybeds and some factory instrument content are absent. See the [MPC guide](scripts/build_scripts/BUILD_MPC.md) for controls, audio and storage limits.
 
@@ -101,7 +101,7 @@ QEngine supplies a virtual panel and host audio with silent inputs. Audio was he
 
 | Device | Code | Architecture | Firmware booted | Limits |
 | --- | --- | --- | --- | --- |
-| Akai MPC Sample | `AC50` | arm64, RK3566 | 1.3.0 | Host audio and virtual panel; factory library absent |
+| Akai MPC Sample | `AC50` | arm64, RK3566 | 1.3.0, 1.4.0 | Host audio and virtual panel; factory library absent |
 | Alesis Prime Drum Module | `LDMD` | armv7, RK3288 | 1.5.2.3 | Kit screen and touch; no audio device or full sample library |
 | Alesis Core Drum Module | `LDMF` | armv7, RK3288 | 1.5.2.3 | Kit screen and touch; no audio device or factory samples |
 | HeadRush Prime | `HG06` | armv7, RK3288 | 4.1.1, 5.0.0, 5.0.1, 5.1.0, 5.2.0 | Touch; silent audio |

@@ -21,7 +21,7 @@ QEngine detects the `mpc-sample` family and uses `build_mpc_rootfs.sh`. Each ins
 | Content | Bundled temporary project loads; separate factory content partition absent |
 | TEE | No extra shim needed to start the interface |
 
-Audio and panel tests cover 1.3.0.
+QEngine also played pads on 1.4.0. The full panel checks cover 1.3.0.
 
 ## Controls
 Write commands to the panel FIFO in the guest:

@@ -103,7 +103,7 @@ QEngine supplies a virtual panel and host audio with silent inputs. Audio was he
 
 | Device | Code | Architecture | Firmware booted | Limits |
 | --- | --- | --- | --- | --- |
-| Akai MPC Sample | `AC50` | arm64, RK3566 | 1.3.0, 1.4.0 | Host audio and virtual panel; factory library absent |
+| Akai MPC Sample | `AC50` | arm64, RK3566 | 1.3.0-1.4.0 | Host audio and virtual panel; factory library absent |
 | Alesis Prime Drum Module | `LDMD` | armv7, RK3288 | 1.5.2.3 | Kit screen and touch; no audio device or full sample library |
 | Alesis Core Drum Module | `LDMF` | armv7, RK3288 | 1.5.2.3 | Kit screen and touch; no audio device or factory samples |
 | HeadRush Prime | `HG06` | armv7, RK3288 | 4.1.1, 5.0.0, 5.0.1, 5.1.0, 5.2.0 | Touch; silent audio |

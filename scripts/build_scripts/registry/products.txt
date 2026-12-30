@@ -11,22 +11,22 @@
 # device tables, or - for none recorded.
 #
 # Lines starting with # and blank lines are ignored.
-JC16|engine|armhf|RK3288|N|1|Denon DJ Prime 2|PRIME2|1.5.1-1.6.2,2.0.0,5.3.0,5.4.0
-JC11|engine|armhf|RK3288|N|1|Denon DJ Prime 4|PRIME4|1.3.2-1.6.2,2.0.0,2.4.0,3.4.0,4.0.0-4.3.0,5.3.0,5.4.0
-JC11S|engine|armhf|RK3288|Y|1|Denon DJ Prime 4+|PRIME4PLUS|5.0.4-5.4.0
+JC16|engine|armhf|RK3288|N|1|Denon DJ Prime 2|PRIME2|1.5.1-1.6.2,2.0.0,4.3.0-4.3.4,5.0.0-5.4.0
+JC11|engine|armhf|RK3288|N|1|Denon DJ Prime 4|PRIME4|1.3.2-1.6.2,2.0.0,2.4.0,3.4.0,4.0.0-4.3.4,5.0.0-5.4.0
+JC11S|engine|armhf|RK3288|Y|1|Denon DJ Prime 4+|PRIME4PLUS|4.3.0-4.3.4,5.0.0-5.4.0
 JP24|engine|arm64|RK3588|Y|1|Denon DJ Prime 4 G2|PRIME4G2|5.1.0-5.4.0
-JP11|engine|armhf|RK3288|N|1|Denon DJ Prime GO|PRIMEGO|1.5.1-1.6.2,2.0.0,4.3.0,5.0.4-5.4.0
-JP11S|engine|armhf|RK3288|Y|1|Denon DJ Prime GO+|PRIMEGOPLUS|4.3.4,5.3.0,5.4.0
-JP07|engine|armhf|RK3288|N|1|Denon DJ SC5000 Prime|SC5000|1.0.1-1.6.2,2.0.0,5.0.4-5.4.0
-JP08|engine|armhf|RK3288|N|1|Denon DJ SC5000M Prime|SC5000M|1.3.1-1.6.2,2.0.0,5.3.0,5.4.0
-JP13|engine|armhf|RK3288|N|1|Denon DJ SC6000 Prime|SC6000|1.5.1-1.6.2,2.0.0,5.0.4-5.4.0
-JP14|engine|armhf|RK3288|N|1|Denon DJ SC6000M Prime|SC6000M|1.5.1-1.6.2,2.0.0,5.3.0,5.4.0
-JP20|engine|armhf|RK3288|Y|1|Denon DJ SC Live 2|SCLIVE2|2.3.3,3.0.1,5.3.0,5.4.0
-JP21|engine|armhf|RK3288|Y|1|Denon DJ SC Live 4|SCLIVE4|3.0.1,4.3.4,5.3.0,5.4.0
-NH08|engine|armhf|RK3288|N|1|Numark Mixstream Pro|MIXSTREAMPRO|2.0.1-2.3.2,3.0.0,5.3.0,5.4.0
-NH08S|engine|armhf|RK3288|Y|1|Numark Mixstream Pro+|MIXSTREAMPROPLUS|2.4.0,3.0.1,5.3.0,5.4.0
-NH10|engine|armhf|RK3288|Y|1|Numark Mixstream Pro GO|MIXSTREAMPROGO|3.0.0-3.1.0,5.3.0,5.4.0
-RMZ2|engine|arm64|RK3588|Y|1|RANE SYSTEM ONE|SYSTEMONE|4.5.0-4.6.0,5.0.4-5.4.0
+JP11|engine|armhf|RK3288|N|1|Denon DJ Prime GO|PRIMEGO|1.5.1-1.6.2,2.0.0,4.3.0-4.3.4,5.0.0-5.4.0
+JP11S|engine|armhf|RK3288|Y|1|Denon DJ Prime GO+|PRIMEGOPLUS|4.3.0-4.3.4,5.0.0-5.4.0
+JP07|engine|armhf|RK3288|N|1|Denon DJ SC5000 Prime|SC5000|1.0.1-1.6.2,2.0.0,4.3.0-4.3.4,5.0.0-5.4.0
+JP08|engine|armhf|RK3288|N|1|Denon DJ SC5000M Prime|SC5000M|1.3.1-1.6.2,2.0.0,4.3.0-4.3.4,5.0.0-5.4.0
+JP13|engine|armhf|RK3288|N|1|Denon DJ SC6000 Prime|SC6000|1.5.1-1.6.2,2.0.0,4.3.0-4.3.4,5.0.0-5.4.0
+JP14|engine|armhf|RK3288|N|1|Denon DJ SC6000M Prime|SC6000M|1.5.1-1.6.2,2.0.0,4.3.0-4.3.4,5.0.0-5.4.0
+JP20|engine|armhf|RK3288|Y|1|Denon DJ SC Live 2|SCLIVE2|2.3.3,3.0.1,4.3.0-4.3.4,5.0.0-5.4.0
+JP21|engine|armhf|RK3288|Y|1|Denon DJ SC Live 4|SCLIVE4|3.0.1,4.3.0-4.3.4,5.0.0-5.4.0
+NH08|engine|armhf|RK3288|N|1|Numark Mixstream Pro|MIXSTREAMPRO|2.0.1-2.3.2,3.0.0,4.3.0-4.3.4,5.0.0-5.4.0
+NH08S|engine|armhf|RK3288|Y|1|Numark Mixstream Pro+|MIXSTREAMPROPLUS|2.4.0,3.0.1,4.3.0-4.3.4,5.0.0-5.4.0
+NH10|engine|armhf|RK3288|Y|1|Numark Mixstream Pro GO|MIXSTREAMPROGO|3.0.0-3.1.0,4.3.0-4.3.4,5.0.0-5.4.0
+RMZ2|engine|arm64|RK3588|Y|1|RANE SYSTEM ONE|SYSTEMONE|4.5.0-4.6.0,5.0.0-5.4.0
 JP22|engine|arm64|RK3588|Y|3|JP22||5.3.0,5.4.0
 ACV5|mpc|armhf|RK3288|3.x only|1|MPC X|MPC-|2.7.0,2.9.1,2.11.7,3.9.1-3.11.0
 ACV5S|mpc|armhf|RK3288|3.x only|1|MPC X SE|MPC-|3.9.1-3.11.0

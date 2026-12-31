@@ -55,6 +55,7 @@ done
 fetch_libs() {
     local name=$1 img="$ROOT/build/instances/$1/rootfs.img" dest="$OUT/fake/guestlib/$1"
     local debugfs lib file
+    # shellcheck disable=SC2012
     debugfs="$(command -v debugfs || ls /usr/sbin/debugfs /sbin/debugfs \
         /opt/homebrew/opt/e2fsprogs/sbin/debugfs 2>/dev/null | head -n 1)"
     rm -rf "$dest"
@@ -87,6 +88,7 @@ run_one() (
     esac
 
     work=; unit=; stopped=0; surface_pid=; dummy_loaded=0
+    # shellcheck disable=SC2329
     cleanup() {
         [ -z "$surface_pid" ] || sudo kill "$surface_pid" 2>/dev/null || true
         [ "$stopped" = 0 ] || T "systemctl start $unit" || true
@@ -215,6 +217,9 @@ export FAKE_ALSA_CARD=$dummy"
     {
         echo "$exports"
         echo "export FAKE_EXPECT_SURFACE=$surface"
+        if [ "$guest_mode" = 1 ] && [ -n "$(instance_var "$name" MIDI_PORT || true)" ]; then
+            echo "export FAKE_EXPECT_BRIDGE=1"
+        fi
         echo "cd /"
         echo "exec /run/qengine-fake/Engine --app '$device' --soc '$soc' --code '$code'" \
              "--real '$real' --probes '$probes'"
@@ -261,6 +266,7 @@ there="$remote/build/test/fake"
 # on ARGS... : this script again, here or on the host.
 if [ -n "$host" ]; then
     tag=${host#*@}
+    # shellcheck disable=SC2029
     ssh "$host" "mkdir -p $there/bin $there/results $there/shims $there/guestlib"
     rsync -a --delete "$ROOT/scripts/" "$host:$remote/scripts/"
     rsync -a "$OUT/fake/bin/" "$host:$there/bin/"

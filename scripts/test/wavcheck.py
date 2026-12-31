@@ -3,31 +3,96 @@
 
   wavcheck.py file.wav [--tone] [--last SECONDS]
 
-Stdlib only. Splits the left channel into 10 ms windows, calls a window silent
+With --expect 440 1000 and --last, use NumPy to check a stereo mix.
+Without --expect, the standard library splits the left channel into 10 ms windows, calls a window silent
 when its peak is under 0.1% of full scale, and reports the gaps (silent runs
 with sound on both sides). With --tone it also estimates the frequency per
 second from zero crossings, which shows pitch error and drift. With --last it
 reads only the end of the file, so a capture can be checked while it grows.
 """
-import sys, wave, array, os
+import argparse
+import array
+import os
+import struct
+import sys
 
-path = sys.argv[1]; tone = "--tone" in sys.argv
-tail_s = float(sys.argv[sys.argv.index("--last") + 1]) if "--last" in sys.argv else None
+
+def check_tones(samples, rate, expected, seconds):
+    """Check complete stereo windows, including the first and last."""
+    import numpy as np
+
+    if samples.shape != (round(rate * seconds), 2) or seconds <= 0:
+        sys.exit("short capture or missing stereo channel")
+    # 50 ms is an integer number of cycles for both tones. Project onto
+    # sine and cosine so phase and the other deck do not affect level.
+    width = rate // 20
+    if rate % 20 or len(samples) % width:
+        sys.exit("use a whole number of 50 ms windows")
+    windows = samples.reshape(-1, width, 2)
+    t = np.arange(width) / rate
+    model = np.zeros_like(windows)
+    for hz in (440, 1000):
+        basis = np.exp(2j * np.pi * hz * t)
+        amps = (basis.conj() @ windows) * (2 / width)
+        level = np.abs(amps)
+        if hz not in expected:
+            if level.max() > 0.005:
+                sys.exit(f"unexpected {hz} Hz on solo deck")
+            continue
+        # Phase advance between adjacent windows gives the offset in Hz.
+        error = np.angle(amps[1:] * amps[:-1].conj()) / (2 * np.pi * 0.05)
+        print(f"{hz} Hz: minimum L/R amplitude {level.min(axis=0)}, "
+              f"max pitch error {np.abs(error).max(initial=0):.3f} Hz")
+        if level.min() < 0.01 or np.abs(error).max(initial=0) > 1:
+            sys.exit(f"missing or off-pitch {hz} Hz")
+        model += (basis[:, None] * amps[:, None, :]).real
+
+    # A phase step inside a window or a dropped block can leave the
+    # fundamental intact. Bound individual errors relative to local RMS.
+    rms = np.sqrt(np.mean(model**2, axis=1))
+    residual = np.abs(windows - model).max(axis=1) / rms
+    print(f"peak residual / RMS: {residual.max():.3f}")
+    if residual.max() > 0.3:
+        sys.exit("gap or discontinuity")
+
+
+parser = argparse.ArgumentParser()
+parser.add_argument("path")
+parser.add_argument("--tone", action="store_true")
+parser.add_argument("--last", type=float)
+parser.add_argument("--expect", nargs="+", type=int, choices=(440, 1000))
+args = parser.parse_args()
+path, tone, tail_s = args.path, args.tone, args.last
 size = os.path.getsize(path)
 # QEMU writes the header's sizes only on a clean exit, and Python's wave module
 # refuses the placeholder, so read the three fields by hand.
-import struct
 with open(path, "rb") as h:
     hdr = h.read(44)
-ch, rate = struct.unpack_from("<HI", hdr, 22)
-sw = struct.unpack_from("<H", hdr, 34)[0] // 8
-nframes = (size - 44) // (ch * sw)
-skip = max(0, nframes - int(tail_s * rate)) if tail_s else 0
-f = open(path, "rb"); f.seek(44 + skip * ch * sw); raw = f.read((nframes - skip) * ch * sw)
-code = {2: "h", 4: "i"}[sw]
-a = array.array(code); a.frombytes(raw)
-left = a[0::ch]
+    if (len(hdr) != 44 or hdr[:4] != b"RIFF" or hdr[8:16] != b"WAVEfmt " or
+            hdr[36:40] != b"data" or struct.unpack_from("<H", hdr, 20)[0] != 1):
+        sys.exit("expected a QEMU PCM WAV capture")
+    ch, rate = struct.unpack_from("<HI", hdr, 22)
+    sw = struct.unpack_from("<H", hdr, 34)[0] // 8
+    if not ch or not rate or sw not in (2, 4):
+        sys.exit("invalid WAV format")
+    nframes = (size - 44) // (ch * sw)
+    skip = max(0, nframes - int(tail_s * rate)) if tail_s else 0
+    h.seek(44 + skip * ch * sw)
+    raw = h.read((nframes - skip) * ch * sw)
+
 full = float(1 << (8 * sw - 1))
+if args.expect:
+    import numpy as np
+
+    if not tail_s or (ch, rate, sw) != (2, 44100, 2):
+        sys.exit("expected --last and QEMU stereo 44100 Hz 16-bit WAV")
+    print(f"{path}: last {tail_s:g}s, expected {args.expect} Hz on both channels")
+    check_tones(np.frombuffer(raw, dtype="<i2").reshape(-1, 2) / full, rate, args.expect, tail_s)
+    sys.exit(0)
+
+a = array.array({2: "h", 4: "i"}[sw])
+a.frombytes(raw)
+left = a[0::ch]
 win = rate // 100
 peaks = [max(abs(min(left[i:i + win])), max(left[i:i + win])) / full
          for i in range(0, len(left) - win, win)]

@@ -34,7 +34,7 @@ scripts/qemu/run_instance.sh --name rmz2-5.0.4 --no-gl
 
 The launcher reads `instance.env` and starts QEMU. It prints the serial-console setup, SSH forwarding and applicable VNC addresses. Log in as `root` without a password on the serial console. The forwarded SSH port reaches guest port 22 when the guest runs an SSH server.
 
-Different names can produce the same port allocation. If a port is occupied, change `SSH_PORT`, `VNC_DISPLAY` or `ENGINE_VNC_PORT` in that instance's configuration. QEMU VNC listens on TCP port `5900 + VNC_DISPLAY`.
+Different names can produce the same port allocation. If a port is occupied, change `SSH_PORT`, `VNC_DISPLAY`, `MIDI_PORT` or `ENGINE_VNC_PORT` in that instance's configuration. QEMU binds these ports to loopback. Use [SSH tunnels](../../docs/REMOTE_ACCESS.md) from another machine. QEMU VNC listens on TCP port `5900 + VNC_DISPLAY`.
 
 Legacy Engine serves its interface at the separate `Engine VNC` address. QEMU VNC shows its console. See the [legacy guide](../../docs/engine/LEGACY.md) for viewer requirements and input limits.
 
@@ -73,6 +73,7 @@ Edit `build/instances/<name>/instance.env` to keep launch settings between runs.
 | `DISPLAY_MODE` | Persistent display choice |
 | `SSH_PORT` | Host TCP port forwarded to guest port 22 |
 | `VNC_DISPLAY` | QEMU VNC display number |
+| `MIDI_PORT` | Host port for raw MIDI, recorded only when the image has the bridge and its services. Rebuild older JP24 images with `--force` to add it. |
 | `ENGINE_VNC_PORT` | Legacy Engine's host port forwarded to its VNC touch bridge |
 | `SMP` | CPU count; the launcher defaults to 4 for armv7 and 8 for arm64, and legacy instances record 4 |
 | `GPU_MAX_OUTPUTS` | Display count, set automatically to 3 for JP22 |
@@ -127,6 +128,6 @@ Every creation run rewrites `instance.env`, even when it reuses a completed root
 Back up writable disks before resetting guest state. With the guest stopped, removing its data or SD image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
 
 ## Stopping
-Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. Never run two guests against the same disks. The launcher takes an instance lock when `flock` is available; otherwise QEMU's image locking is the remaining guard.
+Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. Never run two guests against the same disks. The builder and launcher hold the same exclusive lock until they exit, including disposable runs. Install `flock` or Python 3.
 
 For feature support, use the [device tables](../../README.md). Target-specific instructions live in [arm64 Engine](BUILD_ARM64.md), [armv7 Engine](BUILD_ARMV7_ENGINE.md), [MPC](BUILD_MPC.md), [MPC Sample](BUILD_MPC_SAMPLE.md), [Alesis](BUILD_ALESIS.md) and [HeadRush](BUILD_HEADRUSH.md).

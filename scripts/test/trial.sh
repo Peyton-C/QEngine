@@ -18,8 +18,15 @@ name=$1; secs=$2; shift 2
 port=$(instance_var "$name" SSH_PORT); display=$(instance_var "$name" VNC_DISPLAY)
 remote="${QENGINE_REMOTE:-qengine}"
 if [ -n "$host" ]; then
+    # shellcheck disable=SC2029
     on() { ssh "$host" "cd $remote && $*"; }
-    srv="${host#*@}::$((5900 + display))"
+    # Refuse a busy local port instead of tapping an unrelated guest.
+    tunnel=$(mktemp -d /tmp/qengine-vnc.XXXXXXXX)
+    trap 'ssh -S "$tunnel/control" -O exit "$host" 2>/dev/null || true; rmdir "$tunnel"' EXIT
+    local_port=${QENGINE_TUNNEL_PORT:-15901}
+    ssh -fNM -S "$tunnel/control" -o ExitOnForwardFailure=yes \
+        -L "127.0.0.1:$local_port:127.0.0.1:$((5900 + display))" "$host"
+    srv="127.0.0.1::$local_port"
 else
     on() { (cd "$ROOT" && bash -c "$*"); }
     srv="localhost::$((5900 + display))"

@@ -8,8 +8,7 @@
 # sample-rate error as the wrong pitch. Music hides all three. 44.1 kHz, so the
 # file is never resampled on the way in and only Engine's output rate matters.
 #
-# macOS only, as it is the build host: hdiutil makes the image, with an MBR so
-# the guest's losetup -P finds a partition the way edisksd expects of a stick.
+# Give the image an MBR so losetup -P finds the partition edisksd expects.
 set -eu
 source "$(dirname "$0")/common.sh"
 minutes="${1:-5}"
@@ -28,12 +27,23 @@ with wave.open(path, "wb") as w:
 PY
 done
 size_mb=$(( $(du -sm "$work" | cut -f1) + 32 ))
-dmg="$OUT/tones.dmg"
-hdiutil create -quiet -ov -size "${size_mb}m" -fs "MS-DOS FAT32" -volname QTEST -layout MBRSPUD "$dmg"
-mnt=$(hdiutil attach "$dmg" 2>/dev/null | awk -F'\t' '/Volumes/{print $NF}')
-cp "$work"/*.wav "$mnt/"
-hdiutil detach -quiet "$mnt"
-hdiutil convert -quiet "$dmg" -format UDTO -ov -o "$OUT/usb"
-mv -f "$OUT/usb.cdr" "$OUT/usb.img"
-rm -f "$dmg"
+if [ "$(uname -s)" = Linux ]; then
+    img="$OUT/usb.img"
+    # Leave 1 MiB for the MBR and enough clusters for FAT32 even on short runs.
+    [ "$size_mb" -ge 66 ] || size_mb=66
+    truncate -s 0 "$img"
+    truncate -s "${size_mb}M" "$img"
+    printf 'label: dos\n2048,,c\n' | sfdisk --quiet "$img"
+    mkfs.fat -F 32 -n QTEST --offset=2048 "$img"
+    mcopy -i "$img@@1M" "$work"/*.wav ::
+else
+    dmg="$OUT/tones.dmg"
+    hdiutil create -quiet -ov -size "${size_mb}m" -fs "MS-DOS FAT32" -volname QTEST -layout MBRSPUD "$dmg"
+    mnt=$(hdiutil attach "$dmg" 2>/dev/null | awk -F'\t' '/Volumes/{print $NF}')
+    cp "$work"/*.wav "$mnt/"
+    hdiutil detach -quiet "$mnt"
+    hdiutil convert -quiet "$dmg" -format UDTO -ov -o "$OUT/usb"
+    mv -f "$OUT/usb.cdr" "$OUT/usb.img"
+    rm -f "$dmg"
+fi
 echo "$OUT/usb.img: ${size_mb} MB, $minutes min per tone"

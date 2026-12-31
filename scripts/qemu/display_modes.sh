@@ -1,3 +1,4 @@
+# shellcheck shell=bash disable=SC2034
 # Sourced by run_qemu.sh — not executed on its own.
 #
 # Turns DISPLAY_MODE into QEMU display arguments, and says whether the mode needs a
@@ -112,12 +113,12 @@ _resolve_display_mode() {
         # because both halves of that pair are reached the same way.
         cocoa)   DISPLAY_ARGS="-display cocoa,show-cursor=on";     NEEDS_GL=0
                  GL_MODE=egl-vnc; NOGL_MODE=cocoa ;;
-        vnc)     DISPLAY_ARGS="-vnc :${VNC_DISPLAY:-1}";           NEEDS_GL=0
+        vnc)     DISPLAY_ARGS="-vnc 127.0.0.1:${VNC_DISPLAY:-1}";           NEEDS_GL=0
                  GL_MODE=egl-vnc; NOGL_MODE=vnc ;;
         # Renders with GL off-screen and serves the result over VNC. Note that HMP
         # `screendump` reports "no surface" under egl-headless, so take screenshots
         # with a VNC client rather than the monitor.
-        egl-vnc) DISPLAY_ARGS="-display egl-headless${RENDERNODE:+,rendernode=$RENDERNODE} -vnc :${VNC_DISPLAY:-1}"
+        egl-vnc) DISPLAY_ARGS="-display egl-headless${RENDERNODE:+,rendernode=$RENDERNODE} -vnc 127.0.0.1:${VNC_DISPLAY:-1}"
                  NEEDS_GL=1
                  GL_MODE=egl-vnc; NOGL_MODE=vnc; GL_BACKEND=egl-headless ;;
         none)    DISPLAY_ARGS="-display none";                     NEEDS_GL=0

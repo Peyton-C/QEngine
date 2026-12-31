@@ -1,0 +1,22 @@
+name: JP24 playback
+on: workflow_dispatch
+permissions:
+  contents: read
+concurrency: jp24-playback
+jobs:
+  playback:
+    runs-on: [self-hosted, linux, x64, rootstock]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Check the prepared JP24 instance
+        run: |
+          test -r /dev/kvm && test -w /dev/kvm
+          mkdir -p build/instances
+          ln -s "$QENGINE_ASSETS/rootstock" build/rootstock
+          ln -s "$QENGINE_ASSETS/instances/jp24-check" build/instances/jp24-check
+          ln -s "$QENGINE_ASSETS/vmlinuz-rootstock-arm64" "$QENGINE_ASSETS/initrd-rootstock-arm64" build/
+          scripts/test/make_tones.sh 3
+          scripts/test/playback.py jp24-check

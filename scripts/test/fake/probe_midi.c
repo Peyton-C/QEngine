@@ -54,6 +54,21 @@ void probe_midi(void) {
         return;
     }
     snd_seq_set_client_name(seq, "Engine");
+    /* JP24 5.4.0 enumerates the bridge alongside the controller. Both
+     * directions must be subscribable for notes and lamp feedback. */
+    if (getenv("FAKE_EXPECT_BRIDGE")) {
+        snd_seq_addr_t addr;
+        snd_seq_port_info_t *bridge;
+        snd_seq_port_info_alloca(&bridge);
+        unsigned int caps = SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ |
+                            SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE;
+        if (snd_seq_parse_address(seq, &addr, "QEngine MIDI:0") < 0 ||
+            snd_seq_get_any_port_info(seq, addr.client, addr.port, bridge) < 0 ||
+            (snd_seq_port_info_get_capability(bridge) & caps) != caps)
+            t_fail("midi.bridge", "missing duplex QEngine MIDI port");
+        else
+            t_ok("midi.bridge", "duplex port %d:%d", addr.client, addr.port);
+    }
     port = snd_seq_create_simple_port(seq, "fake",
         SND_SEQ_PORT_CAP_READ | SND_SEQ_PORT_CAP_SUBS_READ |
         SND_SEQ_PORT_CAP_WRITE | SND_SEQ_PORT_CAP_SUBS_WRITE,

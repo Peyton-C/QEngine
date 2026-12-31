@@ -3,19 +3,34 @@ These scripts boot an instance headless, play test tones through Engine and chec
 
 Engine's audio is captured with QEMU's wav backend instead of played, so a run needs no speakers and works the same on the Mac and over ssh on a test host. A gap in the file is a gap Engine would have played. Captures, logs, screenshots, tone images and the guest key go to `build/test/`, or to `QENGINE_TEST_DIR` when it is set.
 
+## Prime 4 G2 playback
+Use a dedicated arm64 JP24 instance with Engine 5.4.0 on [Rootstock](../../docs/ROOTSTOCK.md). Install uv, OpenSSH, sfdisk, dosfstools and mtools. Prepare fresh disks once.
+
+```sh
+scripts/build_scripts/new_instance.sh --name jp24-check --device engine --product-code JP24 --firmware /path/to/PRIME4G2-5.4.0-Update.img
+scripts/test/make_tones.sh 3
+scripts/test/playback.py jp24-check --prepare
+```
+
+Run `scripts/test/playback.py jp24-check` for each check. QEMU uses `-snapshot`. The driver selects a track by touch, loads both decks, checks their Play lamps and measures each deck alone for five seconds and both together for 60. Each run keeps its logs, screenshots and capture under `build/playback-*/`.
+
+`wavcheck.py --expect` checks both channels every 50 ms. Each tone must reach 1% of full scale and stay within 1 Hz. The other deck must stay below 0.5% during a solo. A peak error above 30% of the fitted signal's RMS fails the check.
+
+Run the JP24 playback workflow manually on a trusted self-hosted Linux x64 runner labelled `rootstock` with KVM access. Set `QENGINE_ASSETS` on the runner to the absolute path of the prepared checkout's `build/` outside the Actions workspace.
+
 ## Scripts
 | Script | What it does |
 | --- | --- |
-| `make_tones.sh [MINUTES]` | Writes `usb.img`, a FAT32 stick with a 1000 Hz and a 440 Hz tone, 5 minutes each by default. macOS only. |
-| `boot.sh NAME [LABEL]` | Boots an instance in the background with software rendering, serial on 4575, monitor on 4576, audio captured to `LABEL.wav` |
-| `sshd.sh` | Starts sshd in the booted guest from its serial console, with the key under `/run` |
+| `make_tones.sh [MINUTES]` | Writes `usb.img`, a FAT32 stick with a 1000 Hz and a 440 Hz tone, 5 minutes each by default. Linux and macOS. |
+| `boot.sh NAME [LABEL]` | Boots an instance in the background with software rendering, private serial and QMP sockets under `$OUT/NAME.run/`, audio captured to `LABEL.wav` |
+| `sshd.sh NAME` | Starts sshd in the booted guest from its serial console, with the key under `/run` |
 | `attach.sh PORT [IMAGE]` | Copies a tone image into the guest and attaches it as a loop device, which Engine sees as a USB stick, then prints the sound cards and alsashim settings |
 | `setenv.sh PORT [VAR=value ...]` | Restarts Engine with extra environment from a drop-in under `/run`. With no variables it clears them. |
 | `tap.sh HOST::PORT OUT.png [X Y ...]` | Taps each point over VNC, holding each tap, then saves a screenshot |
 | `trial.sh [-H HOST] NAME SECONDS [VAR=value ...]` | Loads the first track on decks 1 and 2 by touch, plays both and checks the capture |
 | `deploy.sh HOST NAME` | Copies an instance, its kernel, these scripts, the key and `usb.img` to a test host, then boots it and runs `sshd.sh` and `attach.sh` there |
-| `wavcheck.py FILE [--tone] [--last SECONDS]` | Reports gaps, and with `--tone` the pitch per second and any discontinuities |
-| `serial.py PORT 'command' [TIMEOUT]` | Runs one command on a guest's serial console and returns its output and exit code |
+| `wavcheck.py FILE [--tone] [--last SECONDS] [--expect HZ ...]` | Reports gaps, and with `--tone` the pitch per second and any discontinuities |
+| `serial.py SOCKET ['command' [TIMEOUT]]` | Runs one command or opens the console with socat. Press Ctrl+] to detach. |
 | `common.sh` | Paths, ports and the `guest`, `vnc` and `instance_var` helpers, sourced by the rest |
 | `fake/check.sh [-H HOST] [NAME ...]` | Runs a stand-in for Engine against the shims inside instances, a few seconds each. See [fake](fake/README.md). |
 
@@ -23,12 +38,12 @@ Engine's audio is captured with QEMU's wav backend instead of played, so a run n
 ```
 scripts/test/make_tones.sh
 scripts/test/boot.sh prime4-5.3.0
-scripts/test/sshd.sh                       # once the console is up, about a minute
+scripts/test/sshd.sh prime4-5.3.0          # once the console is up, about a minute
 scripts/test/attach.sh <ssh port>
 scripts/test/trial.sh prime4-5.3.0 60
 ```
 
-Pass `QEMU_EXTRA_ARGS=-snapshot` to `boot.sh` to leave the instance's disks untouched. To stop the guest, send `quit` to the monitor on port 4576.
+Pass `QEMU_EXTRA_ARGS=-snapshot` to `boot.sh` to leave the instance's disks untouched. Run `scripts/test/serial.py build/test/prime4-5.3.0.run/serial poweroff` to shut down. QEMU logs to `console.log` beside the socket even while the console is free.
 
 On the Mac, arm64 runs under HVF and armv7 under TCG, as Apple Silicon has no AArch32. To hear CoreAudio instead of checking a file, start the instance with `run_instance.sh` and leave `AUDIODEV_BACKEND` unset.
 
@@ -39,7 +54,7 @@ scripts/test/deploy.sh user@host prime4-5.3.0
 scripts/test/trial.sh -H user@host prime4-5.3.0 60
 ```
 
-With `-H`, the taps go from the Mac over VNC and the capture is checked on the host. Only one guest runs on a host at a time, as every guest uses the same serial and monitor ports. Override them with `SERIAL_PORT` and `MONITOR_PORT` to run more.
+With `-H`, `trial.sh` forwards VNC through SSH and checks the capture on the host. Set `QENGINE_TUNNEL_PORT` if local port 15901 is busy.
 
 ## Things to know
 - Engine ignores touch for about 90 to 110 s after it starts or restarts. `trial.sh` waits that out after `setenv.sh`, and nowhere else.

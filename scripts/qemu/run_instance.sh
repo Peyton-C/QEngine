@@ -63,6 +63,10 @@ if [ -z "$NAME" ]; then
 fi
 
 INSTANCE_DIR="$INSTANCES_DIR/$NAME"
+[ -d "$INSTANCE_DIR" ] || { echo "ERROR: no such instance: $NAME" >&2; exit 1; }
+# shellcheck source=/dev/null
+. "$REPO_ROOT/scripts/instance_lock.sh"
+lock_instance "$INSTANCE_DIR"
 ENV_FILE="$INSTANCE_DIR/instance.env"
 if [ ! -f "$ENV_FILE" ]; then
     echo "ERROR: $ENV_FILE not found — create the instance first:" >&2
@@ -70,6 +74,7 @@ if [ ! -f "$ENV_FILE" ]; then
     exit 1
 fi
 
+unset MIDI_PORT
 # shellcheck source=/dev/null
 . "$ENV_FILE"
 
@@ -93,19 +98,6 @@ for f in "$ROOTFS_IMG" "$DATA_IMG" ${SD_IMG:+"$SD_IMG"}; do
     [ -s "$f" ] || { echo "ERROR: required image missing or empty: $f" >&2; exit 1; }
 done
 
-# Refuse to run two QEMUs against one set of disks. Two writers on one image
-# corrupt the filesystem (see docs/BUILDING.md), and it fails silently
-# rather than at startup. The fd stays open across the exec below, so the lock is
-# held for the VM's lifetime and released when it exits. flock is Linux-only, so
-# on macOS QEMU's own image locking is the only guard.
-if command -v flock >/dev/null 2>&1; then
-    exec 9>"$INSTANCE_DIR/.run.lock"
-    if ! flock -n 9; then
-        echo "ERROR: instance $NAME is already running." >&2
-        exit 1
-    fi
-fi
-
 echo "=== instance : $NAME (${DEVICE:-?}, from $(basename "${FIRMWARE_IMG:-unknown}"))"
 # What is printed here is what the instance asked for. display_modes.sh may promote
 # or demote it -- for --gl/--no-gl, or because this QEMU cannot serve GL -- and says
@@ -115,6 +107,11 @@ echo "=== rootfs   : $ROOTFS_IMG (${ARCH:-arch unrecorded})"
 echo "=== root UUID: ${ROOT_UUID:-<derived by the launcher>}"
 if [ "${QEMU_NET:-on}" != off ]; then
     echo "=== ssh      : ssh -p ${SSH_PORT:-2225} root@localhost"
+fi
+
+if [ -n "${MIDI_PORT:-}" ]; then
+    export MIDI_PORT
+    echo "=== midi     : localhost:$MIDI_PORT (raw MIDI)"
 fi
 
 # 5900 + N

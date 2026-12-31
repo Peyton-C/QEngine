@@ -150,6 +150,7 @@ case "$ACCEL" in
 esac
 
 echo "=== accelerator: $ACCEL"
+echo "=== effective display: $DISPLAY_MODE"
 echo "=== kernel   : $KERNEL_IMG"
 
 # A third drive, for a family whose registry row in new_instance.sh names one: the
@@ -162,7 +163,7 @@ fi
 
 # Qt VNC in the legacy firmware is separate from QEMU's console framebuffer.
 # Use the same NIC and per-instance port allocation as SSH, bound to localhost.
-NETDEV="user,id=net0,hostfwd=tcp::${SSH_PORT}-:22"
+NETDEV="user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22"
 if [ -n "${ENGINE_VNC_PORT:-}" ]; then
     case "$ENGINE_VNC_PORT" in
         *[!0-9]*|'') echo "ERROR: ENGINE_VNC_PORT must be a TCP port." >&2; exit 1 ;;
@@ -184,6 +185,26 @@ if [ "$_audio" = 1 ] && [ "${QEMU_AUDIO:-on}" != off ]; then
     AUDIO_ARGS="$(arch_audio_devices "$AUDIODEV_ID") -audiodev $AUDIODEV_BACKEND,id=$AUDIODEV_ID"
 fi
 
+midi=()
+if [ -n "${MIDI_PORT:-}" ]; then
+    if ! [[ $MIDI_PORT =~ ^[0-9]{1,5}$ ]] || (( 10#$MIDI_PORT < 1 || 10#$MIDI_PORT > 65535 )); then
+        echo "ERROR: MIDI_PORT must be between 1 and 65535." >&2
+        exit 1
+    fi
+    midi=(-device virtio-serial-pci
+          -chardev "socket,id=midi,host=127.0.0.1,port=$MIDI_PORT,server=on,wait=off"
+          -device "virtserialport,chardev=midi,name=org.qengine.midi")
+fi
+
+# Detached tests supply a fresh, short private directory. QEMU writes the
+# serial log even while no console client is connected.
+console=(-serial "$SERIAL")
+if [ -n "${QENGINE_RUNTIME:-}" ]; then
+    console=(-qmp "unix:$QENGINE_RUNTIME/qmp,server=on,wait=off"
+             -chardev "socket,id=console,path=$QENGINE_RUNTIME/serial,server=on,wait=off,logfile=$QENGINE_RUNTIME/console.log"
+             -serial chardev:console)
+fi
+
 # Unquoted on purpose: these hold multiple arguments and must word-split.
 # shellcheck disable=SC2086
 exec "$QEMU_BIN" \
@@ -201,6 +222,7 @@ exec "$QEMU_BIN" \
   $SD_ARGS \
   "${NET_ARGS[@]}" \
   $DISPLAY_ARGS \
-  -serial "$SERIAL" \
+  "${console[@]}" \
+  ${midi[@]+"${midi[@]}"} \
   $QEMU_EXTRA_ARGS \
   -append "root=UUID=$ROOT_UUID rw rootwait console=ttyAMA0${ARCH_KERNEL_ARGS:+ $ARCH_KERNEL_ARGS} $KERNEL_EXTRA_ARGS"

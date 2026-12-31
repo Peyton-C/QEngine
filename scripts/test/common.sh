@@ -5,8 +5,6 @@ TEST_SCRIPTS="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$TEST_SCRIPTS/../.." && pwd)"
 # Captures, logs, screenshots and tone images. Under build/, so never tracked.
 OUT="${QENGINE_TEST_DIR:-$ROOT/build/test}"
-SERIAL_PORT="${SERIAL_PORT:-4575}"
-MONITOR_PORT="${MONITOR_PORT:-4576}"
 mkdir -p "$OUT"
 # The key guest() logs in with, made on first use. sshd.sh puts its .pub in the
 # guest under /run, and deploy.sh copies it to the test host with the images.

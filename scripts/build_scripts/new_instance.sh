@@ -92,6 +92,12 @@ done
 case "$NAME" in
     */*|"") echo "ERROR: --name must not be empty or contain a slash." >&2; exit 1 ;;
 esac
+INSTANCE_DIR="$INSTANCES_DIR/$NAME"
+mkdir -p "$INSTANCE_DIR"
+# shellcheck source=/dev/null
+. "$REPO_ROOT/scripts/instance_lock.sh"
+lock_instance "$INSTANCE_DIR"
+
 # Read by extract_rootfs, both for the probe below and inside the builder.
 export BINWALK
 
@@ -294,10 +300,8 @@ IFS='|' read -r _ ROW_ARCH DEVICE_MARKERS ROOTFS_BUILDER DISK_LAYOUT DATA_NAME E
 $DEVICE_ROW
 EOF
 
-INSTANCE_DIR="$INSTANCES_DIR/$NAME"
 ROOTFS_IMG="$INSTANCE_DIR/rootfs.img"
 DATA_IMG="$INSTANCE_DIR/$DATA_NAME"
-mkdir -p "$INSTANCE_DIR"
 
 echo "=== instance : $NAME"
 echo "=== device   : $DEVICE"
@@ -560,6 +564,24 @@ case "$DISPLAYS" in
     ''|*[!0-9]*|1) ;;
     *) printf 'GPU_MAX_OUTPUTS=%s\n' "$DISPLAYS" >> "$INSTANCE_DIR/instance.env" ;;
 esac
+# Reused images can predate the bridge even on the same firmware.
+has_midi_bridge() {
+    local units=/etc/systemd/system
+    "$DEBUGFS" -R 'stat /root/midibridge' "$ROOTFS_IMG" 2>/dev/null | awk '
+        /Type: regular .*Mode: +0[1357]/ { executable=1 }
+        /^User:.*Size: +[1-9]/ { data=1 }
+        END { exit !(executable && data) }
+    ' || return 1
+    "$DEBUGFS" -R "stat $units/multi-user.target.wants/midibridge.service" "$ROOTFS_IMG" 2>/dev/null |
+        grep -Fq 'Fast link dest: "../midibridge.service"' || return 1
+    "$DEBUGFS" -R "cat $units/midibridge.service" "$ROOTFS_IMG" 2>/dev/null |
+        grep -qx 'ExecStart=/root/midibridge' || return 1
+    "$DEBUGFS" -R "cat $units/midisurface.service" "$ROOTFS_IMG" 2>/dev/null |
+        grep -Fq -- '--forward "QEngine MIDI" --echo-all'
+}
+if has_midi_bridge; then
+    printf 'MIDI_PORT=%s\n' "$((6200 + OFFSET))" >> "$INSTANCE_DIR/instance.env"
+fi
 # A builder that knows the app's screen better than run_qemu.sh's per-family
 # default leaves it in the rootfs, as the armv7 builder does for Flex Prime.
 SCREEN_SIZE="$("$DEBUGFS" -R 'cat /etc/qengine/screen' "$ROOTFS_IMG" 2>/dev/null | tr -d '[:space:]')"

@@ -20,7 +20,7 @@
 #   build_virgl_mesa.sh cache their artifacts. Budget 30-45 minutes cold, nearly all
 #   of it ANGLE.
 #
-# Only aarch64-softmmu is built by default: arch_devices.sh prefers
+# Only aarch64-softmmu is built by default: host/launch.cpp prefers
 # qemu-system-aarch64 for both arm64 and armhf guests (it offers cortex-a15/a7 and
 # boots a 32-bit zImage), so one target covers every device family in this repo.
 #
@@ -155,7 +155,9 @@ clone_at () {
         if [ -n "$subdirs" ]; then
             git clone --filter=tree:0 --no-checkout "$repo" "$dir"
             git -C "$dir" sparse-checkout init
-            git -C "$dir" sparse-checkout set $subdirs
+            local -a paths
+            read -r -a paths <<< "$subdirs"
+            git -C "$dir" sparse-checkout set "${paths[@]}"
         else
             git clone --filter=tree:0 "$repo" "$dir"
         fi
@@ -192,7 +194,8 @@ stage_fetch () {
 # avoids needing depot_tools/gn for upstream ANGLE.
 stage_angle () {
     local patch="$PATCHES/angle-standalone-dylib-fallback.patch"
-    local id="$WEBKIT_COMMIT $(patch_sum "$patch") $PREFIX $MACOS_MIN"
+    local id
+    id="$WEBKIT_COMMIT $(patch_sum "$patch") $PREFIX $MACOS_MIN"
     if stage_current angle "$id"; then say "angle: up to date"; return; fi
 
     local angle_dir="$SRC/WebKit/Source/ThirdParty/ANGLE"
@@ -364,7 +367,8 @@ apply_patch () {
 
 stage_qemu () {
     local patch="$PATCHES/qemu-egl-headless-macos.patch"
-    local id="$QEMU_COMMIT $(patch_sum "$patch") $TARGETS $PREFIX"
+    local id
+    id="$QEMU_COMMIT $(patch_sum "$patch") $TARGETS $PREFIX"
     if stage_current qemu "$id"; then say "qemu: up to date"; return; fi
 
     say "Applying QEMU egl-headless patch"
@@ -378,8 +382,7 @@ stage_qemu () {
     # The help text goes to a file and grep reads that file, rather than the two
     # being piped together. A `grep -q` exits at its first match and SIGPIPEs
     # whatever feeds it, which under `set -o pipefail` reports the whole pipeline as
-    # failed -- so a match can read as a miss. display_modes.sh and
-    # build_virgl_mesa.sh both carry the same warning. Keeping the file also leaves
+    # failed -- so a match can read as a miss. build_virgl_mesa.sh carries the same warning. Keeping the file also leaves
     # something to look at when the answer is surprising.
     #
     # Run from inside $WORK, because `configure --help` is not the read-only thing
@@ -451,7 +454,7 @@ stage_qemu () {
 }
 
 # --- Stage: test --------------------------------------------------------------
-# Assert what a working result must look like, in the same terms display_modes.sh
+# Assert what a working result must look like, in the same terms host/launch.cpp
 # probes for. A QEMU that lacks either of these does not fail loudly at boot: the
 # launcher demotes the mode and the guest renders in software, which looks like
 # success until frame times are measured.

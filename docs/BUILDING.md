@@ -7,6 +7,7 @@ Run commands from the repository root. Start Docker before building; the builder
 | Tool | Use |
 | --- | --- |
 | Docker with support for the target architecture | Compiles shims, builds libraries and prepares filesystems |
+| CMake 3.21+, C++17 and Qt 6.4+ Core and Network | Builds the launcher |
 | Python 3 | Reads firmware containers and desktop updaters |
 | QEMU, including `qemu-img` | Resizes images and runs the guest |
 | e2fsprogs, including `debugfs` and `dumpe2fs` | Inspects the rootfs and reads its UUID |
@@ -18,7 +19,7 @@ Run commands from the repository root. Start Docker before building; the builder
 export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 ```
 
-Build one architecture at a time. The builders reuse Docker image tags across architectures, so concurrent arm64 and armv7 builds can select the wrong cached image.
+Build the [CLI](CLI.md) or desktop before launching an instance. The shell wrappers look for `build/cli/qengine` and then `build/desktop/qengine`. Set `QENGINE_CLI` to use another binary.
 
 ## Instance
 Point `--firmware` at an update image, a zipped image, a Mac updater zip or a Windows updater executable. QEngine detects the family and architecture from the extracted rootfs.

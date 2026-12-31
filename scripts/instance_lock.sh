@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Both builders and launchers keep fd 9 through exec, including -snapshot.
+# Builders keep fd 9 through exec. host/launch.cpp holds the same lock through
+# QEMU exit, including for -snapshot.
 # macOS has flock(2) but no flock command. Python locks the same open file
 # description, so the lock outlives the helper.
 lock_instance() {

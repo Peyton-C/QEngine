@@ -5,12 +5,7 @@
 # dependency modules this project's trimmed initrd doesn't ship
 # (get_kernel.sh's MODULES= list has no ASoC support at all).
 #
-# Sources live in shims/rk3588/az04-audio/ (az04_codec.c, az04_card.c,
-# Makefile) and are built in place there, matching this project's
-# existing shim convention (dtshim/drmatomic/touchbridge are also
-# co-located with their source, not written to build/). The three vendor
-# dependency modules are not this project's code, so they're kept
-# separate, under build/az04-audio/.
+# Build in a private container directory and publish all five modules together.
 #
 # Requires an *exact* kernel-version match against whatever
 # get_kernel.sh most recently produced (CONFIG_MODVERSIONS means
@@ -20,9 +15,7 @@
 # trixie's linux-image-arm64/linux-headers-arm64 packages.
 #
 # Usage: build_az04_audio.sh
-#   Writes az04_codec.ko + az04_card.ko to shims/rk3588/az04-audio/, and
-#   snd-soc-core.ko + snd-pcm-dmaengine.ko + snd-compress.ko to
-#   build/az04-audio/. Requires Docker.
+#   Writes build/az04-audio/. Requires Docker.
 #
 # These are diagnostic/experimental modules, not part of the normal
 # boot path — see shims/rk3588/az04-audio/README.md to deploy them into an
@@ -41,12 +34,17 @@ for f in az04_codec.c az04_card.c Makefile; do
     [ -f "$SRC_DIR/$f" ] || { echo "ERROR: expected source file missing: $SRC_DIR/$f" >&2; exit 1; }
 done
 
-mkdir -p "$OUT_DIR"
+mkdir -p "$REPO_ROOT/build"
+# shellcheck source=build_job.sh
+. "$REPO_ROOT/scripts/build_scripts/build_job.sh"
+build_job_init
+trap 'build_job_finish $?' EXIT
+STAGE="$(build_tmp -d az04)"
 
 echo "Building az04-audio kernel modules..."
 
-INNER_SCRIPT="$(mktemp /tmp/build-az04-audio-inner.XXXXXX)"
-trap 'rm -f "$INNER_SCRIPT"' EXIT
+INNER_SCRIPT="$(build_tmp az04-inner)"
+
 
 cat > "$INNER_SCRIPT" <<'DOCKER_SCRIPT'
 set -euo pipefail
@@ -58,7 +56,9 @@ KVER=$(ls /lib/modules/)
 echo "Kernel version: $KVER"
 
 echo "--- building az04_codec.ko + az04_card.ko ---"
-cd /src
+mkdir /tmp/az04
+cd /tmp/az04
+cp /src/Makefile /src/*.c .
 make KDIR="/lib/modules/$KVER/build"
 
 echo "--- copying dependency modules (not this project's code) ---"
@@ -76,12 +76,10 @@ for pair in "$SOC_DIR/snd-soc-core.ko.xz:snd-soc-core.ko" \
     xz -dc "$src" > "/out/$name"
 done
 
-echo "--- cleaning up build intermediates (not meant to be committed) ---"
-rm -f /src/.*.cmd /src/.module-common.o /src/*.mod /src/*.mod.c /src/*.mod.o \
-      /src/*.o /src/Module.symvers /src/modules.order
+cp az04_codec.ko az04_card.ko /out/
 
 echo "--- verifying vermagic matches across all modules ---"
-for ko in /src/az04_codec.ko /src/az04_card.ko /out/snd-soc-core.ko /out/snd-pcm-dmaengine.ko /out/snd-compress.ko; do
+for ko in /out/az04_codec.ko /out/az04_card.ko /out/snd-soc-core.ko /out/snd-pcm-dmaengine.ko /out/snd-compress.ko; do
     vermagic=$(modinfo -F vermagic "$ko" | awk '{print $1}')
     echo "  $(basename "$ko"): $vermagic"
     if [ "$vermagic" != "$KVER" ]; then
@@ -91,27 +89,16 @@ for ko in /src/az04_codec.ko /src/az04_card.ko /out/snd-soc-core.ko /out/snd-pcm
 done
 DOCKER_SCRIPT
 
-# `docker run --platform` does not re-pull: if the tag is already cached for a
-# different architecture Docker reuses that image, so the platform actually used
-# depends on pull order. The comment above pins intent; this pull makes it true.
-docker pull -q --platform linux/arm64 debian:trixie >/dev/null
-docker run --rm --platform linux/arm64 \
-    -v "$SRC_DIR:/src" \
-    -v "$OUT_DIR:/out" \
+IMAGE="$(build_image linux/arm64 debian:trixie)"
+build_docker_run az04 --rm --platform linux/arm64 \
+    -v "$SRC_DIR:/src:ro" \
+    -v "$STAGE:/out" \
     -v "$INNER_SCRIPT:/inner.sh:ro" \
-    debian:trixie bash /inner.sh
+    "$IMAGE" bash /inner.sh
 
-for f in "$SRC_DIR/az04_codec.ko" "$SRC_DIR/az04_card.ko" \
-         "$OUT_DIR/snd-soc-core.ko" "$OUT_DIR/snd-pcm-dmaengine.ko" "$OUT_DIR/snd-compress.ko"; do
-    [ -s "$f" ] || { echo "FAILED: expected output missing or empty: $f" >&2; exit 1; }
+for f in az04_codec.ko az04_card.ko snd-soc-core.ko snd-pcm-dmaengine.ko snd-compress.ko; do
+    [ -s "$STAGE/$f" ] || { echo "FAILED: expected output missing or empty: $f" >&2; exit 1; }
 done
-
-echo ""
-echo "Built:"
-echo "  $SRC_DIR/az04_codec.ko"
-echo "  $SRC_DIR/az04_card.ko"
-echo "  $OUT_DIR/snd-soc-core.ko"
-echo "  $OUT_DIR/snd-pcm-dmaengine.ko"
-echo "  $OUT_DIR/snd-compress.ko"
-echo ""
+build_publish_dir "$STAGE" "$OUT_DIR" 1 az04_card.ko
+echo "Built modules in $OUT_DIR"
 echo "Deployment into an already-booted guest: shims/rk3588/az04-audio/README.md"

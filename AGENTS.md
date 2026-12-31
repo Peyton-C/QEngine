@@ -55,7 +55,7 @@ update .img  ->  new_instance.sh  ->  build/instances/<name>/  ->  run_instance.
 | --- | --- |
 | `scripts/build_scripts/` | `new_instance.sh`, a rootfs builder per family and architecture, the kernel builder, the Mesa and qtwayland builders, and patches to QEMU, ANGLE, qtwayland and Qt 5's software renderer |
 | `scripts/build_scripts/rootfs_steps/` | Steps the builders source into their privileged container: telemetry, devicetree, MONTERO, Mesa, Legacy Engine, resizing, checks |
-| `scripts/qemu/` | `run_instance.sh` reads an instance and execs `run_qemu.sh`, the only QEMU command line |
+| `host/launch.cpp` | The QEMU command line for the CLI, desktop and foreground wrappers in `scripts/qemu/` |
 | `scripts/pi/` | Staging an instance for the Pi and running it there, its services and sway configs |
 | `scripts/test/` | Boot an instance headless, play test tones through Engine and check the capture, on the Mac or a test host |
 | `scripts/vm/` | Run inside a guest, as root, to start Engine by hand |

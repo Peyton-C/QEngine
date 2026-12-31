@@ -22,7 +22,7 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 | `--force` | Rebuilds the rootfs while keeping writable disks |
 | `--binwalk` | Uses unverified extraction for this invocation |
 
-Use a new name for another device or firmware version. Build one architecture at a time.
+Use a new name for another device or firmware version. You can build different instances together, including arm64 and armv7. QEngine locks each instance during builds and runs.
 
 ## Run
 ```sh
@@ -55,7 +55,7 @@ New instances record `sdl-gl` on Linux. On macOS, they record `egl-vnc` when QEn
 If QEMU lacks the requested GL backend, the launcher warns and falls back to software rendering. See [macOS virgl](../../docs/MACOS_VIRGL.md) for the macOS build, and [Display and input](../../docs/engine/DISPLAY.md) for Engine's guest graphics stack.
 
 ## Configuration
-Edit `build/instances/<name>/instance.env` to keep launch settings between runs. The file uses shell assignments; quote paths containing spaces.
+Edit `build/instances/<name>/instance.env` to keep launch settings between runs. The launcher reads literal assignments without running shell commands. Quote paths containing spaces.
 
 | Key | Meaning |
 | --- | --- |
@@ -111,7 +111,12 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 
 QEngine keeps the recorded product-code and MONTERO choices unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
 
-Every creation run rewrites `instance.env`, even when it reuses a completed rootfs. Save custom ports, display settings and other overrides before running it, then reapply them. Without `--force`, changed firmware or build options do not replace an existing completed rootfs. Failed rootfs builds lack `.rootfs.complete` and are rebuilt on the next attempt.
+Every creation run rewrites `instance.env`, even when it reuses a completed rootfs. Save custom ports, display settings and other overrides before running it, then reapply them. Without `--force`, changed firmware or build options do not replace an existing completed rootfs. QEngine checks the new rootfs beside the old one before replacing it.
+
+## Cancellation
+Press Ctrl-C to stop a build. QEngine removes its containers and releases its loop devices. A cancelled rebuild leaves the previous image available. If the host stops during the final rename, `.build` blocks launch until you rebuild.
+
+Failed builds print their working directory. After the build process stops, run `scripts/build_scripts/cancel_build.sh <directory>` to check for leftover containers and loop devices before deleting that directory.
 
 ## Files
 | Path | Contents |

@@ -6,11 +6,10 @@
 # Usage: build_montero.sh --arch <arm64|armhf> --stage <dir>
 #   --arch   the guest architecture to build for
 #   --stage  the builder's staging directory. The mods are written under
-#            <stage>/montero-mods/<mod>/*.rcc, as MONTERO looks for them. They
-#            are build output with no per-architecture name, so they go here
-#            rather than into shims/.
-#
-# Writes shims/montero/montero_<arch>.so, named like the other shared shims.
+#            <stage>/montero-mods/<mod>/*.rcc, as MONTERO looks for them, and
+#            the loader as <stage>/montero_<arch>.so, named like the other
+#            shared shims. Nothing is written into shims/, which another build
+#            may be reading.
 #
 # A container of its own because MONTERO is C++ against Qt rather than C against
 # libc: the Qt headers and tools cost more to install than every other shim
@@ -23,6 +22,8 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# shellcheck source=build_job.sh
+. "$(dirname "${BASH_SOURCE[0]}")/build_job.sh"
 ARCH=""
 STAGE=""
 
@@ -41,14 +42,19 @@ case "$ARCH" in
 esac
 [ -d "$STAGE" ] || { echo "ERROR: --stage must be an existing directory." >&2; exit 1; }
 
+build_job_init
+trap 'build_job_finish $?' EXIT
+
 echo "--- building MONTERO and its mods for $ARCH ---"
-docker pull -q --platform "$PLATFORM" debian:bookworm >/dev/null
-docker run --rm --platform "$PLATFORM" \
+IMAGE="$(build_image "$PLATFORM" debian:bookworm)"
+# shellcheck disable=SC2016
+build_docker_run montero --rm --platform "$PLATFORM" \
     -e SHIM_ARCH="$ARCH" \
     -e EXPECT="$EXPECT" \
-    -v "$REPO_ROOT/shims:/shims" \
+    -v "$REPO_ROOT/shims:/shims:ro" \
     -v "$STAGE:/stage" \
-    debian:bookworm bash -c '
+    "$IMAGE" bash -c '
+        trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /stage 2>/dev/null || true" EXIT
         set -e
         # Copied straight into the guest rootfs, so a wrong-architecture
         # container would graft foreign binaries in. Fail loudly instead.
@@ -65,7 +71,7 @@ docker run --rm --platform "$PLATFORM" \
         mkdir -p /tmp/moc
         "$QT_LIBEXEC/moc" /shims/montero/montero.cpp -o /tmp/moc/montero.moc
         g++ -shared -fPIC -O2 -Wall -std=c++17 -I/tmp/moc $(pkg-config --cflags $QT_MODULES) \
-            -o /shims/montero/montero_$SHIM_ARCH.so /shims/montero/montero.cpp \
+            -o /stage/montero_$SHIM_ARCH.so /shims/montero/montero.cpp \
             $(pkg-config --libs $QT_MODULES) -ldl
 
         rm -rf /stage/montero-mods
@@ -79,5 +85,5 @@ docker run --rm --platform "$PLATFORM" \
         done
     '
 
-[ -s "$REPO_ROOT/shims/montero/montero_$ARCH.so" ] || {
-    echo "ERROR: MONTERO build produced no montero/montero_$ARCH.so" >&2; exit 1; }
+[ -s "$STAGE/montero_$ARCH.so" ] || {
+    echo "ERROR: MONTERO build produced no montero_$ARCH.so" >&2; exit 1; }

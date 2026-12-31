@@ -135,7 +135,8 @@ detect_audio_card() {
             (best == "" || length($6) < length(best)) { best = $6 }
             END { print best }' || true)"
 
-    _tmp="$(mktemp -d /tmp/qengine-audio-card.XXXXXX)"
+    # In the build's own directory when there is a build; see build_job.sh.
+    _tmp="$(mktemp -d "${QENGINE_BUILD_DIR:-/tmp}/${QENGINE_BUILD_DIR:+work/}qengine-audio-card.XXXXXX")"
     if [ -n "$_dtb" ]; then
         "$_dbg" -R "dump /boot/$_dtb $_tmp/product.dtb" "$_img" >/dev/null 2>&1
     elif [ -n "$_firmware" ] &&
@@ -188,7 +189,7 @@ detect_audio_card() {
         done
         [ -n "$_match" ] || {
             rm -rf "$_tmp"
-            _audio_card_giveup "no driver in this rootfs claims any of: $(echo $_compatibles)"
+            _audio_card_giveup "no driver in this rootfs claims any of: ${_compatibles//$'\n'/ }"
             return 0; }
     else
         # No module map to consult. The first compatible is the kernel's own first

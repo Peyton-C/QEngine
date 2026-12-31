@@ -1,10 +1,11 @@
-#include "host.h"
+#include "launch.h"
 #include <QLocalSocket>
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QtCore>
 #include <array>
 #include <csignal>
+#include <fcntl.h>
 
 namespace QEngine {
 namespace {
@@ -14,19 +15,34 @@ QString read(QString path) {
         throw Error{"cannot read " + path};
     return QString::fromUtf8(f.readAll());
 }
+} // namespace
 QMap<QString, QString> fields(QString path) {
     QMap<QString, QString> values;
     for (auto line : read(path).split('\n')) {
+        line = line.trimmed();
         auto i = line.indexOf('=');
         if (i <= 0 || line.startsWith('#'))
             continue;
         QString v = line.mid(i + 1).trimmed();
         if (v.size() >= 2 && (v.front() == '\'' || v.front() == '"') && v.back() == v.front())
             v = v.mid(1, v.size() - 2);
-        values.insert(line.left(i), v);
+        else
+            v.replace(QRegularExpression(R"(\\(.))"), "\\1"); // Bash printf %q in instance.env
+        QString key = line.left(i).trimmed();
+        bool exported = key.startsWith("export ");
+        if (exported)
+            key = key.mid(7).trimmed();
+        static const QSet<QString> recorded = {
+            "ARCH",       "DEVICE",          "FIRMWARE_IMG", "PRODUCT_CODE",    "DISPLAY_MODE",
+            "LAUNCHER",   "ROOTFS_IMG",      "DATA_IMG",     "SD_IMG",          "KERNEL_IMG",
+            "INITRD_IMG", "SSH_PORT",        "VNC_DISPLAY",  "ENGINE_VNC_PORT", "MIDI_PORT",
+            "SMP",        "GPU_MAX_OUTPUTS", "SCREEN"};
+        if (recorded.contains(key) || (exported && !key.startsWith("QENGINE_")))
+            values.insert(key, v);
     }
     return values;
 }
+namespace {
 QString dir(QString root, QString id) {
     if (QUuid(id).isNull() || QUuid(id).toString(QUuid::WithoutBraces) != id)
         throw Error{"invalid_run"};
@@ -58,6 +74,7 @@ QJsonObject Host::inspect(QString name) const {
     return {{"instance", name},
             {"product", product},
             {"model", model},
+            {"ssh", v.value("SSH_PORT", "2225").toInt()},
             {"family", v["DEVICE"]},
             {"architecture", arch},
             {"firmware", fw},
@@ -134,7 +151,8 @@ QJsonObject Host::status(QString id, int timeoutMs) const {
     return r;
 }
 QJsonObject Host::start(const Launch &opt) const {
-    inspect(opt.instance);
+    if (opt.instance.isEmpty())
+        throw Error{"invalid_instance"};
     if (opt.display != "vnc" && opt.display != "egl-vnc")
         throw Error{"invalid_display"};
     QString id = QUuid::createUuid().toString(QUuid::WithoutBraces), out = dir(root, id);
@@ -150,35 +168,35 @@ QJsonObject Host::start(const Launch &opt) const {
     if (!launching.tryLock(10000))
         throw Error{"launch_busy"};
     QProcess p;
-    auto env = QProcessEnvironment::systemEnvironment();
-    env.insert("QENGINE_RUNTIME", rt);
-    env.insert("QENGINE_RUN_ID", id);
-    env.insert("QEMU_EXTRA_ARGS", opt.snapshot ? "-snapshot" : "");
-    if (opt.record)
-        env.insert("AUDIODEV_BACKEND", "wav,path=" + out + "/capture.wav");
-    else if (!opt.hostAudio && !env.contains("AUDIODEV_BACKEND"))
-        env.insert("AUDIODEV_BACKEND", "none");
+    RunEndpoints run{id, rt, out, {}};
     // Reserve all four together. Serialize the gap between closing the
     // reservations and QEMU binding them. Other launchers can still win,
     // so don't publish endpoints until the named QEMU answers.
     std::array<QTcpServer, 4> ports;
     int n = 0;
-    for (QString key : {"SSH", "VNC", "MIDI", "LEGACY"}) {
+    for (QString key : {"ssh", "vnc", "midi", "legacy"}) {
         auto &port = ports[n++];
         if (!port.listen(QHostAddress::LocalHost) || port.serverPort() < 5900)
             throw Error{"no_port"};
-        env.insert("QENGINE_" + key, QString::number(port.serverPort()));
+        run.ports.insert(key, port.serverPort());
     }
-    QStringList args{"--name", opt.instance, "--display", opt.display,
-                     opt.display == "vnc" ? "--no-gl" : "--gl"};
-    if (!opt.accelerator.isEmpty())
-        args << "--accel" << opt.accelerator;
-    p.setProgram(root + "/scripts/qemu/run_instance.sh");
-    p.setArguments(args);
+    QemuCommand cmd(root, opt, opt.display == "vnc" ? "off" : "on", run);
+    p.setProgram(cmd.program);
+    p.setArguments(cmd.args);
+    // The lock is close-on-exec in the parent so unrelated children, including
+    // other launches from the desktop, cannot keep this instance locked.
+    p.setChildProcessModifier([fd = cmd.lock.handle()] {
+        if (fcntl(fd, F_SETFD, 0) < 0)
+            _exit(126);
+    });
+    QFile logFile(log);
+    if (!logFile.open(QFile::WriteOnly))
+        throw Error{"cannot create " + log};
+    logFile.write(cmd.messages.join('\n').toUtf8() + "\n");
+    logFile.close();
     p.setWorkingDirectory(root);
-    p.setProcessEnvironment(env);
     p.setStandardInputFile(QProcess::nullDevice());
-    p.setStandardOutputFile(log);
+    p.setStandardOutputFile(log, QIODevice::Append);
     p.setProcessChannelMode(QProcess::MergedChannels);
     for (auto &port : ports)
         port.close();
@@ -197,12 +215,8 @@ QJsonObject Host::start(const Launch &opt) const {
                 throw Error{"launch_failed: " + log};
             QThread::msleep(40);
         }
-        auto settings = fields(rt + "/settings");
-        for (QString k : {"accelerator", "display", "product"})
-            r[k] = settings[k];
-        for (QString k : {"vnc", "midi", "legacy", "ssh", "heads"})
-            if (!settings[k].isEmpty())
-                r[k] = settings[k].toInt();
+        for (auto it = cmd.settings.constBegin(); it != cmd.settings.constEnd(); ++it)
+            r[it.key()] = it.value();
         if (!qmp(r, "query-status").toObject()["running"].toBool())
             throw Error{"not_running"};
         if (!opt.accelerator.isEmpty() && r["accelerator"] != opt.accelerator)

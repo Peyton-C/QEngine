@@ -2,15 +2,17 @@
 QEngine runs inMusic's music-device applications unmodified in QEMU, including Engine, MPC and HeadRush. It also runs arm64 Engine OS in a chroot on the [Raspberry Pi](scripts/pi/README.md).
 
 ## Setup
-Install Docker, QEMU including `qemu-img`, Python 3, e2fsprogs and `file`, then start Docker. Run from the repository root:
+Install CMake 3.21+, a C++17 compiler, Qt 6.4+ with Core and Network, Docker, QEMU including `qemu-img`, Python 3, e2fsprogs and `file`, then start Docker. Run from the repository root:
 
 ```sh
+cmake -S . -B build/cli -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cli --parallel
 scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
     --firmware /path/to/SYSTEMONE-5.0.4-Update.img
 scripts/qemu/run_instance.sh --name rmz2-5.0.4
 ```
 
-Point `--firmware` at an update image or desktop updater. QEngine detects the family and architecture, builds the rootfs and prepares the disks and kernel. Use `--product-code CODE` to choose a device identity, and a different instance name for each device or firmware version. Build one architecture at a time.
+Point `--firmware` at an update image or desktop updater. QEngine detects the family and architecture, builds the rootfs and prepares the disks and kernel. Use `--product-code CODE` to choose a device identity, and a different instance name for each device or firmware version.
 
 The launcher prints connection details; the serial-console root login has no password. Legacy Engine uses the separate `Engine VNC` address for its interface. Run `poweroff` in the guest when finished.
 

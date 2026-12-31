@@ -8,12 +8,7 @@ Run from the repository root:
 scripts/build_scripts/build_az04_audio.sh
 ```
 
-The script uses Debian trixie kernel headers and builds the codec and card modules beside their source. It extracts the ASoC dependencies into `build/az04-audio/`.
-
-| Module | Output directory |
-| --- | --- |
-| `az04_codec.ko`, `az04_card.ko` | `shims/rk3588/az04-audio/` |
-| `snd-pcm-dmaengine.ko`, `snd-compress.ko`, `snd-soc-core.ko` | `build/az04-audio/` |
+QEngine builds the codec and card against Debian trixie kernel headers and writes all five modules to `build/az04-audio/`.
 
 Build against the exact kernel package used by the guest. `get_kernel.sh --arch arm64` and this script fetch packages independently, so a later package update can leave them mismatched. Matching release names alone is insufficient when symbol versions differ. Use the same package versions for both builds.
 

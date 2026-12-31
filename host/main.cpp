@@ -1,4 +1,4 @@
-#include "host.h"
+#include "launch.h"
 #include <QtCore>
 #include <csignal>
 using namespace QEngine;
@@ -16,6 +16,8 @@ static QJsonObject execute(Host h, QStringList a) {
     if (a.size() < 1)
         throw Error{"expected_command"};
     QString op = a.takeFirst();
+    if (op == "run" || op == "run-raw")
+        return foreground(h, a, op == "run-raw");
     if (op == "list" && a.isEmpty())
         return {{"instances", h.list()}};
     if (op == "runs" && a.isEmpty())
@@ -88,6 +90,14 @@ int main(int argc, char **argv) {
     QJsonObject result;
     try {
         Host host{qEnvironmentVariable("QENGINE_ROOT", QDir::currentPath())};
+        if (a == QStringList{"run", "--list"} && !compact) {
+            for (auto v : host.list()) {
+                auto r = v.toObject();
+                printf("  %-24s device=%-7s ssh=%d\n", qPrintable(r["instance"].toString()),
+                       qPrintable(r["family"].toString()), r["ssh"].toInt());
+            }
+            return 0;
+        }
         result = execute(host, a);
     } catch (const Error &e) {
         result = {{"error", e.message}, {"exit", 1}};

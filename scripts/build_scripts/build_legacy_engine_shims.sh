@@ -9,6 +9,10 @@ IMG="${1:?rootfs image required}"
 STAGE="${2:?stage directory required}"
 DEBUGFS="$(command -v debugfs || echo /opt/homebrew/opt/e2fsprogs/sbin/debugfs)"
 mkdir -p "$STAGE/legacy/lib" "$STAGE/legacy/qt"
+# shellcheck source=build_job.sh
+. "$SCRIPT_DIR/build_job.sh"
+build_job_init
+trap 'build_job_finish $?' EXIT
 
 # debugfs dump does not follow symlinks. Select the real library names rather
 # than accidentally passing the text of a libc.so.6 symlink to the linker.
@@ -70,10 +74,12 @@ fi
 [ "$QMLROTATE_BUILD" = 0 ] || [ -s "$STAGE/legacy/include/QtCore/qglobal.h" ] || {
     echo "ERROR: this legacy firmware has no Qt development headers." >&2; exit 1; }
 
-docker pull -q --platform linux/arm/v7 debian:bookworm >/dev/null
-docker run --rm --platform linux/arm/v7 \
+IMAGE="$(build_image linux/arm/v7 debian:bookworm)"
+# shellcheck disable=SC2016
+build_docker_run legacy-shims --rm --platform linux/arm/v7 \
     -e LEGACY_ALSA="$LEGACY_ALSA" -e QMLROTATE_BUILD="$QMLROTATE_BUILD" \
-    -v "$REPO_ROOT/shims:/shims:ro" -v "$STAGE:/stage" debian:bookworm bash -c '
+    -v "$REPO_ROOT/shims:/shims:ro" -v "$STAGE:/stage" "$IMAGE" bash -c '
+    trap "chown -R $QENGINE_HOST_UID:$QENGINE_HOST_GID /stage 2>/dev/null || true" EXIT
     set -euo pipefail
     export DEBIAN_FRONTEND=noninteractive
     apt-get update -qq

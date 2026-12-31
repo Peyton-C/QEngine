@@ -15,7 +15,7 @@ $q capture "$id" screen.ppm
 $q stop "$id"
 ```
 
-Use an [existing instance](../scripts/build_scripts/INSTANCES.md). QEngine starts QEMU detached with disposable disks, software VNC and fresh loopback ports. The shell launcher selects the accelerator and constructs the QEMU command. A second process can use the run ID. `stop` quits QEMU immediately. On writable disks, shut down the guest first.
+Use an [existing instance](../scripts/build_scripts/INSTANCES.md). QEngine starts QEMU detached with disposable disks, software VNC and fresh loopback ports. The CLI, desktop and foreground launchers share the same QEMU command builder. Use `$q run --name jp24-check --dry-run` to inspect the foreground command without starting a guest. A second process can use the run ID. `stop` quits QEMU immediately. On writable disks, shut down the guest first.
 
 ## Commands
 Put `--json` before the command for one compact JSON result. Times are milliseconds. The guest commands need OpenSSH, Python 3 and the guest's serial login.

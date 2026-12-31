@@ -45,6 +45,8 @@ Add `-DQENGINE_DESKTOP_TESTS=ON` when configuring with Qt Test installed. Start 
 
 Run `build/desktop/desktop/desktop-check --library /path/to/JP24-update.img` from a separate checkout with an empty library and the usual build and boot prerequisites. It creates a temporary Prime 4 G2 instance, checks layout previews, boots before and after failed and cancelled rebuilds, enables MONTERO and removes the instance. Run `build/desktop/desktop/desktop-check --preferences` to check that settings survive a restart. The checks use their own settings.
 
+Run `build/desktop/desktop/desktop-check --rfb` to check pointer order and release against an idle VNC server, including a partial update and a dropped connection.
+
 Run `build/desktop/desktop/desktop-check --layouts` to render each panel and variant and check the screen-only fallback. It saves Prime 4 G2, MPC Live III and RANE SYSTEM ONE previews at two window sizes under `build/`, including the turned platter.
 
 Start disposable ACVG, NH08S and JP24 guests with MIDI enabled. Run `build/desktop/desktop/desktop-check --ownership ACVG_NAME NH08S_NAME JP24_NAME` from the checkout. It checks LCD input, competing CLI taps and switching guests while a test QMP connection stalls.

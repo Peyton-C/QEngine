@@ -7,6 +7,7 @@
 #include <QQmlContext>
 #include <QQuickStyle>
 #include <QQuickWindow>
+#include <QTcpServer>
 #include <QtTest>
 #include <ctime>
 #ifdef Q_OS_MACOS
@@ -83,8 +84,60 @@ static void checkSelection() {
         qFatal("Missed first matching frame swap");
 }
 
+// Leave the incremental request unanswered. Input and shutdown must work
+// even when the server is idle or has sent only part of a rectangle.
+static void checkRfb() {
+    QTcpServer server;
+    if (!server.listen(QHostAddress::LocalHost))
+        qFatal("Cannot listen for test viewer");
+    RfbClient client;
+    std::atomic<bool> failed{false};
+    for (bool drop : {false, true}) {
+        client.start({{"vnc", server.serverPort()}}, [] {}, [&](QString) { failed = true; });
+        if (!server.waitForNewConnection(2000))
+            qFatal("Viewer did not connect");
+        auto peer = server.nextPendingConnection();
+        peer->write("RFB 003.008\n");
+        peer->write(QByteArray::fromHex("0101 00000000 00040004") + QByteArray(20, 0));
+        peer->write(QByteArray::fromHex("00000001 00000000 00040004 00000000") + QByteArray(64, 0));
+        auto receive = [&](int n) {
+            if (!QTest::qWaitFor([&] { return peer->bytesAvailable() >= n; }, 2000))
+                qFatal("Missing RFB bytes");
+            return peer->read(n);
+        };
+        // Version, security, shared flag, format, encodings and two requests.
+        if (!receive(12 + 1 + 1 + 20 + 16 + 20).endsWith(QByteArray::fromHex("03010000000000040004")))
+            qFatal("Missing incremental request");
+        QTest::qWait(100);
+        if (peer->bytesAvailable() || client.updates != 1)
+            qFatal("Unsolicited idle traffic");
+        if (drop) {
+            peer->abort();
+            if (!QTest::qWaitFor([&] { return failed.load(); }, 2000))
+                qFatal("Peer disconnect missed");
+            client.disconnect();
+            continue;
+        }
+        peer->write(QByteArray::fromHex("00000001 0000"));
+        peer->flush();
+        client.sendPointer(.25, .5, true);
+        client.sendPointer(.25, .5, false);
+        client.sendPointer(.75, .25, true);
+        if (!client.flushPointer() || failed)
+            qFatal("Pointer queue did not drain");
+        client.disconnect();
+        if (receive(24) != QByteArray::fromHex("050100010002 050000010002 050100030001 050000030001"))
+            qFatal("Pointer order or final release incorrect");
+    }
+    qInfo() << "Idle RFB and disconnect checks passed";
+}
+
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
+    if (argc == 2 && QByteArray(argv[1]) == "--rfb") {
+        checkRfb();
+        return 0;
+    }
     QCoreApplication::setOrganizationName("QEngine");
     bool preferences = argc == 2 && QByteArray(argv[1]) == "--preferences";
     bool verify = argc == 2 && QByteArray(argv[1]) == "--verify-preferences";
@@ -372,6 +425,25 @@ int main(int argc, char **argv) {
                 if (down && !probe->sent && probe->ready && qAbs(x - 800) < 5 && qAbs(y - 160) < 5)
                     probe->sent = now();
             });
+        // A direct render-thread callback records the first matching swap.
+        // Wake the GUI loop on swaps, including ones queued before exec().
+        auto waitForSwap = [&](auto matches, int timeout) {
+            QEventLoop loop;
+            QTimer timer;
+            timer.setSingleShot(true);
+            QObject::connect(&timer, &QTimer::timeout, &loop, &QEventLoop::quit);
+            QObject::connect(
+                window, &QQuickWindow::frameSwapped, &loop,
+                [&] {
+                    if (matches())
+                        loop.quit();
+                },
+                Qt::QueuedConnection);
+            timer.start(timeout);
+            if (!matches())
+                loop.exec();
+            return matches();
+        };
         window->setProperty("screenOnly", true);
         auto expected = QEngine::Host{QDir::currentPath()}.status(argv[2]);
         if (!expected["snapshot"].toBool())
@@ -381,13 +453,13 @@ int main(int argc, char **argv) {
         if (run["id"] != QString::fromLocal8Bit(argv[2]))
             return 1;
         if (run["product"] != "JP24" || screen->guestWidth() != 1280 || screen->guestHeight() != 800 ||
-            !QTest::qWaitFor([&] { return probe->ready.load(); }, 5000))
+            !waitForSwap([&] { return probe->ready.load(); }, 5000))
             qFatal("Timed out waiting for initial JP24 selection");
         auto pt = screen->mapToScene(screen->mapFromGuestUv(800. / 1279, 160. / 799)).toPoint();
         QTest::mouseClick(window, Qt::LeftButton, {}, pt, 80);
         if (!probe->sent)
             qFatal("Selection pointer not dispatched");
-        bool ok = QTest::qWaitFor([&] { return probe->elapsed >= 0; }, 8000);
+        bool ok = waitForSwap([&] { return probe->elapsed >= 0; }, 8000);
         QJsonObject result{{"vnc_pointer_to_swap_ms",
                             ok ? QJsonValue(probe->elapsed.load() / 1000.) : QJsonValue::Null},
                            {"timeout", !ok}};

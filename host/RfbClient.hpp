@@ -1,5 +1,6 @@
 #pragma once
 #include "host.h"
+#include <QEventLoop>
 #include <QLockFile>
 #include <QRect>
 #include <QThread>
@@ -38,6 +39,8 @@ class RfbClient {
   private:
     std::unique_ptr<QThread> thread;
     std::mutex mutex;
+    QEventLoop *reader = nullptr; // Worker-owned, published only under mutex.
+    void wakeReader();
     QByteArray pixels;
     QSize size;
     QRect dirty;

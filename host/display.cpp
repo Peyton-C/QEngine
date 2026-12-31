@@ -21,15 +21,20 @@ struct Rfb {
     int width, height;
     QLockFile lock;
     std::function<void()> pump;
+    QEventLoop *reader = nullptr;
     QByteArray take(int n) {
         QByteArray result;
         while (result.size() < n) {
             if (pump)
                 pump();
-            if (!s.bytesAvailable() && !deadline.hasExpired() &&
-                !s.waitForReadyRead(pump ? 12 : deadline.remainingTime()) && pump &&
-                s.state() == QAbstractSocket::ConnectedState)
-                continue;
+            if (!s.bytesAvailable() && !deadline.hasExpired()) {
+                if (reader && s.state() == QAbstractSocket::ConnectedState) {
+                    reader->exec();
+                    continue;
+                }
+                if (!reader)
+                    s.waitForReadyRead(deadline.remainingTime());
+            }
             if (deadline.hasExpired() || !s.bytesAvailable())
                 throw Error{"display_timeout"};
             result += s.read(n - result.size());
@@ -386,6 +391,23 @@ void RfbClient::start(QJsonObject run, std::function<void()> frame, std::functio
         using namespace QEngine;
         try {
             Rfb client(run, true);
+            // The worker owns all socket I/O. Wait for either an RFB byte or
+            // queued input, even if an incremental request never gets a reply.
+            QEventLoop loop;
+            QTimer timeout;
+            timeout.setSingleShot(true);
+            timeout.setTimerType(Qt::PreciseTimer);
+            QObject::connect(&client.s, &QTcpSocket::readyRead, &loop, &QEventLoop::quit);
+            QObject::connect(&client.s, &QTcpSocket::disconnected, &loop, &QEventLoop::quit);
+            QObject::connect(&timeout, &QTimer::timeout, &loop, &QEventLoop::quit);
+            {
+                std::lock_guard guard(mutex);
+                reader = client.reader = &loop;
+            }
+            auto clear = qScopeGuard([&] {
+                std::lock_guard guard(mutex);
+                reader = nullptr;
+            });
             client.pump = [&] {
                 std::lock_guard guard(mutex);
                 for (auto e : queue)
@@ -412,7 +434,10 @@ void RfbClient::start(QJsonObject run, std::function<void()> frame, std::functio
                 // An idle screen may have no updates indefinitely. Keep pumping
                 // pointer events while waiting for the next rectangle.
                 client.deadline = QDeadlineTimer(incremental ? -1 : 10000);
+                if (!incremental)
+                    timeout.start(10000);
                 incremental = !client.frame(apply, incremental).isEmpty();
+                timeout.stop();
                 if (incremental) {
                     ++updates;
                     frame();
@@ -429,7 +454,11 @@ void RfbClient::disconnect() {
     if (!thread)
         return;
     releasePointer();
-    stopping = true;
+    {
+        std::lock_guard guard(mutex);
+        stopping = true;
+        wakeReader();
+    }
     thread->wait();
     thread.reset();
     std::lock_guard guard(mutex);
@@ -453,10 +482,17 @@ bool RfbClient::takeDirty(DirtyRegion &out, bool full) {
     dirty = {};
     return true;
 }
+void RfbClient::wakeReader() {
+    // Queuing also covers input arriving between pump() and exec().
+    if (reader)
+        QMetaObject::invokeMethod(reader, &QEventLoop::quit, Qt::QueuedConnection);
+}
 std::pair<int, int> RfbClient::sendPointer(double u, double v, bool down) {
     std::lock_guard guard(mutex);
     if (size.isEmpty())
         return {-1, -1};
+    if (queue.empty())
+        wakeReader();
     last = {qBound(0, int(u * size.width()), size.width() - 1),
             qBound(0, int(v * size.height()), size.height() - 1), down};
     if (!queue.empty() && queue.last().down == down)
@@ -468,6 +504,7 @@ std::pair<int, int> RfbClient::sendPointer(double u, double v, bool down) {
 void RfbClient::releasePointer() {
     std::lock_guard guard(mutex);
     if (last.down) {
+        wakeReader();
         last.down = false;
         queue.append(last);
     }

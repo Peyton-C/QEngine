@@ -18,7 +18,7 @@ Set `QENGINE_PANEL_CHECK=$PWD/build/desktop/desktop/desktop-check` and `QENGINE_
 
 The disposable guest restarts Engine with Qt renderer logging. `renderer.log` identifies the OpenGL renderer. `guest.json` counts DRM atomic submissions on single-screen JP24 when kernel tracing is available. `desktop.json` records VNC updates, Qt swaps, staging copies and bytes, process CPU time, resident memory and MIDI Play lamp latency. QEngine times the transition from a dim lamp to Play blue. `audio.log` holds the stereo checks.
 
-`selection.json` measures VNC pointer dispatch to the Qt frame swap that shows the track selection move from row one to row two. Both row backgrounds must change. The check reports a timeout after eight seconds.
+`selection.json` measures VNC pointer dispatch to the Qt frame swap that shows the track selection move from row one to row two. Both row backgrounds must change. The check waits for the matching frame swap in the Qt event loop and reports a timeout after eight seconds. Offscreen swaps exclude physical display latency.
 
 With the desktop check configured, run `scripts/test/playback.py jp24-check --display egl-vnc --latency` to measure eight pairs of idle and warm taps. QEngine resets the selection before each tap and waits five seconds before the idle samples. It checks that the guest keeps the QEMU USB Tablet awake and writes the USB power states and pointer-to-swap times to `selections.json`. Rebuild older instances with `--force` first.
 

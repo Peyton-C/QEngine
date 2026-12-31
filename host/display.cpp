@@ -276,16 +276,12 @@ void tap(const QJsonObject &r, int x, int y, int ms, const Cancel &cancel, int h
 
 // Resolve the same deck template and per-instance patches used by the panel.
 QJsonObject press(const QJsonObject &r, QString name, int ms, const Cancel &cancel) {
-    const bool akai = r["product"] == "ACVG";
-    if (!r.contains("midi") || (!akai && r["product"] != "JP24"))
+    LayoutCatalog catalog(QDir(r["directory"].toString()).absoluteFilePath("../../../layouts"));
+    auto product = r["product"].toString();
+    if (!r.contains("midi") || !catalog.names.contains(product))
         throw Error{"no_panel"};
-    Layout layout;
-    std::string error;
-    auto path = QDir(r["directory"].toString())
-                    .absoluteFilePath(akai ? "../../../layouts/mpclive3.json"
-                                           : "../../../layouts/prime4g2.json");
-    if (!loadLayout(path.toStdString(), layout, error))
-        throw Error{QString::fromStdString(error)};
+    const auto &layout = catalog.panels[catalog.names[product]];
+    const bool akai = layout.ccLamps;
     const auto *control = layout.findElement(name.toStdString());
     if (!control)
         throw Error{"invalid_control"};

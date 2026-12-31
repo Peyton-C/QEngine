@@ -32,7 +32,7 @@ Put `--json` before the command for one compact JSON result. Times are milliseco
 | `put ID LOCAL /remote`, `get ID /remote LOCAL` | Copy one file |
 | `capture ID FILE.ppm [HEAD]` | Capture a zero-based software head or the single VNC display for Legacy Engine and egl-vnc |
 | `tap ID X Y [MS] [--head N]` | Tap in guest pixels. JP22 uses head 0 for Deck 1, 1 for the primary centre screen and 2 for Deck 2. VNC shows Deck 1. Use software VNC for per-head capture and taps. |
-| `press ID CONTROL [MS]` | Press a JP24 deck note such as `deck1.play`, `deck2.cue` or `deck1.jog`. On MPC Live III, `play` returns the replayed CC button states and SysEx pad colours from before the press. Lamps alone cannot confirm audio. |
+| `press ID CONTROL [MS]` | Press a mapped MIDI note from the product layout, such as JP24’s `deck1.play`, `deck2.cue` or `deck1.jog`. On MPC Live III, `play` returns the replayed CC button states and SysEx pad colours from before the press. Lamps alone cannot confirm audio. |
 
 Press and tap durations run from 10 to 5000 ms. A competing writer gets `input_busy`. Legacy Engine accepts one viewer, so a competing CLI capture or tap gets `display_busy`. QEngine stores metadata, logs and the SSH key in `build/runs/<id>/`. Keep that directory private. See the [playback check](../scripts/test/README.md) for the two-deck run.
 

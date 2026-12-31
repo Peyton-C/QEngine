@@ -1,6 +1,7 @@
 #pragma once
 
 #include <QJsonObject>
+#include <QMap>
 #include <QPointF>
 #include <QRectF>
 #include <QString>
@@ -68,3 +69,11 @@ bool flag(const QJsonObject &p, const char *key, bool fallback = false);
 std::string str(const QJsonObject &p, const char *key, const char *fallback = "");
 Vec2 vec2(const QJsonObject &p, const char *key, Vec2 fallback = {0.0f, 0.0f});
 Vec4 rect(const QJsonObject &p, const char *key);
+
+// Variant keys are product codes. A variant inherits the base drawing, not
+// its product association.
+struct LayoutCatalog {
+    QMap<QString, Layout> panels;
+    QMap<QString, QString> names;
+    explicit LayoutCatalog(QString directory);
+};

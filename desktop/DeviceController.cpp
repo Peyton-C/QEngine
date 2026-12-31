@@ -5,22 +5,10 @@ using namespace QEngine;
 #ifdef Q_OS_MACOS
 void detentHaptic();
 #endif
-DeviceController::DeviceController(QString root) : host{root} {
-    std::string error;
-    if (!loadLayout((root + "/layouts/prime4g2.json").toStdString(), layout, error))
-        throw Error{QString::fromStdString(error)};
+DeviceController::DeviceController(QString root) : host{root}, catalog(root + "/layouts") {
     products = host.products().toVariantList();
-    QDir dir(root + "/layouts");
-    for (const auto &file : dir.entryList({"*.json"}, QDir::Files)) {
-        QFile json(dir.filePath(file));
-        if (json.open(QIODevice::ReadOnly)) {
-            auto name = QJsonDocument::fromJson(json.readAll()).object()["name"].toString();
-            if (!name.isEmpty())
-                layoutFiles[name] = json.fileName();
-        }
-    }
-    layouts = layoutFiles.keys();
-    loadPanel(layout);
+    layouts = catalog.panels.keys();
+    loadPanel({});
     connect(&midi, &QTcpSocket::readyRead, this, &DeviceController::receive);
     connect(&midi, &QTcpSocket::connected, this, &DeviceController::changed);
     connect(&midi, &QTcpSocket::disconnected, this, [this] {
@@ -94,6 +82,8 @@ void DeviceController::applySnapshot() {
             auto name = row["instance"].toString();
             if (selected.isEmpty() && preview.isEmpty())
                 selected = name;
+            if (name == selected)
+                loadPanel(catalog.names.value(row["product"].toString()));
             row["running"] = false;
             for (auto item : runs) {
                 auto r = item.toObject();
@@ -116,17 +106,16 @@ void DeviceController::select(QString name) {
     if (busy)
         return;
     detach();
-    if (!preview.isEmpty()) {
-        preview.clear();
-        loadPanel(layout);
-    }
+    preview.clear();
     selected = name;
     message.clear();
-    for (const auto &entry : instances) {
-        auto row = entry.toMap();
-        if (row["instance"] == name && row.contains("session"))
-            bind(QJsonObject::fromVariantMap(row["session"].toMap()));
-    }
+    QVariantMap row;
+    for (const auto &entry : instances)
+        if (entry.toMap()["instance"] == name)
+            row = entry.toMap();
+    loadPanel(catalog.names.value(row["product"].toString()));
+    if (row.contains("session"))
+        bind(QJsonObject::fromVariantMap(row["session"].toMap()));
     emit changed();
     refresh();
 }
@@ -247,8 +236,12 @@ void DeviceController::control(bool take) {
 void DeviceController::release() {
     emit releaseInputsRequested();
     const auto notes = held;
-    for (const auto &id : notes)
-        note(id, false);
+    for (const auto &id : notes) {
+        if (id.startsWith("touch:"))
+            touchEncoder(id.mid(6), false);
+        else
+            note(id, false);
+    }
     viewer.releasePointer();
 }
 void DeviceController::contact(int slot, double u, double v, bool down) {
@@ -291,6 +284,23 @@ void DeviceController::send(int status, int key, int value) {
     if (log.size() > 10)
         log.removeLast();
 }
+void DeviceController::touchEncoder(QString id, bool down) {
+    auto token = "touch:" + id;
+    if ((down && !writing()) || held.contains(token) == down)
+        return;
+    auto e = layout.findElement(id.toStdString());
+    if (!e)
+        return;
+    auto m = e->p["midi"].toObject();
+    int key = m["touch"].toInt(-1);
+    if (key < 0)
+        return;
+    if (down)
+        held.insert(token);
+    else
+        held.remove(token);
+    send((down ? 0x90 : 0x80) | m["ch"].toInt(layout.midiChannel), key, down ? 127 : 0);
+}
 void DeviceController::note(QString id, bool down) {
     if ((down && !writing()) || held.contains(id) == down)
         return;
@@ -321,7 +331,13 @@ void DeviceController::move(QString id, double value) {
     auto m = e->p["midi"].toObject();
     int status = 0xb0 | m["ch"].toInt(layout.midiChannel);
     auto cc = m["cc"];
-    if (m["relative"].toBool()) {
+    if (e->kind == "switch" && m.contains("note")) {
+        auto values = m["values"].toArray();
+        note(id, values.isEmpty() ? value >= .5
+                                  : values.at(qRound(value * (values.size() - 1))).toInt() > 0);
+        return;
+    }
+    if (e->kind == "encoder" || m["relative"].toBool()) {
         for (int i = 0; i < qMin(64, qAbs(qRound(value))); i++)
             send(status, cc.toInt(), value > 0 ? 1 : 127);
         return;
@@ -355,7 +371,14 @@ void DeviceController::receive() {
         int ch = status & 15, note = -1;
         QString color;
         bool lit = false;
-        if (len == 15 && b.startsWith(QByteArray::fromHex("f000020b7f14030005"))) {
+        if (len == 12 && b[1] == 0x47 && b[4] == 0x65 && b[5] == 0 && b[6] == 4) {
+            // Akai addresses each pad quadrant independently of the note channel.
+            auto level = [](quint8 v) { return pow(v / 127., 1. / 2.2); };
+            auto c = QColor::fromRgbF(level(b[8]), level(b[9]), level(b[10]));
+            emit lamp(16, b[7], c.name(), c.value() > 0);
+            continue;
+        } else if (len == 15 && b.startsWith(QByteArray::fromHex("f000020b7f")) &&
+                   b.mid(6, 3) == QByteArray::fromHex("030005")) {
             ch = b[9];
             note = b[10];
             auto level = [](quint8 v) { return pow(v / 127., 1. / 3.5); };
@@ -366,8 +389,11 @@ void DeviceController::receive() {
             note = b[1];
             lit = status >= 0x90 && b[2];
         }
-        if ((status & 0xf0) == 0xb0 && len == 3)
+        if ((status & 0xf0) == 0xb0 && len == 3) {
             emit level(ch, b[1], b[2]);
+            if (layout.ccLamps)
+                emit lamp(ch, b[1], {}, b[2] > 1);
+        }
         if (note < 0)
             continue;
         if (play.isValid() && ch == playChannel && note == playNote) {
@@ -433,8 +459,17 @@ void DeviceController::media(QUrl file) {
     emit changed();
 }
 
-void DeviceController::loadPanel(const Layout &source) {
+void DeviceController::loadPanel(QString name) {
+    if (panel.contains("name") && panel["name"] == name)
+        return;
+    layout = catalog.panels.value(name);
+    const auto &source = layout;
+    mapped = false;
     panel.clear();
+    panel["name"] = name;
+    panel["labelSize"] = source.labelSize;
+    panel["textScale"] = source.textScale;
+    panel["lcd"] = QVariantList{0, 0, 100, 100};
     QVariantList art, controls;
     for (auto &face : source.faces)
         if (!face.body["none"].toBool()) {
@@ -448,9 +483,12 @@ void DeviceController::loadPanel(const Layout &source) {
         map["id"] = QString::fromStdString(e.id);
         if (e.kind == "lcd")
             panel["lcd"] = map["rect"];
-        else if (e.p.contains("midi"))
+        else if (e.kind == "button" || e.kind == "pad" || e.kind == "knob" || e.kind == "encoder" ||
+                 e.kind == "jog" || e.kind == "meter" || e.kind == "fader" || e.kind == "switch" ||
+                 e.kind == "led" || e.kind == "footswitch") {
+            mapped |= e.p.contains("midi");
             controls.append(map);
-        else
+        } else
             art.append(map);
     }
     panel["art"] = art;
@@ -458,6 +496,12 @@ void DeviceController::loadPanel(const Layout &source) {
     panel["width"] = source.size.x;
     panel["height"] = source.size.y;
     panel["channel"] = source.midiChannel;
-    panel["bezel"] = source.bezel.toVariantMap();
+    auto bezel = source.bezel.toVariantMap();
+    if (!bezel.contains("bands")) {
+        auto body = source.faces.empty() ? QJsonObject{} : source.faces.front().body;
+        bezel["bands"] = QVariantList{QVariant(QVariantList{body["color"].toString("#25282e"), 1})};
+        bezel["edge"] = body["edge"].toString("#34363d");
+    }
+    panel["bezel"] = bezel;
     emit panelChanged();
 }

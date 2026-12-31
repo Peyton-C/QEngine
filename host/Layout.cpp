@@ -1,4 +1,6 @@
 #include "Layout.hpp"
+#include <QDebug>
+#include <QDir>
 
 #include <QFile>
 #include <QJsonArray>
@@ -393,4 +395,31 @@ Vec4 rect(const QJsonObject &p, const char *key) {
         }
     }
     return {0.0f, 0.0f, 0.0f, 0.0f};
+}
+
+LayoutCatalog::LayoutCatalog(QString directory) {
+    QDir dir(directory);
+    for (const auto &file : dir.entryList({"*.json"}, QDir::Files)) {
+        auto path = dir.filePath(file).toStdString();
+        auto add = [&](std::string code) {
+            Layout source;
+            std::string error;
+            if (!loadLayout(path, source, error, code)) {
+                qWarning() << QString::fromStdString(error);
+                return std::vector<std::string>{};
+            }
+            auto name = QString::fromStdString(source.name);
+            if (code.empty()) {
+                for (const auto &product : source.products)
+                    names[QString::fromStdString(product)] = name;
+            } else {
+                names[QString::fromStdString(code)] = name;
+            }
+            auto variants = source.variants;
+            panels.insert(name, std::move(source));
+            return variants;
+        };
+        for (const auto &code : add({}))
+            add(code);
+    }
 }

@@ -14,7 +14,9 @@ scripts/test/playback.py jp24-check --prepare
 
 Run `scripts/test/playback.py jp24-check` for each check. QEMU uses `-snapshot`. The driver selects a track by touch, loads both decks, checks their Play lamps and measures each deck alone for five seconds and both together for 60. Each run keeps its logs, screenshots and capture under `build/runs/<id>/`.
 
-Set `QENGINE_PANEL_CHECK=$PWD/build/desktop/desktop/desktop-check` to click Play through the [Qt Quick desktop](../../docs/DESKTOP.md) during the same test. Set `QENGINE_CLI=$PWD/build/desktop/qengine` to use its matching CLI.
+Set `QENGINE_PANEL_CHECK=$PWD/build/desktop/desktop/desktop-check` and `QENGINE_CLI=$PWD/build/desktop/qengine` to use the [Qt Quick desktop](../../docs/DESKTOP.md). The desktop presses Play, turns the jog during playback and waits for pitch to settle. It stays attached through the 60-second mix and moves the unloaded channel faders. Add `--display egl-vnc` to check virgl. The test fails on a display or renderer fallback.
+
+The disposable guest restarts Engine with Qt renderer logging. `renderer.log` identifies the OpenGL renderer. `guest.json` counts DRM atomic submissions on single-screen JP24 when kernel tracing is available. `desktop.json` records VNC updates, Qt swaps, staging copies and bytes, process CPU time, resident memory and Play feedback latency. `audio.log` holds the stereo checks.
 
 `wavcheck.py --expect` checks both channels every 50 ms. Each tone must reach 1% of full scale and stay within 1 Hz. The other deck must stay below 0.5% during a solo. A peak error above 30% of the fitted signal's RMS fails the check.
 

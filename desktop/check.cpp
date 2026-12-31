@@ -8,6 +8,27 @@
 #include <QQuickStyle>
 #include <QQuickWindow>
 #include <QtTest>
+#include <ctime>
+#ifdef Q_OS_MACOS
+#include <mach/mach.h>
+#endif
+
+static qint64 residentBytes() {
+#ifdef Q_OS_MACOS
+    mach_task_basic_info_data_t info{};
+    mach_msg_type_number_t count = MACH_TASK_BASIC_INFO_COUNT;
+    if (task_info(mach_task_self(), MACH_TASK_BASIC_INFO, reinterpret_cast<task_info_t>(&info),
+                  &count) == KERN_SUCCESS)
+        return info.resident_size;
+#elif defined(Q_OS_LINUX)
+    QFile status("/proc/self/status");
+    if (status.open(QFile::ReadOnly))
+        for (auto line : status.readAll().split('\n'))
+            if (line.startsWith("VmRSS:"))
+                return line.simplified().split(' ').at(1).toLongLong() * 1024;
+#endif
+    return -1;
+}
 
 static QQuickItem *findItem(QQuickItem *parent, QString name) {
     if (parent->objectName() == name)
@@ -82,6 +103,55 @@ int main(int argc, char **argv) {
             if (QProcess::execute(app.applicationFilePath(), {"--verify-preferences"}) != 0)
                 qFatal("Preferences check failed");
         }
+        return 0;
+    }
+    if (argc == 2 && QByteArray(argv[1]) == "--layouts") {
+        auto names = device.property("layouts").toStringList();
+        const auto root = QDir::currentPath();
+        LayoutCatalog catalog(root + "/layouts");
+        if (catalog.names.value("NH08S") != "Mixstream Pro+" ||
+            catalog.names.value("JC11S") != "Prime 4+" ||
+            catalog.names.value("ACVG") != "MPC Live III" ||
+            catalog.names.value("RMZ2") != "RANE SYSTEM ONE")
+            qFatal("Incorrect product or variant association");
+        for (const auto &name : names) {
+            device.showLayout(name);
+            QTest::qWait(100);
+            auto data = device.property("panel").toMap();
+            if (data["name"] != name || data["lcd"].toList().size() != 4 ||
+                data["controls"].toList().isEmpty() || data["bezel"].toMap()["bands"].toList().isEmpty())
+                qFatal("Missing layout %s", qPrintable(name));
+            if (name == "Prime 4 G2" || name == "MPC Live III" || name == "RANE SYSTEM ONE") {
+                for (int width : {1500, 2400}) {
+                    window->resize(width, width * 16 / 25);
+                    QTest::qWait(300);
+                    auto prefix = "build/" + name + "-" + QString::number(width);
+                    window->grabWindow().save(prefix + ".png");
+                    if (name == "RANE SYSTEM ONE") {
+                        auto jog = item("deck1.platter");
+                        auto pt =
+                            jog->mapToScene(QPointF(jog->width() * .85, jog->height() * .5)).toPoint();
+                        double start = jog->property("turns").toDouble();
+                        QTest::mousePress(window, Qt::LeftButton, {}, pt);
+                        auto end =
+                            jog->mapToScene(QPointF(jog->width() * .5, jog->height() * .85)).toPoint();
+                        for (int step = 1; step <= 10; ++step) {
+                            QTest::mouseMove(window, pt + (end - pt) * step / 10);
+                            QTest::qWait(18);
+                        }
+                        QTest::qWait(150);
+                        QTest::mouseRelease(window, Qt::LeftButton, {}, end);
+                        if (std::abs(jog->property("turns").toDouble() - start) < .15)
+                            qFatal("Platter did not turn");
+                        window->grabWindow().save(prefix + "-turned.png");
+                    }
+                }
+            }
+        }
+        device.select("no-such-product");
+        if (window->property("panelMode").toBool() || !screen->isVisible())
+            qFatal("Unknown product lost screen fallback");
+        qInfo() << "Rendered layouts" << names.size();
         return 0;
     }
     if (argc == 1)
@@ -252,7 +322,10 @@ int main(int argc, char **argv) {
         };
         for (int i : {2, 3}) {
             attach(argv[i]);
-            if (!device.runInfo().contains("midi") ||
+            if (!window->property("panelMode").toBool() ||
+                device.property("panel").toMap()["name"] !=
+                    (i == 2 ? "MPC Live III" : "Mixstream Pro+") ||
+                !device.runInfo().contains("midi") ||
                 device.runInfo()["product"] != (i == 2 ? "ACVG" : "NH08S"))
                 qFatal("Expected MIDI-capable ACVG and NH08S");
             tap();
@@ -295,12 +368,12 @@ int main(int argc, char **argv) {
         qInfo() << "Ownership and polling passed, longest GUI tick (ms)" << longest;
         return 0;
     }
-    auto drag = [&](QString name) {
+    auto drag = [&](QString name, int direction = 1) {
         auto target = item(name);
         auto at = target->mapToScene(QPointF(target->width() * .8, target->height() * .5)).toPoint();
         QTest::mousePress(window, Qt::LeftButton, {}, at);
         for (int i = 1; i <= 30; i++) {
-            QTest::mouseMove(window, at + QPoint(-i, i * 2));
+            QTest::mouseMove(window, at + QPoint(-i, direction * i * 2));
             QTest::qWait(16);
         }
         if (!target->property("held").toBool())
@@ -321,6 +394,16 @@ int main(int argc, char **argv) {
             return 1;
         }
         auto button = item(control);
+        // JP24 blinks Play while paused. During its bright phase Engine can
+        // keep the same colour without sending a new MIDI message on resume.
+        if (QByteArray(argv[4]) == "mix" &&
+            !QTest::qWaitFor(
+                [&] {
+                    return !button->property("lit").toBool() ||
+                           button->property("light").value<QColor>().value() < 240;
+                },
+                3000))
+            qFatal("Paused Play lamp did not dim");
         auto position = button->mapToScene(button->boundingRect().center()).toPoint();
         QTest::mousePress(window, Qt::LeftButton, {}, position);
         QTest::qWait(120);
@@ -330,6 +413,92 @@ int main(int argc, char **argv) {
                 << device.diagnostics();
         bool ok = device.writing() && (QByteArray(argv[4]) == "pause" ||
                                        (button->property("lit").toBool() && device.feedbackMs() >= 0));
+        if (ok && QByteArray(argv[4]) == "mix") {
+            // Scratching a playing deck intentionally changes pitch. Measure
+            // the jog during playback, then let it settle before starting the
+            // uninterrupted tone check. Channels 3 and 4 remain unloaded.
+            auto folder = device.runInfo()["directory"].toString() + "/";
+            auto jog = item("deck1.jog");
+            auto turn = jog->property("turns").toDouble();
+            auto idle = std::clock();
+            QTest::qWait(2000);
+            auto idleCpu = double(std::clock() - idle) / CLOCKS_PER_SEC;
+            swaps = 0;
+            QElapsedTimer motion;
+            motion.start();
+            auto activeCpu = std::clock();
+            drag("deck1.jog");
+            QTest::mouseRelease(window, Qt::LeftButton);
+            auto jogTime = motion.elapsed();
+            auto jogCpu = double(std::clock() - activeCpu) / CLOCKS_PER_SEC;
+            int jogFrames = swaps.load();
+            if (jog->property("turns").toDouble() == turn || jog->property("held").toBool() ||
+                !jogFrames)
+                qFatal("Jog did not turn and release");
+            QTest::qWait(5000);
+            auto initial = screen->uploadStats();
+            auto updates = device.rfb().updates.load();
+            swaps = 0;
+            QElapsedTimer timer;
+            timer.start();
+            auto cpu = std::clock();
+            if (!QFile(folder + "mix.ready").open(QIODevice::WriteOnly))
+                return 1;
+            int gestures = 0;
+            auto lastSwap = 0;
+            qint64 progress = 0;
+            auto lastUpdate = updates;
+            while (!QFile::exists(folder + "mix.done") && timer.elapsed() < 85000) {
+                const auto elapsed = timer.elapsed();
+                if (elapsed >= 5000 + gestures * 14000 && gestures < 4) {
+                    auto start = timer.elapsed();
+                    int frames = swaps.load();
+                    for (auto name : {"ch3.volume", "ch4.volume"}) {
+                        auto target = item(name);
+                        drag(name, gestures % 2 ? -1 : 1);
+                        auto end = target->property("value").toDouble();
+                        QTest::mouseRelease(window, Qt::LeftButton);
+                        if (std::abs(end - .5) < .25 || target->property("held").toBool())
+                            qFatal("No motion or stuck control: %s (%f)", name, end);
+                    }
+                    qInfo() << "Gesture ms" << timer.elapsed() - start << "swaps"
+                            << swaps.load() - frames;
+                    ++gestures;
+                }
+                QTest::qWait(1000);
+                if (!device.writing() || device.runInfo()["id"] != id)
+                    return 1;
+                if (swaps.load() != lastSwap && device.rfb().updates.load() != lastUpdate) {
+                    progress = timer.elapsed();
+                    lastSwap = swaps.load();
+                    lastUpdate = device.rfb().updates.load();
+                }
+                if (timer.elapsed() - progress > 8000)
+                    qFatal("Desktop frame stream stalled");
+            }
+            auto stats = screen->uploadStats();
+            QJsonObject summary{{"milliseconds", timer.elapsed()},
+                                {"cpu_seconds", double(std::clock() - cpu) / CLOCKS_PER_SEC},
+                                {"vnc_updates", qint64(device.rfb().updates.load() - updates)},
+                                {"swaps", swaps.load()},
+                                {"copies", qint64(stats.stagingCopies - initial.stagingCopies)},
+                                {"bytes", qint64(stats.pixelsUploaded - initial.pixelsUploaded) * 4},
+                                {"rss_bytes", residentBytes()},
+                                {"idle_2s_cpu_seconds", idleCpu},
+                                {"jog_cpu_seconds", jogCpu},
+                                {"jog_swaps", jogFrames},
+                                {"jog_ms", jogTime},
+                                {"play_ms", device.feedbackMs()},
+                                {"gestures", gestures}};
+            QFile results(folder + "desktop.json");
+            if (!results.open(QIODevice::WriteOnly))
+                return 1;
+            results.write(QJsonDocument(summary).toJson());
+            qInfo() << summary;
+            window->grabWindow().save(folder + "desktop.png");
+            ok = QFile::exists(folder + "mix.done") && gestures == 4 && timer.elapsed() >= 60000 &&
+                 lastSwap > 0 && lastUpdate > updates;
+        }
         device.control(false);
         return ok ? 0 : 1;
     }
@@ -527,8 +696,9 @@ int main(int argc, char **argv) {
     qInfo() << "RHI" << stats.usedRhiPartialUpload << "uploads" << stats.fullUploads
             << stats.partialUploads << "bytes" << stats.pixelsUploaded * 4 << "copies"
             << stats.stagingCopies << "last ms" << stats.lastUploadMs;
+    QPointer<QQuickItem> oldJog = item("deck1.jog");
     attach(argv[2]);
-    if (item("deck1.jog")->property("held").toBool())
+    if (oldJog && oldJog->property("held").toBool())
         qFatal("Held after switch");
     QTest::mouseRelease(window, Qt::LeftButton);
     QTest::qWait(500);

@@ -28,7 +28,7 @@ ApplicationWindow {
     property bool full: visibility === Window.FullScreen
     property bool reveal: false
     property var row: device.instances.find(i => i.instance === device.selected) || {}
-    property bool panelMode: !!device.preview || (row.product === "JP24" && !screenOnly)
+    property bool panelMode: !!device.panel.name && (!!device.preview || !screenOnly)
     property bool running: !!device.run.id
     Settings {
         id: prefs
@@ -179,7 +179,7 @@ ApplicationWindow {
             }
             Tool {
                 text: win.panelMode ? "Screen" : "Panel"
-                enabled: win.row.product === "JP24"
+                enabled: !!device.panel.name && !device.preview
                 onClicked: win.screenOnly = !win.screenOnly
             }
             Tool {
@@ -260,12 +260,21 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 width: lcd.width + 18
                 height: lcd.height + 18
-                color: win.row.product === "JP24" ? device.panel.bezel.bands?.[1][0] || "#25282e" : "#25282e"
-                Rectangle {
-                    visible: win.row.product === "JP24" && !!device.panel.bezel.bands
-                    width: parent.width
-                    height: !visible ? 0 : parent.height * device.panel.bezel.bands[0][1] / (device.panel.bezel.bands[0][1] + device.panel.bezel.bands[1][1])
-                    color: visible ? device.panel.bezel.bands[0][0] : "transparent"
+                color: device.panel.bezel.edge
+                ColumnLayout {
+                    anchors.fill: parent
+                    anchors.margins: 1
+                    spacing: 0
+                    Repeater {
+                        model: device.panel.bezel.bands
+                        Rectangle {
+                            required property var modelData
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            Layout.preferredHeight: modelData[1]
+                            color: modelData[0]
+                        }
+                    }
                 }
             }
             GuestScreenItem {

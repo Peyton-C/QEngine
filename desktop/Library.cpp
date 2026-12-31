@@ -7,19 +7,13 @@
 using namespace QEngine;
 
 void DeviceController::showLayout(QString name) {
-    if (busy || !layoutFiles.contains(name))
+    if (busy || !catalog.panels.contains(name))
         return;
-    Layout source;
-    std::string error;
-    if (!loadLayout(layoutFiles[name].toStdString(), source, error)) {
-        fail(QString::fromStdString(error));
-        return;
-    }
     detach();
     selected.clear();
     message.clear();
     preview = name;
-    loadPanel(source);
+    loadPanel(name);
     emit changed();
 }
 

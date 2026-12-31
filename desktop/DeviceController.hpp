@@ -48,6 +48,7 @@ class DeviceController : public QObject {
     Q_INVOKABLE void control(bool take);
     Q_INVOKABLE void release();
     Q_INVOKABLE void note(QString id, bool down);
+    Q_INVOKABLE void touchEncoder(QString id, bool down);
     Q_INVOKABLE void move(QString id, double value);
     Q_INVOKABLE void pulse();
     Q_INVOKABLE void media(QUrl file);
@@ -68,7 +69,7 @@ class DeviceController : public QObject {
     void statsChanged();
 
   private:
-    bool usesPanel() const { return current["product"] == "JP24" && current.contains("midi"); }
+    bool usesPanel() const { return mapped && current.contains("midi"); }
     struct Snapshot {
         QJsonArray runs, list;
         QString error;
@@ -84,10 +85,11 @@ class DeviceController : public QObject {
     void send(int status, int key, int value);
     void fail(QString error);
     QEngine::Host host;
-    void loadPanel(const Layout &source);
+    void loadPanel(QString name);
+    LayoutCatalog catalog;
+    bool mapped = false;
     Layout layout;
     QStringList layouts;
-    QMap<QString, QString> layoutFiles;
     QVariantList products;
     QString preview, accelerator, buildName, buildLog, removing;
     std::atomic_bool cancelRequested{false};

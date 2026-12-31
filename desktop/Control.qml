@@ -7,7 +7,13 @@ Item {
     required property real scaleFactor
     required property real sensitivity
     readonly property var e: modelData
-    readonly property var m: e.midi
+    readonly property var m: e.midi || ({})
+    readonly property bool vinyl: jog && e.style === "vinyl"
+    readonly property bool preview: !!device.preview || !device.run.id
+    readonly property bool paddle: e.kind === "switch"
+    readonly property bool rubber: e.kind === "pad"
+    readonly property color cap: e.cap || e.lever || "#26282e"
+    property var quarters: []
     readonly property bool jog: e.kind === "jog"
     readonly property bool encoder: e.kind === "encoder"
     readonly property bool knob: e.kind === "knob" || encoder
@@ -16,7 +22,8 @@ Item {
     readonly property bool meter: e.kind === "meter"
     readonly property real s: scaleFactor
     readonly property real diameter: typeof e.size === "number" ? e.size : 0
-    property real value: e.value ?? .5
+    readonly property real initialValue: paddle ? (e.value || 0) / ((e.positions || 2) - 1) : e.value ?? .5
+    property real value: initialValue
     property real turns: 0
     property real velocity: 0
     property real lastTime: 0
@@ -29,9 +36,9 @@ Item {
     property bool lit: !device.writing && !!e.lit
     property color light: e.lamp || e.halo || e.ring || e.color || "#81b5ff"
     property int bars: 0
-    objectName: e.id
-    width: s * (meter ? e.rect[2] : fader ? horizontal ? e.length : 15 : diameter || e.size[0])
-    height: s * (meter ? e.rect[3] : fader ? horizontal ? 15 : e.length : diameter || e.size[1])
+    objectName: e.id || ""
+    width: s * (meter ? e.rect[2] : fader ? horizontal ? e.length : 15 : diameter || e.size?.[0] || 10)
+    height: s * (meter ? e.rect[3] : fader ? horizontal ? 15 : e.length : diameter || e.size?.[1] || 10)
     x: meter ? e.rect[0] * s : e.at[0] * s - width / 2
     y: meter ? e.rect[1] * s : e.at[1] * s - height / 2
     function stop() {
@@ -45,7 +52,7 @@ Item {
         function onInstanceChanged() {
             control.stop();
             control.turns = 0;
-            control.value = e.value ?? .5;
+            control.value = initialValue;
             control.light = e.lamp || e.halo || e.ring || e.color || "#81b5ff";
         }
         function onReleaseInputsRequested() {
@@ -56,17 +63,29 @@ Item {
             if (!device.writing) {
                 control.lit = !!e.lit;
                 control.bars = 0;
+                control.quarters = [];
             }
         }
         function onLevel(ch, address, v) {
             if (meter && ch === (m.ch ?? device.panel.channel) && address === m.cc)
-                control.bars = Math.round(v * e.segments / 127);
+                control.bars = m.levels ? Math.max(0, m.levels.filter(t => v >= t).length - 1) : Math.round(v * e.segments / 127);
         }
         function onLamp(ch, address, color, on) {
-            if (ch !== (m.lamp_ch ?? m.ch ?? device.panel.channel))
+            if (ch !== (m.pad !== undefined ? 16 : m.lamp_ch ?? m.ch ?? device.panel.channel))
                 return;
-            let n = m.lamp ?? m.note;
-            if (Array.isArray(n) ? !n.includes(address) : n !== address)
+            if (m.lamp_type === "note" && color || m.lamp_type === "rgb" && !color)
+                return;
+            const n = m.pad ?? m.lamp ?? m.note;
+            if (Array.isArray(n)) {
+                const i = n.indexOf(address);
+                if (i >= 0) {
+                    let parts = control.quarters.slice();
+                    parts[i] = on ? color || light : "#191a1d";
+                    control.quarters = parts;
+                }
+                return;
+            }
+            if (n !== address)
                 return;
             control.lit = on;
             if (on && color)
@@ -113,7 +132,7 @@ Item {
     ContactItem {
         id: pointer
         anchors.fill: parent
-        enabled: device.writing && !control.meter && e.kind !== "led"
+        enabled: (control.preview || (device.writing && (!!e.midi || vinyl))) && !control.meter && e.kind !== "led"
         onBegan: (slot, p) => {
             control.stop();
             control.held = true;
@@ -122,8 +141,15 @@ Item {
             control.pressY = p.y;
             control.lastTime = Date.now();
             control.lastAngle = Math.atan2(p.y - height / 2, p.x - width / 2);
-            if (!encoder)
+            if (encoder && m.touch !== undefined)
+                device.touchEncoder(e.id, true);
+            if (!encoder && !paddle && m.note !== undefined)
                 device.note(e.id, true);
+            if (paddle) {
+                const steps = (e.positions || m.values?.length || 2) - 1;
+                const v = width > height ? p.x / width : 1 - p.y / height;
+                control.position(Math.round(v * steps) / steps);
+            }
             if (fader)
                 control.position(horizontal ? p.x / width : 1 - p.y / height);
         }
@@ -133,7 +159,12 @@ Item {
             control.held = false;
             if (!canceled && encoder && !control.moved)
                 device.note(e.id, true);
-            device.note(e.id, false);
+            if (paddle && e.lever)
+                control.position(control.initialValue);
+            else if (!paddle && m.note !== undefined)
+                device.note(e.id, false);
+            if (encoder && m.touch !== undefined)
+                device.touchEncoder(e.id, false);
             if (canceled)
                 control.stop();
             else if (jog && Date.now() - control.lastTime < 75 && Math.abs(control.velocity) > .1)
@@ -163,7 +194,7 @@ Item {
         }
     }
     WheelHandler {
-        enabled: device.writing && !control.held && (control.jog || control.knob || control.fader)
+        enabled: (control.preview || device.writing) && !control.held && (control.jog || control.knob || control.fader)
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
         target: null
         onWheel: event => {
@@ -181,22 +212,99 @@ Item {
     }
     Loader {
         anchors.fill: parent
-        sourceComponent: jog ? platter : knob ? dial : fader ? slider : meter ? leds : button
+        sourceComponent: paddle ? toggle : jog ? platter : knob ? dial : fader ? slider : meter ? leds : button
+    }
+    Component {
+        id: toggle
+        Rectangle {
+            radius: s
+            color: "#08090c"
+            border.color: "#393a3e"
+            Rectangle {
+                width: parent.width * (parent.width > parent.height ? .45 : .86)
+                height: parent.height * (parent.width > parent.height ? .86 : .45)
+                x: (parent.width - width) * (parent.width > parent.height ? value : .5)
+                y: (parent.height - height) * (parent.width > parent.height ? .5 : 1 - value)
+                radius: s
+                color: control.cap
+                border.color: Qt.lighter(control.cap, 1.6)
+            }
+        }
     }
     Component {
         id: button
         Rectangle {
-            radius: e.shape === "round" || e.kind === "led" ? width / 2 : s * 1.2
-            color: lit && (e.kind === "pad" || e.kind === "led" || e.lights === "cap") ? light : held ? "#474951" : e.cap || e.lever || "#22242a"
-            border.color: lit ? light : e.outline || "#404148"
-            border.width: Math.max(1, s * (lit ? 1 : .45))
-            scale: held ? .94 : 1
+            readonly property bool round: e.shape === "round" || e.kind === "led" || e.kind === "footswitch"
+            readonly property bool glow: lit && (rubber || e.kind === "led" || e.lights === "cap") && !e.ring
+            radius: round ? width / 2 : s * (e.radius || 1.2)
+            color: "#0b0c10"
+            border.color: lit ? light : rubber ? Qt.darker(light, 2.1) : e.ring || e.outline || "#42434a"
+            border.width: Math.max(.8, s * (lit || rubber ? .85 : .42))
+            Rectangle {
+                id: keyFace
+                anchors.fill: parent
+                anchors.margins: Math.max(.6, s * .8)
+                radius: parent.radius
+                scale: held ? .91 : 1
+                readonly property color surface: parent.glow ? light : held ? "#474951" : control.cap
+                gradient: Gradient {
+                    GradientStop {
+                        position: 0
+                        color: Qt.lighter(keyFace.surface, 1.45)
+                    }
+                    GradientStop {
+                        position: .17
+                        color: keyFace.surface
+                    }
+                    GradientStop {
+                        position: 1
+                        color: Qt.darker(keyFace.surface, 1.32)
+                    }
+                }
+                Rectangle {
+                    visible: !!e.stripe
+                    anchors.bottom: parent.bottom
+                    width: parent.width
+                    height: 1.5 * s
+                    color: e.stripe || "transparent"
+                }
+                Repeater {
+                    model: e.quadrants ? 4 : 0
+                    Item {
+                        required property int index
+                        clip: true
+                        width: parent.width / 2
+                        height: parent.height / 2
+                        x: index % 2 * width
+                        y: Math.floor(index / 2) * height
+                        Rectangle {
+                            x: -parent.x
+                            y: -parent.y
+                            width: 2 * parent.width
+                            height: 2 * parent.height
+                            radius: 1.5 * s
+                            color: control.cap
+                            border.color: control.quarters[parent.index] || (control.preview ? light : "#34343b")
+                            border.width: Math.max(.8, 1.2 * s)
+                        }
+                    }
+                }
+            }
             Text {
-                anchors.centerIn: parent
                 text: e.label || (e.icon === "play_pause" ? "▶ Ⅱ" : e.icon === "note" ? "♪" : "")
-                font.pixelSize: Math.max(4, s * (e.label_size || 2) * 1.4)
+                font.pixelSize: Math.max(3, s * (e.label_size || device.panel.labelSize) * device.panel.textScale / .8)
                 font.bold: true
-                color: lit ? light : e.text || "#dadce2"
+                horizontalAlignment: Text.AlignHCenter
+                x: rubber ? 2 * s : (parent.width - width) / 2
+                y: rubber ? s : e.label_at === "above" ? -height - s : e.label_at === "below" ? parent.height + s : (parent.height - height) / 2
+                color: lit && !parent.glow ? light : e.text || "#dadce2"
+            }
+            Text {
+                text: e.sub || ""
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: parent.height + s
+                font.pixelSize: Math.max(3, 1.8 * s)
+                color: e.sub_text || "#a3a5aa"
             }
         }
     }
@@ -205,7 +313,7 @@ Item {
         Rectangle {
             radius: width / 2
             color: e.skirt || "#111216"
-            border.color: lit ? light : "#48494e"
+            border.color: lit ? light : e.halo || "#48494e"
             border.width: Math.max(1, s * .5)
             Rectangle {
                 anchors.centerIn: parent
@@ -215,24 +323,36 @@ Item {
                 gradient: Gradient {
                     GradientStop {
                         position: 0
-                        color: e.metal ? "#ffffff" : Qt.lighter(e.cap, 1.5)
+                        color: Qt.lighter(control.cap, 1.8)
                     }
                     GradientStop {
                         position: .45
-                        color: e.cap
+                        color: control.cap
                     }
                     GradientStop {
                         position: 1
-                        color: e.metal ? "#888b93" : "#16171a"
+                        color: Qt.darker(control.cap, 1.8)
                     }
                 }
                 Canvas {
                     anchors.fill: parent
-                    visible: !!e.knurl
+                    visible: !!e.knurl || !!e.metal
                     onPaint: {
                         let c = getContext("2d");
                         c.reset();
                         c.translate(width / 2, height / 2);
+                        if (e.metal) {
+                            for (let i = 0; i < 80; i++) {
+                                c.fillStyle = "rgba(255,255,255," + (.36 * Math.pow(Math.cos(i * Math.PI / 40 + .55), 8)) + ")";
+                                c.beginPath();
+                                c.moveTo(0, 0);
+                                c.arc(0, 0, width * .49, 0, Math.PI / 39);
+                                c.fill();
+                                c.rotate(Math.PI / 40);
+                            }
+                        }
+                        if (!e.knurl)
+                            return;
                         c.fillStyle = "rgba(0,0,0,.5)";
                         for (let i = 0; i < 32; i++) {
                             c.fillRect(-.4, width * .41, .8, width * .09);
@@ -275,8 +395,8 @@ Item {
                 }
             }
             Rectangle {
-                width: s * (horizontal ? 10 : 14)
-                height: s * (horizontal ? 14 : 10)
+                width: s * (e.cap_size?.[0] || 14)
+                height: s * (e.cap_size?.[1] || 10)
                 x: (horizontal ? value : .5) * parent.width - width / 2
                 y: (horizontal ? .5 : 1 - value) * parent.height - height / 2
                 radius: s
@@ -284,15 +404,15 @@ Item {
                 gradient: Gradient {
                     GradientStop {
                         position: 0
-                        color: "#eef0f4"
+                        color: Qt.lighter(control.cap, 1.45)
                     }
                     GradientStop {
                         position: .45
-                        color: "#87888e"
+                        color: Qt.darker(control.cap, 1.5)
                     }
                     GradientStop {
                         position: 1
-                        color: "#c3c4c8"
+                        color: control.cap
                     }
                 }
                 Rectangle {
@@ -306,72 +426,108 @@ Item {
     }
     Component {
         id: platter
-        Rectangle {
-            radius: width / 2
-            color: "#07080a"
-            border.color: lit ? light : "#393c45"
-            border.width: s * 2
-            Rectangle {
-                anchors.centerIn: parent
-                width: parent.width * .94
-                height: width
-                radius: width / 2
-                gradient: Gradient {
-                    GradientStop {
-                        position: 0
-                        color: "#495059"
+        Item {
+            Canvas {
+                anchors.fill: parent
+                onPaint: {
+                    let c = getContext("2d");
+                    c.reset();
+                    c.translate(width / 2, height / 2);
+                    c.scale(width / 200, width / 200);
+                    function disc(r, color) {
+                        c.beginPath();
+                        c.arc(0, 0, r, 0, Math.PI * 2);
+                        c.fillStyle = color;
+                        c.fill();
                     }
-                    GradientStop {
-                        position: .33
-                        color: "#202126"
+                    disc(100, "#08090c");
+                    disc(98, vinyl ? "#55565a" : "#373a40");
+                    for (let i = 0; !vinyl && i < 120; i++) {
+                        c.rotate(Math.PI / 60);
+                        c.fillStyle = "#121316";
+                        c.fillRect(-1.1, 88, 2, 9);
                     }
-                    GradientStop {
-                        position: .86
-                        color: "#101115"
+                    disc(89, e.ring || "#131316");
+                    disc(87, "#0b0b0e");
+                    for (let i = 0; i < 180; i++) {
+                        let shine = Math.pow(Math.cos(i * Math.PI / 90 + .6), 6);
+                        c.fillStyle = "rgba(210,215,225," + ((vinyl ? .09 : .22) * shine + .04) + ")";
+                        c.beginPath();
+                        c.moveTo(0, 0);
+                        c.arc(0, 0, 86, 0, .036);
+                        c.fill();
+                        c.rotate(Math.PI / 90);
                     }
-                    GradientStop {
-                        position: 1
-                        color: "#35373b"
+                    for (let r = 42; r < 86; r += 1.1) {
+                        c.beginPath();
+                        c.arc(0, 0, r, 0, 2 * Math.PI);
+                        c.strokeStyle = vinyl && Math.round(r) % 13 === 0 ? "#020204" : "rgba(0,0,0,.38)";
+                        c.lineWidth = .48;
+                        c.stroke();
+                    }
+                    disc(100 * (e.display || .43), "#060608");
+                    if (!vinyl && e.display) {
+                        for (let i = 0; i < 60; i++) {
+                            c.rotate(Math.PI / 30);
+                            c.fillStyle = i % 5 ? "#3b444e" : "#8994a0";
+                            c.fillRect(-.7, e.display * 80, 1.4, 4);
+                        }
                     }
                 }
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: parent.width * .93
-                    height: width
-                    radius: width / 2
-                    color: "#17181b"
-                    border.color: "#52545a"
-                }
-                Rectangle {
-                    anchors.centerIn: parent
-                    width: parent.width * e.display
-                    height: width
-                    radius: width / 2
-                    color: "#07080b"
-                    border.color: held ? light : "#373942"
-                }
-                Item {
+            }
+            Item {
+                anchors.fill: parent
+                rotation: turns * 360
+                Canvas {
+                    visible: vinyl
                     anchors.fill: parent
-                    rotation: turns * 360
-                    Canvas {
-                        anchors.fill: parent
-                        onPaint: {
-                            let c = getContext("2d");
-                            c.reset();
-                            c.translate(width / 2, height / 2);
-                            for (let i = 0; i < 96; i++) {
-                                c.fillStyle = i % 4 === 0 ? "#686972" : "#34363a";
-                                c.fillRect(-.6, width * .469, 1.2, width * .024);
-                                c.rotate(Math.PI / 48);
+                    onPaint: {
+                        if (!visible)
+                            return;
+                        const c = getContext("2d");
+                        c.reset();
+                        c.translate(width / 2, height / 2);
+                        c.scale(width / 200, width / 200);
+                        for (let i = 0; i < 108; i++) {
+                            c.rotate(Math.PI / 54);
+                            for (let j = 0; j < 4; j++) {
+                                c.fillStyle = "#f4f3f2";
+                                c.beginPath();
+                                c.arc(j % 2 ? 1.3 : -1.3, 90 + j * 2.4, .85, 0, Math.PI * 2);
+                                c.fill();
                             }
                         }
                     }
+                }
+                Rectangle {
+                    x: vinyl ? parent.width * .58 : (parent.width - width) / 2
+                    y: vinyl ? (parent.height - height) / 2 : parent.height * .08
+                    width: vinyl ? parent.width * .35 : 2 * s
+                    height: vinyl ? 2 * s : 12 * s
+                    color: "#f5f6fb"
+                }
+                Text {
+                    visible: vinyl
+                    x: parent.width * .3
+                    anchors.verticalCenter: parent.verticalCenter
+                    text: e.brand || ""
+                    font.pixelSize: 5 * s
+                    font.bold: true
+                    color: "#e8e8ea"
+                }
+                Rectangle {
+                    visible: vinyl
+                    anchors.centerIn: parent
+                    width: parent.width * .19
+                    height: width
+                    radius: width / 2
+                    color: "#353538"
                     Rectangle {
-                        anchors.horizontalCenter: parent.horizontalCenter
-                        y: parent.height * .07
-                        width: 2 * s
-                        height: 12 * s
-                        color: "#f9fbff"
+                        anchors.centerIn: parent
+                        width: 6 * s
+                        height: width
+                        radius: width / 2
+                        color: "#c0c2c6"
                     }
                 }
             }
@@ -386,8 +542,8 @@ Item {
                     required property int index
                     width: control.width
                     height: control.height / e.segments
-                    color: e.colors[e.segments - index - 1]
-                    opacity: index >= e.segments - bars ? 1 : .12
+                    color: e.colors?.[e.segments - index - 1] || "#71d75a"
+                    opacity: index >= e.segments - (control.preview ? (e.value || 0) * e.segments : bars) ? 1 : .12
                     border.width: 1
                     border.color: "#111215"
                 }

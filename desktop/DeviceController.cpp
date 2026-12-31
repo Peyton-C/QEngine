@@ -215,6 +215,7 @@ void DeviceController::control(bool take) {
             midi.waitForDisconnected(500);
         midi.abort();
         pending.clear();
+        brightPlay.clear();
         log.clear();
         play.invalidate();
         latency = -1;
@@ -316,7 +317,13 @@ void DeviceController::note(QString id, bool down) {
     else
         held.remove(id);
     if (down && id.endsWith(".play")) {
-        play.start();
+        latency = -1;
+        // A press while already bright can pause the deck. The next
+        // bright phase of its paused blink is not Play feedback.
+        if (brightPlay.value(ch * 128 + key, true))
+            play.invalidate();
+        else
+            play.start();
         playNote = key;
         playChannel = ch;
     }
@@ -338,8 +345,11 @@ void DeviceController::move(QString id, double value) {
         return;
     }
     if (e->kind == "encoder" || m["relative"].toBool()) {
+        int address = e->relativeCc();
+        if (address < 0 || address > 127)
+            return;
         for (int i = 0; i < qMin(64, qAbs(qRound(value))); i++)
-            send(status, cc.toInt(), value > 0 ? 1 : 127);
+            send(status, address, value > 0 ? 1 : 127);
         return;
     }
     int v = e->kind == "jog" ? int(floor(value * m["ticks"].toDouble(1024))) & 16383
@@ -396,9 +406,20 @@ void DeviceController::receive() {
         }
         if (note < 0)
             continue;
-        if (play.isValid() && ch == playChannel && note == playNote) {
-            latency = play.elapsed();
-            play.invalidate();
+        // JP24 also sends note echoes and repeats the current RGB state.
+        // Only time a transition from a known dim lamp to steady Play blue.
+        if (current["product"] == "JP24" && !color.isEmpty() && b[5] == 0x14) {
+            int address = ch * 128 + note;
+            bool bright = b.mid(11, 3) == QByteArray::fromHex("00117f");
+            if (play.isValid() && ch == playChannel && note == playNote) {
+                if (play.elapsed() > 1000)
+                    play.invalidate();
+                else if (bright && !brightPlay.value(address, true)) {
+                    latency = play.elapsed();
+                    play.invalidate();
+                }
+            }
+            brightPlay[address] = bright;
         }
         emit lamp(ch, note, color, lit);
         log.prepend("< " + b.toHex(' '));
@@ -407,7 +428,7 @@ void DeviceController::receive() {
     }
 }
 QString DeviceController::diagnostics() const {
-    return QString("VNC updates %1\nPlay feedback %2\n%3")
+    return QString("VNC updates %1\nMIDI Play lamp %2\n%3")
         .arg(viewer.updates.load())
         .arg(latency < 0 ? "unavailable" : QString::number(latency) + " ms", log.join('\n'));
 }

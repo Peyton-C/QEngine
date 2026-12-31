@@ -30,7 +30,8 @@ struct Element {
     std::string id;   // empty for decoration
     int face = 0;     // index into Layout::faces
     std::string kind; // button, pad, knob, encoder, fader, jog, lcd, ...
-    QJsonObject p;    // defaults for the kind, then the element's own fields
+    int relativeCc() const { return p["midi"].toObject()["cc"].toInt(-1); }
+    QJsonObject p; // defaults for the kind, then the element's own fields
 };
 
 struct Face {

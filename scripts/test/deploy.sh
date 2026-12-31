@@ -20,15 +20,8 @@ for tool in rsync cmake c++ python3 ssh scp ssh-keygen dumpe2fs qemu-system-aarc
     command -v "$tool" >/dev/null || { echo "Missing test host prerequisite: $tool" >&2; exit 1; }
 done
 mkdir -p "$1/build/instances" "$1/build/test"
-if [ -e "$1/build/instances/$2/.run.lock" ]; then
-    python3 - "$1/build/instances/$2/.run.lock" <<'PY'
-import fcntl, sys
-with open(sys.argv[1]) as lock:
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-PY
-fi
 REMOTE
-rsync -a "$ROOT/CMakeLists.txt" "$ROOT/host" "$ROOT/scripts" "$host:$remote/"
+rsync -a "$ROOT/CMakeLists.txt" "$ROOT/host" "$ROOT/layouts" "$ROOT/scripts" "$host:$remote/"
 ssh "$host" bash -s -- "$remote" <<'REMOTE'
 set -eu
 cd "$1"
@@ -38,22 +31,17 @@ QENGINE_ROOT=$PWD build/cli/qengine --json list >/dev/null
 REMOTE
 
 rsync -a "$kernel" "$kernel.info" "$initrd" "$host:$remote/build/"
-rsync -a --sparse -z --exclude='.run.lock' --exclude='rootstock.store' --exclude='*/' \
+# Hex keeps the local prefix a single remote shell word even with spaces.
+prefix=$(printf %s "$ROOT" | od -An -tx1 -v | tr -d ' \n')
+rsync --rsync-path="python3 $remote/scripts/test/receive.py $prefix" \
+    -a --sparse -z --exclude='.run.lock' --exclude='rootstock.store' --exclude='*/' \
     "$ROOT/build/instances/$name/" "$host:$remote/build/instances/$name/"
 rsync -a "$KEY" "$KEY.pub" "$host:$remote/build/test/"
 rsync -a --sparse "$OUT/usb.img" "$host:$remote/build/test/"
 
-# Replace only the local checkout prefix, including when it contains spaces.
-printf -v prefix '%q' "$ROOT"
-# shellcheck disable=SC2029
-ssh "$host" "bash -s -- $remote $name $port $prefix" <<'REMOTE'
+ssh "$host" bash -s -- "$remote" "$name" "$port" <<'REMOTE'
 set -eu
 cd "$1"
-python3 - "$2" "$4" <<'PY'
-import pathlib, sys
-env = pathlib.Path("build/instances") / sys.argv[1] / "instance.env"
-env.write_text(env.read_text().replace(sys.argv[2] + "/", str(pathlib.Path.cwd()) + "/"))
-PY
 QEMU_EXTRA_ARGS=-snapshot scripts/test/boot.sh "$2"
 for ((i=0; i<180; ++i)); do
     grep -q 'login:' "build/test/$2.run/console.log" && break

@@ -8,6 +8,7 @@ Item {
     required property real sensitivity
     readonly property var e: modelData
     readonly property var m: e.midi || ({})
+    readonly property bool mappedMovement: typeof m.cc === "number" || (!encoder && Array.isArray(m.cc) && m.cc.length === 2)
     readonly property bool vinyl: jog && e.style === "vinyl"
     readonly property bool preview: !!device.preview || !device.run.id
     readonly property bool paddle: e.kind === "switch"
@@ -194,7 +195,7 @@ Item {
         }
     }
     WheelHandler {
-        enabled: (control.preview || device.writing) && !control.held && (control.jog || control.knob || control.fader)
+        enabled: (control.preview || (device.writing && control.mappedMovement)) && !control.held && (control.jog || control.knob || control.fader)
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
         target: null
         onWheel: event => {

@@ -108,6 +108,7 @@ class DeviceController : public QObject {
     QByteArray pending;
     QSet<QString> held;
     QStringList log;
+    QHash<int, bool> brightPlay;
     QElapsedTimer play;
     int playChannel = -1, playNote = -1;
     qint64 latency = -1;

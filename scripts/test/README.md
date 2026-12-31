@@ -16,7 +16,9 @@ Run `scripts/test/playback.py jp24-check` for each check. QEMU uses `-snapshot`.
 
 Set `QENGINE_PANEL_CHECK=$PWD/build/desktop/desktop/desktop-check` and `QENGINE_CLI=$PWD/build/desktop/qengine` to use the [Qt Quick desktop](../../docs/DESKTOP.md). The desktop presses Play, turns the jog during playback and waits for pitch to settle. It stays attached through the 60-second mix and moves the unloaded channel faders. Add `--display egl-vnc` to check virgl. The test fails on a display or renderer fallback.
 
-The disposable guest restarts Engine with Qt renderer logging. `renderer.log` identifies the OpenGL renderer. `guest.json` counts DRM atomic submissions on single-screen JP24 when kernel tracing is available. `desktop.json` records VNC updates, Qt swaps, staging copies and bytes, process CPU time, resident memory and Play feedback latency. `audio.log` holds the stereo checks.
+The disposable guest restarts Engine with Qt renderer logging. `renderer.log` identifies the OpenGL renderer. `guest.json` counts DRM atomic submissions on single-screen JP24 when kernel tracing is available. `desktop.json` records VNC updates, Qt swaps, staging copies and bytes, process CPU time, resident memory and MIDI Play lamp latency. QEngine times the transition from a dim lamp to Play blue. `audio.log` holds the stereo checks.
+
+`selection.json` measures VNC pointer dispatch to the Qt frame swap that shows the track selection move from row one to row two. Both row backgrounds must change. The check reports a timeout after eight seconds.
 
 `wavcheck.py --expect` checks both channels every 50 ms. Each tone must reach 1% of full scale and stay within 1 Hz. The other deck must stay below 0.5% during a solo. A peak error above 30% of the fitted signal's RMS fails the check.
 
@@ -73,7 +75,7 @@ On the Mac, arm64 runs under HVF and armv7 under TCG, as Apple Silicon has no AA
 ## A run on a test host
 Install Bash, rsync, OpenSSH, Python 3, e2fsprogs, QEMU with `qemu-system-aarch64`, CMake 3.21 or later, Make or Ninja, a C++17 compiler and Qt 6.4 or later with Core and Network development files on the host. `deploy.sh` builds and runs the native CLI there before copying disks.
 
-Use a dedicated directory on the host. `deploy.sh` replaces the staged sources, keys and images under `~/qengine` or `QENGINE_REMOTE`. Stop the guest before redeploying. QEMU discards guest writes on exit. A successful deployment checks both tone files over guest SSH.
+Use a dedicated directory on the host. `deploy.sh` replaces the staged sources, layouts, keys and images under `~/qengine` or `QENGINE_REMOTE`. Stop the guest before redeploying. The receiver holds the launch and rebuild lock while rsync writes the instance and the receiver updates its paths. Run `uv run scripts/test/check_deploy.py` to check contention with temporary files. QEMU discards guest writes on exit. A successful deployment checks both tone files over guest SSH.
 ```
 scripts/test/make_tones.sh
 export QENGINE_REMOTE=qengine-test

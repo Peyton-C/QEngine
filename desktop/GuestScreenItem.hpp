@@ -63,6 +63,7 @@ class GuestScreenItem : public ContactItem {
     void contentRectChanged();
     void pointerDownChanged();
     void lastGuestPointChanged();
+    void regionStaged(const RfbClient::DirtyRegion &region);
     void guestPointerSent(int x, int y, bool down);
 
   protected:

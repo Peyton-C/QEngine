@@ -53,7 +53,10 @@ def ready(screen, out, prepare):
                     if frame.getpixel((98, 730))[0] < 150:
                         return
             elif frame.getpixel((900, 106))[0] > 35 and frame.getpixel((900, 160))[0] < 20:
-                tap(screen, 800, 160)
+                if driver := os.environ.get("QENGINE_PANEL_CHECK"):
+                    subprocess.run([driver, "--selection", screen], cwd=ROOT, check=True, timeout=40)
+                else:
+                    tap(screen, 800, 160)
                 frame = capture(screen, out / "selected.png")
                 if (frame.getpixel((900, 160))[0] > 35 and
                         frame.getpixel((900, 106))[0] < 20):

@@ -38,6 +38,51 @@ static QQuickItem *findItem(QQuickItem *parent, QString name) {
             return found;
     return nullptr;
 }
+// Engine 5.4.0 JP24 library. Sample the two row backgrounds from
+// staged pixels. Dirty bounds alone can span unrelated animations.
+struct Selection {
+    int first = -1, second = -1;
+    std::atomic<bool> ready{false};
+    std::atomic<qint64> sent{0}, elapsed{-1};
+
+    void stage(const RfbClient::DirtyRegion &r) {
+        auto sample = [&](int y, int &red) {
+            if (900 >= r.x && 900 < r.x + r.w && y >= r.y && y < r.y + r.h)
+                red = r.pixels[4 * ((y - r.y) * r.w + 900 - r.x)];
+        };
+        sample(106, first);
+        sample(160, second);
+    }
+    void swap(qint64 now) {
+        auto start = sent.load();
+        if (!start)
+            ready = first > 35 && second >= 0 && second < 20;
+        else if (elapsed < 0 && first >= 0 && first < 20 && second > 35)
+            elapsed = now - start;
+    }
+};
+
+static void checkSelection() {
+    Selection probe;
+    probe.stage({1280, 800, 900, 106, 1, 1, {50, 0, 0, 255}});
+    probe.stage({1280, 800, 900, 160, 1, 1, {0, 0, 0, 255}});
+    probe.swap(90);
+    if (!probe.ready)
+        qFatal("Missing initial selection");
+    probe.sent = 100;
+    probe.stage({1280, 800, 890, 160, 1, 1, {50, 0, 0, 255}});
+    probe.swap(110);
+    probe.stage({1280, 800, 900, 160, 1, 1, {50, 0, 0, 255}});
+    probe.swap(120);
+    probe.stage({1280, 800, 900, 106, 1, 1, {0, 0, 0, 255}});
+    if (probe.elapsed != -1)
+        qFatal("Unrelated or partial update timed as selection");
+    probe.swap(150);
+    probe.swap(170);
+    if (probe.elapsed != 50)
+        qFatal("Missed first matching frame swap");
+}
+
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
     QCoreApplication::setOrganizationName("QEngine");
@@ -106,6 +151,7 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (argc == 2 && QByteArray(argv[1]) == "--layouts") {
+        checkSelection();
         auto names = device.property("layouts").toStringList();
         const auto root = QDir::currentPath();
         LayoutCatalog catalog(root + "/layouts");
@@ -121,6 +167,14 @@ int main(int argc, char **argv) {
             if (data["name"] != name || data["lcd"].toList().size() != 4 ||
                 data["controls"].toList().isEmpty() || data["bezel"].toMap()["bands"].toList().isEmpty())
                 qFatal("Missing layout %s", qPrintable(name));
+            if (name == "MPC XL" || name == "RANE SYSTEM ONE") {
+                bool mapped = name == "RANE SYSTEM ONE";
+                QString id = mapped ? "ch1.scroll" : "track_encoder";
+                auto element = catalog.panels[name].findElement(id.toStdString());
+                if (!element || element->relativeCc() != (mapped ? 0 : -1) ||
+                    item(id)->property("mappedMovement").toBool() != mapped)
+                    qFatal("Incorrect encoder mapping for %s", qPrintable(id));
+            }
             if (name == "Prime 4 G2" || name == "MPC Live III" || name == "RANE SYSTEM ONE") {
                 for (int width : {1500, 2400}) {
                     window->resize(width, width * 16 / 25);
@@ -300,6 +354,51 @@ int main(int argc, char **argv) {
             qFatal("Cannot take control");
         QTest::qWait(600);
     };
+    if (argc == 3 && QByteArray(argv[1]) == "--selection") {
+        auto probe = std::make_shared<Selection>();
+        auto now = [] {
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                       std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        };
+        QObject::connect(
+            screen, &GuestScreenItem::regionStaged, window,
+            [probe](const RfbClient::DirtyRegion &r) { probe->stage(r); }, Qt::DirectConnection);
+        QObject::connect(
+            window, &QQuickWindow::frameSwapped, window, [probe, now] { probe->swap(now()); },
+            Qt::DirectConnection);
+        QObject::connect(
+            screen, &GuestScreenItem::guestPointerSent, window, [probe, now](int x, int y, bool down) {
+                if (down && !probe->sent && probe->ready && qAbs(x - 800) < 5 && qAbs(y - 160) < 5)
+                    probe->sent = now();
+            });
+        window->setProperty("screenOnly", true);
+        auto expected = QEngine::Host{QDir::currentPath()}.status(argv[2]);
+        if (!expected["snapshot"].toBool())
+            return 2;
+        attach(expected["instance"].toString());
+        auto run = device.runInfo();
+        if (run["id"] != QString::fromLocal8Bit(argv[2]))
+            return 1;
+        if (run["product"] != "JP24" || screen->guestWidth() != 1280 || screen->guestHeight() != 800 ||
+            !QTest::qWaitFor([&] { return probe->ready.load(); }, 5000))
+            qFatal("Timed out waiting for initial JP24 selection");
+        auto pt = screen->mapToScene(screen->mapFromGuestUv(800. / 1279, 160. / 799)).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, pt, 80);
+        if (!probe->sent)
+            qFatal("Selection pointer not dispatched");
+        bool ok = QTest::qWaitFor([&] { return probe->elapsed >= 0; }, 8000);
+        QJsonObject result{{"vnc_pointer_to_swap_ms",
+                            ok ? QJsonValue(probe->elapsed.load() / 1000.) : QJsonValue::Null},
+                           {"timeout", !ok}};
+        QFile output(run["directory"].toString() + "/selection.json");
+        if (!output.open(QIODevice::WriteOnly))
+            return 1;
+        output.write(QJsonDocument(result).toJson());
+        qInfo() << result;
+        device.control(false);
+        return ok ? 0 : 1;
+    }
     if (ownership) {
         auto cli = QCoreApplication::applicationDirPath() + "/../qengine";
         auto compete = [&](bool busy) {
@@ -380,6 +479,7 @@ int main(int argc, char **argv) {
             qFatal("Missed drag");
     };
     if (playOnly) {
+        window->setProperty("screenOnly", false);
         auto id = QString::fromLocal8Bit(argv[2]);
         auto control = QString::fromLocal8Bit(argv[3]);
         try {
@@ -396,7 +496,7 @@ int main(int argc, char **argv) {
         auto button = item(control);
         // JP24 blinks Play while paused. During its bright phase Engine can
         // keep the same colour without sending a new MIDI message on resume.
-        if (QByteArray(argv[4]) == "mix" &&
+        if (QByteArray(argv[4]) != "pause" &&
             !QTest::qWaitFor(
                 [&] {
                     return !button->property("lit").toBool() ||
@@ -406,6 +506,8 @@ int main(int argc, char **argv) {
             qFatal("Paused Play lamp did not dim");
         auto position = button->mapToScene(button->boundingRect().center()).toPoint();
         QTest::mousePress(window, Qt::LeftButton, {}, position);
+        if (!button->property("held").toBool())
+            qFatal("Play press missed");
         QTest::qWait(120);
         QTest::mouseRelease(window, Qt::LeftButton, {}, position);
         QTest::qWait(1800);
@@ -488,7 +590,7 @@ int main(int argc, char **argv) {
                                 {"jog_cpu_seconds", jogCpu},
                                 {"jog_swaps", jogFrames},
                                 {"jog_ms", jogTime},
-                                {"play_ms", device.feedbackMs()},
+                                {"midi_play_lamp_ms", device.feedbackMs()},
                                 {"gestures", gestures}};
             QFile results(folder + "desktop.json");
             if (!results.open(QIODevice::WriteOnly))

@@ -322,6 +322,7 @@ QSGNode *GuestScreenItem::updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData 
             node->markDirty(QSGNode::DirtyMaterial);
         }
 
+        emit regionStaged(dirty);
         const double elapsedMs = double(timer.nsecsElapsed()) / 1e6;
         std::lock_guard lock(statsMutex_);
         if (isFull) {

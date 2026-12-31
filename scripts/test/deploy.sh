@@ -7,6 +7,17 @@ source "$(dirname "$0")/common.sh"
 host=$1; name=$2; remote="${QENGINE_REMOTE:-qengine}"
 [[ $remote =~ ^[a-zA-Z0-9_./-]+$ && $remote != -* && $name =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] ||
     { echo "Invalid remote directory or instance name" >&2; exit 1; }
+# flock belongs to the open file description. Bash keeps fd 9 open after
+# Python exits, including while rsync reads the source disks.
+exec 9>>"$ROOT/build/instances/$name/.run.lock"
+python3 - <<'PYTHON'
+import fcntl
+import sys
+try:
+    fcntl.flock(9, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit("Source instance is running, building or being deployed")
+PYTHON
 [ ! -e "$ROOT/build/instances/$name/.build" ] || { echo "Incomplete source instance" >&2; exit 1; }
 kernel=$(instance_var "$name" KERNEL_IMG); initrd=$(instance_var "$name" INITRD_IMG)
 port=$(instance_var "$name" SSH_PORT); display=$(instance_var "$name" VNC_DISPLAY)
@@ -39,6 +50,7 @@ prefix=$(printf %s "$ROOT" | od -An -tx1 -v | tr -d ' \n')
 rsync --rsync-path="python3 $remote/scripts/test/receive.py $prefix" \
     -a --sparse -z --exclude='.run.lock' --exclude='rootstock.store' --exclude='*/' \
     "$ROOT/build/instances/$name/" "$host:$remote/build/instances/$name/"
+exec 9>&-
 rsync -a "$KEY" "$KEY.pub" "$host:$remote/build/test/"
 rsync -a --sparse "$OUT/usb.img" "$host:$remote/build/test/"
 

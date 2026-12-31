@@ -90,6 +90,12 @@ def deploy_preflight(root):
     env = dict(PATH=f"{root}:{os.environ['PATH']}", QENGINE_REMOTE="stage",
                QENGINE_TEST_DIR=str(root), QENGINE_TEST_KEY=str(root / "usb.img"))
     command = ["bash", scripts / "deploy.sh", "fixture", "test"]
+    lock = root / "build/instances/test/.run.lock"
+    with lock.open("a") as busy:
+        fcntl.flock(busy, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        result = subprocess.run(command, cwd=root, env=env, timeout=10, capture_output=True)
+        assert result.returncode and b"Source instance is running" in result.stderr
+        assert not (root / "transfers").exists()
     # check() left an interrupted build. Do not copy it to a fresh host.
     result = subprocess.run(command, cwd=root, env=env, timeout=10, capture_output=True)
     assert result.returncode and b"Incomplete source instance" in result.stderr
@@ -99,6 +105,23 @@ def deploy_preflight(root):
     assert result.returncode == 78, result
     transfers = (root / "transfers").read_text().splitlines()
     assert len(transfers) == 1 and "CMakeLists.txt" in transfers[0], transfers
+
+    # Reach the disk transfer, contend from a separate open and fail rsync.
+    (root / "cmake").write_text((root / "cmake").read_text().replace("exit 78", "exit 0"))
+    (root / "rsync").write_text("""#!/usr/bin/env python3
+import fcntl, sys
+if any(arg.startswith("--rsync-path=") for arg in sys.argv):
+    with open("build/instances/test/.run.lock", "a") as contender:
+        try:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(79)
+        sys.exit("source unlocked during transfer")
+""")
+    result = subprocess.run(command, cwd=root, env=env, timeout=10)
+    assert result.returncode == 79, result
+    with lock.open("a") as retry:
+        fcntl.flock(retry, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
 
 def check(root):

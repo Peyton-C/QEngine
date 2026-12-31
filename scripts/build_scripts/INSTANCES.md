@@ -109,6 +109,8 @@ Stop the guest. Use `--force` to rebuild from the recorded firmware or add `--fi
 scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 --force
 ```
 
+QEngine keeps the QEMU USB Tablet awake so the first tap after idle reaches the guest promptly. Rebuild older instances with `--force` to install the guest udev rule. Other USB devices keep their power settings.
+
 QEngine keeps the recorded product-code and MONTERO choices unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
 
 QEngine keeps compatible ports, display mode, `SMP` and `export MEM`. It checks the new rootfs for its UUID, screen size, MIDI bridge and Legacy Engine endpoint, and takes the display count from the product registry. Reapply other exported overrides after rebuilding. Changing firmware or build options requires `--force`.

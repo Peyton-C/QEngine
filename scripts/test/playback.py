@@ -39,6 +39,10 @@ def tap(screen, x, y, delay=1.5):
     sleep(delay)
 
 
+def select_row(driver, screen):
+    subprocess.run([driver, "--selection", screen], cwd=ROOT, check=True, timeout=40)
+
+
 def ready(screen, out, prepare):
     # Check the tick inside the Wi-Fi checkbox on first boot. Later,
     # watch the selection move from the first row to the second.
@@ -54,7 +58,7 @@ def ready(screen, out, prepare):
                         return
             elif frame.getpixel((900, 106))[0] > 35 and frame.getpixel((900, 160))[0] < 20:
                 if driver := os.environ.get("QENGINE_PANEL_CHECK"):
-                    subprocess.run([driver, "--selection", screen], cwd=ROOT, check=True, timeout=40)
+                    select_row(driver, screen)
                 else:
                     tap(screen, 800, 160)
                 frame = capture(screen, out / "selected.png")
@@ -203,6 +207,26 @@ def scenario(screen, out, prepare):
     mix(screen, out)
 
 
+def latency(screen, out):
+    ready(screen, out, False)
+    samples = []
+    for trial in range(16):
+        # Reset to the first row. Five seconds exceeds JP24's two-second
+        # autosuspend delay. Inspect the device without waking it.
+        idle = trial % 2 == 0
+        tap(screen, 800, 106, 5 if idle else .06)
+        devices = guest(screen, """for d in /sys/bus/usb/devices/*; do
+    [ -r "$d/product" ] || continue
+    echo "$(cat "$d/product") $(cat "$d/idVendor"):$(cat "$d/idProduct") $(cat "$d/power/control") $(cat "$d/power/runtime_status")"
+done""")
+        if "QEMU USB Tablet 0627:0001 on active" not in devices.splitlines():
+            raise RuntimeError(f"Expected an awake QEMU USB Tablet, found {devices}")
+        select_row(os.environ["QENGINE_PANEL_CHECK"], screen)
+        sample = json.loads((out / "selection.json").read_text())
+        samples.append(dict(sample, trial=trial, idle=idle, devices=devices, run=screen))
+        (out / "selections.json").write_text(json.dumps(samples, indent=2) + "\n")
+
+
 def boot(args):
     run = cli("start", args.name, "--accel", "rootstock", "--display", args.display, "--record",
               *(["--write"] if args.prepare else []))
@@ -220,7 +244,10 @@ def boot(args):
         cli("put", session, fixture, "/data/test.img")
         cli("exec", session, "losetup -Pf /data/test.img")
         sleep(5)
-        scenario(session, Path(run["directory"]), args.prepare)
+        if args.latency:
+            latency(session, Path(run["directory"]))
+        else:
+            scenario(session, Path(run["directory"]), args.prepare)
     finally:
         cli("stop", session)
 
@@ -233,10 +260,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("name")
     parser.add_argument("--display", choices=["vnc", "egl-vnc"], default="vnc")
-    parser.add_argument("--prepare", action="store_true", help="write first-run settings to fresh disks")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--latency", action="store_true", help="sample idle and warm tablet selections")
+    mode.add_argument("--prepare", action="store_true", help="write first-run settings to fresh disks")
     args = parser.parse_args()
+    if args.latency and not os.environ.get("QENGINE_PANEL_CHECK"):
+        parser.error("--latency requires QENGINE_PANEL_CHECK")
     signal.signal(signal.SIGTERM, interrupt)
     signal.signal(signal.SIGALRM, interrupt)
     signal.alarm(480)
     boot(args)
-    print("Prepared" if args.prepare else "Playback passed")
+    print("Tablet check passed" if args.latency else "Prepared" if args.prepare else "Playback passed")

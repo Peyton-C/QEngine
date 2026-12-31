@@ -20,6 +20,8 @@ The disposable guest restarts Engine with Qt renderer logging. `renderer.log` id
 
 `selection.json` measures VNC pointer dispatch to the Qt frame swap that shows the track selection move from row one to row two. Both row backgrounds must change. The check reports a timeout after eight seconds.
 
+With the desktop check configured, run `scripts/test/playback.py jp24-check --display egl-vnc --latency` to measure eight pairs of idle and warm taps. QEngine resets the selection before each tap and waits five seconds before the idle samples. It checks that the guest keeps the QEMU USB Tablet awake and writes the USB power states and pointer-to-swap times to `selections.json`. Rebuild older instances with `--force` first.
+
 `wavcheck.py --expect` checks both channels every 50 ms. Each tone must reach 1% of full scale and stay within 1 Hz. The other deck must stay below 0.5% during a solo. A peak error above 30% of the fitted signal's RMS fails the check.
 
 Run the JP24 playback workflow manually on a trusted self-hosted Linux x64 runner labelled `rootstock` with KVM access. Set `QENGINE_ASSETS` on the runner to the absolute path of the prepared checkout's `build/` outside the Actions workspace.
@@ -75,7 +77,7 @@ On the Mac, arm64 runs under HVF and armv7 under TCG, as Apple Silicon has no AA
 ## A run on a test host
 Install Bash, rsync, OpenSSH, Python 3, e2fsprogs, QEMU with `qemu-system-aarch64`, CMake 3.21 or later, Make or Ninja, a C++17 compiler and Qt 6.4 or later with Core and Network development files on the host. `deploy.sh` builds and runs the native CLI there before copying disks.
 
-Use a dedicated directory on the host. `deploy.sh` replaces the staged sources, layouts, keys and images under `~/qengine` or `QENGINE_REMOTE`. Stop the guest before redeploying. The receiver stages a complete copy under the instance lock. Leave enough space for both sets of disks. If publication stops partway through, QEngine blocks launch until you repeat the deployment. Finish any interrupted local build on the host before deploying. QEMU discards guest writes on exit. A successful deployment checks both tone files over guest SSH.
+Use a dedicated directory on the host. `deploy.sh` replaces the staged sources, layouts, keys and images under `~/qengine` or `QENGINE_REMOTE`. Stop the source and destination guests before deploying. `deploy.sh` locks the source through the disk transfer. The receiver stages a complete copy under the destination lock. Leave enough space for both sets of disks. If publication stops partway through, QEngine blocks launch until you repeat the deployment. Finish any interrupted local build on the host before deploying. QEMU discards guest writes on exit. A successful deployment checks both tone files over guest SSH.
 
 Run `uv run scripts/test/check_deploy.py` with a built CLI and e2fsprogs to check locking, path relocation and recovery with temporary disks.
 ```

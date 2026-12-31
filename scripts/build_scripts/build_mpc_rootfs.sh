@@ -368,6 +368,7 @@ echo "--- app unit $APP_UNIT, product code $PRODUCT_CODE ---"
 block_telemetry /mnt/rootfs
 blank_root_password /mnt/rootfs
 hide_internal_disks /mnt/rootfs
+keep_tablet_awake /mnt/rootfs
 
 echo "--- inserting shims into /root ---"
 cp -a /built/dtshim/dtshim_$SHIM_ARCH.so /mnt/rootfs/root/dtshim.so

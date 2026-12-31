@@ -1,4 +1,4 @@
-// Run against two disposable instances already started by the CLI.
+// Desktop checks use disposable instances. See docs/DESKTOP.md.
 #include "DeviceController.hpp"
 #include "GuestScreenItem.hpp"
 #include <QGuiApplication>
@@ -19,6 +19,12 @@ static QQuickItem *findItem(QQuickItem *parent, QString name) {
 }
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
+    QCoreApplication::setOrganizationName("QEngine");
+    bool preferences = argc == 2 && QByteArray(argv[1]) == "--preferences";
+    bool verify = argc == 2 && QByteArray(argv[1]) == "--verify-preferences";
+    QCoreApplication::setApplicationName(preferences || verify ? "preferences-check" : "desktop-check");
+    if (preferences)
+        QSettings().clear();
     qInstallMessageHandler([](QtMsgType, const QMessageLogContext &, const QString &s) {
         fprintf(stderr, "%s\n", qPrintable(s));
     });
@@ -44,8 +50,169 @@ int main(int argc, char **argv) {
     auto screen = qobject_cast<GuestScreenItem *>(item("lcd"));
     QTest::qWait(500);
     window->grabWindow().save("build/panel.png");
+    if (preferences || verify) {
+        auto prefs = window->findChild<QObject *>("preferences");
+        if (!prefs)
+            qFatal("Missing preferences");
+        if (verify) {
+            if (!device.property("useGl").toBool() || device.property("hostAudio").toBool() ||
+                device.property("haptics").toBool() ||
+                prefs->property("sensitivity").toDouble() != 1.7 ||
+                !window->property("inspect").toBool() || window->property("sidebar").toBool() ||
+                !window->property("screenOnly").toBool() || device.property("accelerator") != "tcg")
+                qFatal("Preferences not restored");
+            qInfo() << "Preferences restored";
+        } else {
+            auto button = item("openSettings");
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              button->mapToScene(button->boundingRect().center()).toPoint());
+            QTest::qWait(200);
+            if (!item("accelerator")->isVisible())
+                qFatal("Settings did not open");
+            window->grabWindow().save("build/settings.png");
+            prefs->setProperty("accelerator", "tcg");
+            prefs->setProperty("audio", false);
+            prefs->setProperty("haptics", false);
+            prefs->setProperty("gl", true);
+            prefs->setProperty("sensitivity", 1.7);
+            window->setProperty("sidebar", false);
+            window->setProperty("inspect", true);
+            window->setProperty("screenOnly", true);
+            QTest::qWait(800);
+            if (QProcess::execute(app.applicationFilePath(), {"--verify-preferences"}) != 0)
+                qFatal("Preferences check failed");
+        }
+        return 0;
+    }
     if (argc == 1)
         return 0;
+    if (argc == 3 && QByteArray(argv[1]) == "--library") {
+        QEngine::Host host{QDir::currentPath()};
+        if (!host.list().isEmpty() || !QFileInfo(argv[2]).isFile())
+            qFatal("Use an empty test library and a JP24 firmware image");
+        auto click = [&](QString id) {
+            auto button = item(id);
+            if (!button->isEnabled() || !button->isVisible())
+                qFatal("Cannot click %s", qPrintable(id));
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              button->mapToScene(button->boundingRect().center()).toPoint());
+            QTest::qWait(200);
+        };
+        auto wait = [&](std::function<bool()> ready, int ms = 10000) {
+            if (!QTest::qWaitFor(ready, ms))
+                qFatal("Timeout: %s %s", qPrintable(device.property("message").toString()),
+                       qPrintable(device.property("buildLog").toString().right(1000)));
+        };
+        auto idle = [&] { return !device.property("busy").toBool(); };
+        auto success = [&] {
+            wait(idle, 600000);
+            if (!device.property("message").toString().isEmpty())
+                qFatal("Action failed: %s %s", qPrintable(device.property("message").toString()),
+                       qPrintable(device.property("buildLog").toString().right(1500)));
+        };
+        for (auto name : device.property("layouts").toStringList()) {
+            device.showLayout(name);
+            QTest::qWait(300);
+            if (device.property("preview") != name || !window->property("panelMode").toBool())
+                qFatal("No preview");
+            window->grabWindow().save("build/" + name + ".png");
+        }
+        click("newDevice");
+        auto products = device.property("products").toList();
+        for (int i = 0; i < products.size(); ++i)
+            if (products[i].toMap()["product"] == "JP24")
+                item("product")->setProperty("currentIndex", i);
+        QString name = "desktop-" + QUuid::createUuid().toString(QUuid::Id128).left(8);
+        item("firmware")->setProperty("text", QFileInfo(argv[2]).absoluteFilePath());
+        item("instanceName")->setProperty("text", name);
+        QTest::qWait(200);
+        window->grabWindow().save("build/new.png");
+        click("submitBuild");
+        success();
+        wait([&] {
+            return device.property("selected") == name &&
+                   !device.property("instances").toList().isEmpty();
+        });
+        click("buildAction");
+        auto row = host.inspect(name).toVariantMap();
+        if (row["product"] != "JP24" || device.property("buildLog").toString().isEmpty())
+            qFatal("Creation failed");
+        qInfo() << "Created" << name;
+        auto context = [&] {
+            auto button = item("row-" + name);
+            QTest::mouseClick(window, Qt::RightButton, {},
+                              button->mapToScene(QPointF(50, 24)).toPoint());
+            QTest::qWait(200);
+        };
+        device.build(row, false);
+        wait(idle);
+        if (!device.property("message").toString().contains("already exists"))
+            qFatal("Duplicate creation was accepted");
+        auto boot = [&] {
+            click("power");
+            success();
+            wait(
+                [&] {
+                    return device.property("connected").toBool() && device.console().contains("login:");
+                },
+                120000);
+            qInfo() << "Booted" << device.runInfo()["accelerator"] << device.runInfo()["display"];
+            device.remove(name);
+            wait(idle);
+            if (!device.property("message").toString().contains("cannot lock"))
+                qFatal("Removed a running guest");
+            click("power");
+            success();
+            wait([&] {
+                return device.runInfo().isEmpty() &&
+                       !device.property("instances").toList().first().toMap()["running"].toBool();
+            });
+        };
+        boot();
+        context();
+        click("editDevice");
+        item("firmware")->setProperty("text", QDir::currentPath() + "/missing.img");
+        click("submitBuild");
+        wait(idle);
+        if (!device.property("message").toString().contains("missing firmware"))
+            qFatal("Expected failed rebuild");
+        click("buildAction");
+        context();
+        click("rebuildDevice");
+        wait([&] { return device.property("buildLog").toString().contains("Identifying"); });
+        click("buildAction");
+        wait(idle, 60000);
+        if (device.property("message") != "build_cancelled" || host.inspect(name).toVariantMap() != row)
+            qFatal("Cancellation failed");
+        click("buildAction");
+        qInfo() << "Rebuild failure and cancellation preserved settings";
+        boot();
+        context();
+        click("editDevice");
+        click("advanced");
+        click("montero");
+        click("submitBuild");
+        success();
+        if (!host.inspect(name)["montero"].toBool())
+            qFatal("Edit not saved");
+        click("buildAction");
+        context();
+        click("removeDevice");
+        if (host.list().isEmpty())
+            qFatal("Removed without confirmation");
+        QTest::keyClick(window, Qt::Key_Escape);
+        QTest::qWait(250);
+        if (host.list().isEmpty())
+            qFatal("Cancelled removal deleted the instance");
+        context();
+        click("removeDevice");
+        click("confirmRemoval");
+        success();
+        if (!host.list().isEmpty())
+            qFatal("Removal failed");
+        qInfo() << "Library workflow passed";
+        return 0;
+    }
     bool playOnly = argc == 5 && QByteArray(argv[1]) == "--play";
     bool ownership = argc == 5 && QByteArray(argv[1]) == "--ownership";
     if (argc != 3 && !playOnly && !ownership)

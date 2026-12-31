@@ -9,30 +9,18 @@ DeviceController::DeviceController(QString root) : host{root} {
     std::string error;
     if (!loadLayout((root + "/layouts/prime4g2.json").toStdString(), layout, error))
         throw Error{QString::fromStdString(error)};
-    QVariantList art, controls;
-    for (auto &face : layout.faces)
-        if (!face.body["none"].toBool()) {
-            auto body = face.body.toVariantMap();
-            body["kind"] = "panel";
-            body["rect"] = QVariantList{face.rect.x, face.rect.y, face.rect.z, face.rect.w};
-            art.append(body);
+    products = host.products().toVariantList();
+    QDir dir(root + "/layouts");
+    for (const auto &file : dir.entryList({"*.json"}, QDir::Files)) {
+        QFile json(dir.filePath(file));
+        if (json.open(QIODevice::ReadOnly)) {
+            auto name = QJsonDocument::fromJson(json.readAll()).object()["name"].toString();
+            if (!name.isEmpty())
+                layoutFiles[name] = json.fileName();
         }
-    for (const auto &e : layout.elements) {
-        auto map = e.p.toVariantMap();
-        map["id"] = QString::fromStdString(e.id);
-        if (e.kind == "lcd")
-            panel["lcd"] = map["rect"];
-        else if (e.p.contains("midi"))
-            controls.append(map);
-        else
-            art.append(map);
     }
-    panel["art"] = art;
-    panel["controls"] = controls;
-    panel["width"] = layout.size.x;
-    panel["height"] = layout.size.y;
-    panel["channel"] = layout.midiChannel;
-    panel["bezel"] = layout.bezel.toVariantMap();
+    layouts = layoutFiles.keys();
+    loadPanel(layout);
     connect(&midi, &QTcpSocket::readyRead, this, &DeviceController::receive);
     connect(&midi, &QTcpSocket::connected, this, &DeviceController::changed);
     connect(&midi, &QTcpSocket::disconnected, this, [this] {
@@ -46,6 +34,16 @@ DeviceController::DeviceController(QString root) : host{root} {
     connect(&action, &QFutureWatcher<QString>::finished, this, [this] {
         busy = false;
         message = action.result();
+        if (message.isEmpty()) {
+            if (!buildName.isEmpty())
+                select(buildName);
+            else if (!removing.isEmpty() && selected == removing)
+                select({});
+        }
+        removing.clear();
+        buildName.clear();
+        cancelling = false;
+        emit changed();
         refresh();
     });
     connect(&poll, &QTimer::timeout, this, [this] {
@@ -59,6 +57,7 @@ DeviceController::DeviceController(QString root) : host{root} {
 }
 DeviceController::~DeviceController() {
     detach();
+    cancelRequested = true;
     action.waitForFinished();
 }
 void DeviceController::refresh() {
@@ -93,7 +92,7 @@ void DeviceController::applySnapshot() {
         for (auto v : list) {
             auto row = v.toObject();
             auto name = row["instance"].toString();
-            if (selected.isEmpty())
+            if (selected.isEmpty() && preview.isEmpty())
                 selected = name;
             row["running"] = false;
             for (auto item : runs) {
@@ -101,6 +100,7 @@ void DeviceController::applySnapshot() {
                 if (r["instance"] != name)
                     continue;
                 row["running"] = true;
+                row["session"] = r;
                 if (selected == name)
                     next = r;
             }
@@ -116,8 +116,17 @@ void DeviceController::select(QString name) {
     if (busy)
         return;
     detach();
+    if (!preview.isEmpty()) {
+        preview.clear();
+        loadPanel(layout);
+    }
     selected = name;
     message.clear();
+    for (const auto &entry : instances) {
+        auto row = entry.toMap();
+        if (row["instance"] == name && row.contains("session"))
+            bind(QJsonObject::fromVariantMap(row["session"].toMap()));
+    }
     emit changed();
     refresh();
 }
@@ -178,26 +187,26 @@ void DeviceController::power(bool restart) {
     message.clear();
     detach();
     emit changed();
-    action.setFuture(QtConcurrent::run(
-        [host = host, name = selected, old, restart, sound = hostAudio, gl = useGl]() -> QString {
-            try {
-                if (old.contains("id"))
-                    host.stop(old["id"].toString());
-                if (!old.contains("id") || restart) {
-                    Launch opts;
-                    opts.instance = name;
-                    opts.accelerator = old["accelerator"].toString();
-                    opts.display = old["display"].toString(gl ? "egl-vnc" : "vnc");
-                    opts.hostAudio = old["hostAudio"].toBool(sound);
-                    opts.record = old["record"].toBool();
-                    opts.snapshot = old["snapshot"].toBool(true);
-                    host.start(opts);
-                }
-                return {};
-            } catch (const Error &e) {
-                return e.message;
+    action.setFuture(QtConcurrent::run([host = host, name = selected, old, restart, sound = hostAudio,
+                                        gl = useGl, accel = accelerator]() -> QString {
+        try {
+            if (old.contains("id"))
+                host.stop(old["id"].toString());
+            if (!old.contains("id") || restart) {
+                Launch opts;
+                opts.instance = name;
+                opts.accelerator = old["accelerator"].toString(accel);
+                opts.display = old["display"].toString(gl ? "egl-vnc" : "vnc");
+                opts.hostAudio = old["hostAudio"].toBool(sound);
+                opts.record = old["record"].toBool();
+                opts.snapshot = old["snapshot"].toBool(true);
+                host.start(opts);
             }
-        }));
+            return {};
+        } catch (const Error &e) {
+            return e.message;
+        }
+    }));
 }
 void DeviceController::fail(QString error) {
     control(false);
@@ -422,4 +431,33 @@ void DeviceController::media(QUrl file) {
         message = e.message;
     }
     emit changed();
+}
+
+void DeviceController::loadPanel(const Layout &source) {
+    panel.clear();
+    QVariantList art, controls;
+    for (auto &face : source.faces)
+        if (!face.body["none"].toBool()) {
+            auto body = face.body.toVariantMap();
+            body["kind"] = "panel";
+            body["rect"] = QVariantList{face.rect.x, face.rect.y, face.rect.z, face.rect.w};
+            art.append(body);
+        }
+    for (const auto &e : source.elements) {
+        auto map = e.p.toVariantMap();
+        map["id"] = QString::fromStdString(e.id);
+        if (e.kind == "lcd")
+            panel["lcd"] = map["rect"];
+        else if (e.p.contains("midi"))
+            controls.append(map);
+        else
+            art.append(map);
+    }
+    panel["art"] = art;
+    panel["controls"] = controls;
+    panel["width"] = source.size.x;
+    panel["height"] = source.size.y;
+    panel["channel"] = source.midiChannel;
+    panel["bezel"] = source.bezel.toVariantMap();
+    emit panelChanged();
 }

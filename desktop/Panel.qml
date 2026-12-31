@@ -5,7 +5,14 @@ Item {
     property real sensitivity: 1
     readonly property real s: width / device.panel.width
     Canvas {
+        id: face
         anchors.fill: parent
+        Connections {
+            target: device
+            function onPanelChanged() {
+                face.requestPaint();
+            }
+        }
         onWidthChanged: requestPaint()
         onHeightChanged: requestPaint()
         onPaint: {

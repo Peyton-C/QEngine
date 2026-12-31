@@ -165,7 +165,7 @@ void Job::assemble(Build b, QString buildDir) {
     if (b.product.isEmpty())
         b.product = old.value("PRODUCT_CODE");
     const bool montero = b.montero.value_or(old.value("MONTERO") == "1");
-    if (b.audioCard.isEmpty() && b.product == old.value("PRODUCT_CODE"))
+    if (b.audioCard.isNull() && b.product == old.value("PRODUCT_CODE"))
         b.audioCard = old.value("AUDIO_CARD_NAME");
     QString probe = rootfs;
     if (rebuild) {
@@ -329,15 +329,47 @@ void Job::assemble(Build b, QString buildDir) {
         throw Error{"cannot clear " + marker};
 }
 } // namespace
+QJsonArray Host::products() const {
+    QJsonArray products;
+    for (const auto &row : registry(root + "/scripts/build_scripts/registry/products.txt", 7))
+        products.append(QJsonObject{
+            {"product", row[0]}, {"family", row[1]}, {"architecture", row[2]}, {"model", row[6]}});
+    return products;
+}
+void Host::remove(QString name) const {
+    auto dir = root + "/build/instances/" + name;
+    if (name.isEmpty() || name.startsWith('.') || name.contains('/') || QFileInfo(dir).isSymLink())
+        throw Error{"invalid_instance"};
+    QFile lock;
+    lockInstance(lock, dir);
+    if (!QFileInfo(dir + "/instance.env").isFile())
+        throw Error{"missing instance"};
+    // Remove the name under lock. A new build can then reuse it without
+    // racing recursive deletion, even on a slow external disk.
+    auto retired = root + "/build/instances/.removed-" + QUuid::createUuid().toString(QUuid::Id128);
+    publish(dir, retired);
+    if (!QDir(retired).removeRecursively())
+        throw Error{"Could not finish removing " + retired};
+}
 QJsonObject Host::build(const Build &b, const Cancel &cancel, const Log &log) const {
     if (b.instance.isEmpty() || b.instance.contains('/') || b.instance == "." || b.instance == ".." ||
         b.instance.contains('\n'))
         throw Error{"invalid_instance"};
     QString buildDir = QDir(root).absoluteFilePath("build"), dir = buildDir + "/instances/" + b.instance;
+    if (b.target != Build::Any && (b.instance.startsWith('.') || QFileInfo(dir).isSymLink()))
+        throw Error{"invalid_instance"};
     if (!QDir().mkpath(dir))
         throw Error{"cannot create " + dir};
     QFile lock;
     lockInstance(lock, dir);
+    if (b.target != Build::Any) {
+        bool exists = QFile::exists(dir + "/instance.env");
+        if (b.target == Build::New &&
+            (exists || QFile::exists(dir + "/.build") || QFile::exists(dir + "/rootfs.img")))
+            throw Error{"An instance with this name already exists"};
+        if (b.target == Build::Existing && !exists)
+            throw Error{"Instance no longer exists"};
+    }
     auto id = QUuid::createUuid().toString(QUuid::Id128).left(12);
     auto path = dir + "/" + id;
     Job j{QDir(root).absoluteFilePath("scripts/build_scripts"), dir, id, path + "/work", cancel, log};

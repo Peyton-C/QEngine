@@ -19,6 +19,8 @@ class InputLog : public QObject {
 };
 int main(int argc, char **argv) {
     QGuiApplication app(argc, argv);
+    QCoreApplication::setOrganizationName("QEngine");
+    QCoreApplication::setApplicationName("QEngine");
     QQuickStyle::setStyle("Basic");
     QCommandLineParser parser;
     parser.addHelpOption();

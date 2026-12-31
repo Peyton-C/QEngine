@@ -66,10 +66,10 @@ QJsonObject Host::inspect(QString name) const {
     auto v = fields(root + "/build/instances/" + name + "/instance.env");
     QString product = v["PRODUCT_CODE"], arch = v["ARCH"], model;
     int heads = v.value("GPU_MAX_OUTPUTS", "1").toInt();
-    for (auto line : read(root + "/scripts/build_scripts/registry/products.txt").split('\n')) {
-        auto row = line.split('|');
-        if (row.size() >= 7 && row[0] == product && row[2] == arch && row[1] == v["DEVICE"]) {
-            model = row[6];
+    for (const auto &entry : products()) {
+        const auto row = entry.toObject();
+        if (row["product"] == product && row["architecture"] == arch && row["family"] == v["DEVICE"]) {
+            model = row["model"].toString();
             break;
         }
     }
@@ -82,6 +82,9 @@ QJsonObject Host::inspect(QString name) const {
             {"family", v["DEVICE"]},
             {"architecture", arch},
             {"firmware", fw},
+            {"firmwarePath", v["FIRMWARE_IMG"]},
+            {"montero", v["MONTERO"] == "1"},
+            {"audioCard", v["AUDIO_CARD_NAME"]},
             {"version", version},
             {"heads", heads},
             {"display", v["DISPLAY_MODE"]},

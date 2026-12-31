@@ -15,6 +15,7 @@ struct Launch {
 };
 using Cancel = std::function<bool()>;
 struct Build {
+    enum Target { Any, New, Existing } target = Any;
     QString instance, firmware, family, product, audioCard, size;
     std::optional<bool> montero;
     bool force = false, binwalk = false;
@@ -23,6 +24,8 @@ struct Host {
     QString root;
     QJsonObject build(const Build &, const Cancel &cancel,
                       const std::function<void(const QByteArray &)> &log) const;
+    QJsonArray products() const;
+    void remove(QString name) const;
     QJsonObject inspect(QString name) const;
     QJsonArray list() const;
     QJsonArray runs() const;

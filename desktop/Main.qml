@@ -1,4 +1,5 @@
 import QtQuick
+import QtCore
 import QtQuick.Controls
 import QtQuick.Layouts
 import QtQuick.Dialogs
@@ -11,8 +12,10 @@ ApplicationWindow {
     height: 900
     minimumWidth: 850
     minimumHeight: 480
-    title: "QEngine   /   " + device.selected
+    title: device.selected || device.preview ? "QEngine   /   " + (device.selected || device.preview) : "QEngine"
     color: "#101115"
+    palette.base: "#14161c"
+    palette.placeholderText: "#919bab"
     palette.window: "#202229"
     palette.text: "#eaeef4"
     palette.windowText: "#eaeef4"
@@ -25,9 +28,55 @@ ApplicationWindow {
     property bool full: visibility === Window.FullScreen
     property bool reveal: false
     property var row: device.instances.find(i => i.instance === device.selected) || {}
-    property bool panelMode: row.product === "JP24" && !screenOnly
+    property bool panelMode: !!device.preview || (row.product === "JP24" && !screenOnly)
     property bool running: !!device.run.id
-    property real sensitivity: 1
+    Settings {
+        id: prefs
+        objectName: "preferences"
+        property alias sidebar: win.sidebar
+        property alias screenOnly: win.screenOnly
+        property alias inspector: win.inspect
+        property string accelerator: ""
+        property bool audio: true
+        property bool gl: false
+        property real sensitivity: 1
+        property bool haptics: true
+    }
+    Binding {
+        target: device
+        property: "hostAudio"
+        value: prefs.audio
+    }
+    Binding {
+        target: device
+        property: "useGl"
+        value: prefs.gl
+    }
+    Binding {
+        target: device
+        property: "haptics"
+        value: prefs.haptics
+    }
+    Binding {
+        target: device
+        property: "accelerator"
+        value: prefs.accelerator
+    }
+    Manager {
+        id: manager
+        anchors.fill: parent
+        preferences: prefs
+        onPowerRequested: (name, running) => library.powerRequested(name, running)
+    }
+    Shortcut {
+        sequences: [StandardKey.New]
+        enabled: !device.busy
+        onActivated: manager.edit(null)
+    }
+    Shortcut {
+        sequences: [StandardKey.Preferences]
+        onActivated: manager.settings()
+    }
     onActiveChanged: if (!active)
         device.release()
     onPanelModeChanged: device.release()
@@ -83,6 +132,9 @@ ApplicationWindow {
         visible: win.sidebar && !win.full
         width: visible ? Math.min(290, Math.max(215, win.width - 710)) : 0
         iconFont: icons.name
+        onNewRequested: manager.edit(null)
+        onSettingsRequested: manager.settings()
+        onMenuRequested: (row, x, y) => manager.context(row, x, y)
         onPowerRequested: (name, wasRunning) => {
             if (device.selected !== name)
                 device.select(name);
@@ -115,6 +167,7 @@ ApplicationWindow {
             }
             Tool {
                 id: powerButton
+                objectName: "power"
                 text: device.busy ? "Working…" : win.running ? "Stop" : "Start"
                 enabled: !!device.selected && !device.busy
                 onClicked: win.running && !device.run.snapshot ? confirmStop.open() : device.power(false)
@@ -198,7 +251,7 @@ ApplicationWindow {
                 visible: win.panelMode
                 width: Math.min(parent.width - 20, (parent.height - 20) * device.panel.width / device.panel.height)
                 height: width * device.panel.height / device.panel.width
-                sensitivity: win.sensitivity
+                sensitivity: prefs.sensitivity
             }
             readonly property real aspect: lcd.guestHeight ? lcd.guestWidth / lcd.guestHeight : 1.6
             readonly property real sw: Math.min(width - 24, (height - 24) * aspect)
@@ -207,12 +260,12 @@ ApplicationWindow {
                 anchors.centerIn: parent
                 width: lcd.width + 18
                 height: lcd.height + 18
-                color: win.row.product === "JP24" ? device.panel.bezel.bands[1][0] : "#25282e"
+                color: win.row.product === "JP24" ? device.panel.bezel.bands?.[1][0] || "#25282e" : "#25282e"
                 Rectangle {
-                    visible: win.row.product === "JP24"
+                    visible: win.row.product === "JP24" && !!device.panel.bezel.bands
                     width: parent.width
-                    height: parent.height * device.panel.bezel.bands[0][1] / (device.panel.bezel.bands[0][1] + device.panel.bezel.bands[1][1])
-                    color: device.panel.bezel.bands[0][0]
+                    height: !visible ? 0 : parent.height * device.panel.bezel.bands[0][1] / (device.panel.bezel.bands[0][1] + device.panel.bezel.bands[1][1])
+                    color: visible ? device.panel.bezel.bands[0][0] : "transparent"
                 }
             }
             GuestScreenItem {
@@ -230,13 +283,20 @@ ApplicationWindow {
                     visible: !device.connected
                     Label {
                         anchors.centerIn: parent
-                        text: win.running ? "Waiting for display" : win.row.model || "No instance"
+                        text: win.running ? "Waiting for display" : device.preview || win.row.model || "Your library is empty"
                         width: parent.width
                         horizontalAlignment: Text.AlignHCenter
                         elide: Text.ElideRight
                         color: "#8994a2"
                     }
                 }
+            }
+            Tool {
+                anchors.horizontalCenter: parent.horizontalCenter
+                y: parent.height / 2 + 24
+                text: "New Device…"
+                visible: !device.selected && !device.preview && !device.busy
+                onClicked: manager.edit(null)
             }
             Tool {
                 anchors.centerIn: parent
@@ -278,33 +338,9 @@ ApplicationWindow {
                 Label {
                     text: win.running ? device.run.accelerator + "  /  " + device.run.display + "\nVNC  " + (device.run.legacy || device.run.vnc) + "    MIDI  " + (device.run.midi || "—") + "\nSSH  " + (device.run.ssh || "—") : ""
                 }
-                Label {
-                    text: "Next start"
-                    font.bold: true
-                }
-                CheckBox {
-                    checked: true
-                    text: "Host audio"
-                    onToggled: device.hostAudio = checked
-                }
-                CheckBox {
-                    text: "GL over VNC"
-                    onToggled: device.useGl = checked
-                }
-                Label {
-                    text: "Jog sensitivity  " + win.sensitivity.toFixed(1) + "×"
-                }
-                Slider {
-                    from: 0.2
-                    to: 3
-                    value: 1
-                    onMoved: win.sensitivity = value
-                }
-                CheckBox {
-                    visible: Qt.platform.os === "osx"
-                    checked: true
-                    text: "Haptics"
-                    onToggled: device.haptics = checked
+                Tool {
+                    text: "Settings…"
+                    onClicked: manager.settings()
                 }
                 Label {
                     width: 218

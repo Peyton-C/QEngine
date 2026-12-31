@@ -4,6 +4,9 @@ import QtQuick.Controls
 Rectangle {
     id: sidebar
     required property string iconFont
+    signal newRequested
+    signal settingsRequested
+    signal menuRequested(var row, real x, real y)
     signal powerRequested(string name, bool running)
     color: "#1d1b22"
 
@@ -32,9 +35,43 @@ Rectangle {
         font.pixelSize: 22
         font.bold: true
     }
+    Button {
+        objectName: "newDevice"
+        anchors.right: parent.right
+        anchors.rightMargin: 12
+        y: 11
+        text: sidebar.width < 250 ? "+  New" : "+  New Device"
+        Accessible.name: "New Device"
+        height: 32
+        enabled: !device.busy
+        onClicked: sidebar.newRequested()
+    }
+    Column {
+        id: footer
+        anchors.bottom: parent.bottom
+        anchors.margins: 10
+        x: 10
+        width: parent.width - 20
+        spacing: 6
+        ComboBox {
+            width: parent.width
+            model: device.layouts
+            displayText: device.preview || "Preview layout…"
+            currentIndex: device.layouts.indexOf(device.preview)
+            enabled: !device.busy
+            onActivated: index => device.showLayout(device.layouts[index])
+        }
+        Button {
+            width: parent.width
+            objectName: "openSettings"
+            text: "Settings…"
+            onClicked: sidebar.settingsRequested()
+        }
+    }
     ListView {
         anchors.fill: parent
         anchors.topMargin: 60
+        anchors.bottomMargin: footer.height + 18
         anchors.leftMargin: 10
         anchors.rightMargin: 10
         clip: true
@@ -43,6 +80,7 @@ Rectangle {
         delegate: Rectangle {
             id: row
             required property var modelData
+            objectName: "row-" + modelData.instance
             readonly property bool selected: modelData.instance === device.selected
             readonly property var icon: sidebar.badge(modelData.family, modelData.product)
             width: ListView.view.width
@@ -55,6 +93,13 @@ Rectangle {
             TapHandler {
                 onTapped: if (!row.selected)
                     device.select(row.modelData.instance)
+            }
+            TapHandler {
+                acceptedButtons: Qt.RightButton
+                onTapped: point => {
+                    const p = row.mapToItem(sidebar, point.position);
+                    sidebar.menuRequested(row.modelData, p.x, p.y);
+                }
             }
             Rectangle {
                 x: 8

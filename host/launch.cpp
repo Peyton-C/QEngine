@@ -326,6 +326,12 @@ QemuCommand::QemuCommand(const QString &root, const Launch &opt, QString gl, con
     disk("data", value(env, "DATA_IMG", build + (emmc ? "/emmc.img" : "/data_disk.img")));
     if (!env.value("SD_IMG").isEmpty())
         disk("sd", env.value("SD_IMG"));
+    if (!opt.fixture.isEmpty()) {
+        if (!opt.snapshot || !QFileInfo(opt.fixture).isFile() || QFileInfo(opt.fixture).size() <= 0)
+            throw Error{"invalid_fixture"};
+        args << "-drive" << "if=none,file=" + escaped(opt.fixture) + ",format=raw,id=fixture,snapshot=on"
+             << "-device" << "virtio-blk-device,drive=fixture,serial=qengine-fixture";
+    }
     auto port = [&](QString name, QString key, QString fallback = {}) {
         QString raw = managed ? QString::number(run.ports.value(name)) : value(env, key, fallback);
         int n = number(raw, 1, 65535, key);

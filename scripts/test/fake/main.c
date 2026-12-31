@@ -66,6 +66,7 @@
 struct config cfg = {"engine", "", NULL, NULL};
 
 /* Which applications a probe is for. */
+static int mpc(void) { return !strcmp(cfg.app,"mpc") || !strcmp(cfg.app,"mpc-sample"); }
 static int any_app(void) { return 1; }
 static int engine(void) { return strcmp(cfg.app, "engine") == 0; }
 /* dtshim's RK3566 table exists for MPC Sample and HeadRush VX5, not Engine. */
@@ -74,6 +75,7 @@ static int rk3288(void) { return strcmp(cfg.soc, "rk3288") == 0; }
 
 static const struct probe PROBES[] = {
     {"loader", "every LD_PRELOAD entry loaded and has its symbols", probe_loader, any_app},
+    {"heartbeat", "JUCE UI queue idle and stalled", probe_heartbeat, mpc},
     {"surface", "which shim exports the application imports (comments only)", probe_surface, any_app},
     {"identity", "product code and serial number from the devicetree", probe_identity, any_app},
     {"devmem", "/dev/mem opens and maps as zeros", probe_devmem, any_app},

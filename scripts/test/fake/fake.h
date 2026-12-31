@@ -94,6 +94,7 @@ void probe_battery(void);
 void probe_tee(void);
 void probe_alsa(void);
 void probe_midi(void);
+void probe_heartbeat(void);
 void probe_quit(void);
 
 #endif

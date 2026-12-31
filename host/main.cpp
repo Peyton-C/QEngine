@@ -71,6 +71,8 @@ static QJsonObject execute(Host h, QStringList a) {
             QString k = a.takeFirst();
             if (k == "--write")
                 l.snapshot = false;
+            else if (k == "--fixture" && !a.isEmpty())
+                l.fixture = QFileInfo(a.takeFirst()).absoluteFilePath();
             else if (k == "--record")
                 l.record = true;
             else if (k == "--accel" && !a.isEmpty())
@@ -107,13 +109,18 @@ static QJsonObject execute(Host h, QStringList a) {
     if (op == "press" || op == "tap") {
         signal(SIGINT, interrupt);
         signal(SIGTERM, interrupt);
+        int head = 0;
+        if (op == "tap" && a.size() >= 4 && a[a.size() - 2] == "--head") {
+            head = number(a.takeLast(), 0, 15);
+            a.removeLast();
+        }
         int count = op == "press" ? 1 : 2;
         int ms = a.size() == count + 1 ? number(a.takeLast(), 10, 5000) : 180;
         if (a.size() != count)
             throw Error{"invalid_input"};
         if (op == "press")
             return press(r, a[0], ms, cancelled);
-        tap(r, number(a[0], 0, 65535), number(a[1], 0, 65535), ms, cancelled);
+        tap(r, number(a[0], 0, 65535), number(a[1], 0, 65535), ms, cancelled, head);
         return {{"id", id}, {"released", true}};
     }
     throw Error{"invalid_command"};

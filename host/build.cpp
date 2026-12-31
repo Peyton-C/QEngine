@@ -291,7 +291,7 @@ void Job::assemble(Build b, QString buildDir) {
     bool legacy = has(image, "/etc/qengine/legacy-engine");
     if (legacy)
         preserve("ENGINE_VNC_PORT", 6000 + offset);
-    if (midi(image))
+    if (midi(image) || (has(image, "/etc/qengine/mpc-midi") && has(image, "/root/mpcsurface.so")))
         preserve("MIDI_PORT", 6200 + offset);
     preserve("SMP", legacy ? 4 : 0, legacy ? 4 : 1, 512);
     preserve("MEM", 0, 1, arch == "armhf" ? 3072 : INT_MAX);

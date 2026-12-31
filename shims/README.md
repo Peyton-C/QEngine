@@ -26,7 +26,10 @@ An emulated MIDI surface to control Engine. `--reply` answers a SysEx query of t
 Renders the statically linked Mali backend of Looper X, Looperboard and Evil 2.7 through Mesa into QEMU's framebuffer, turned 90 or 270 degrees from portrait to landscape.
 
 ## mpcsurface
-An emulated control surface for MPC, Force and MPC Sample: pads, buttons, the dial, Q-Links and the Sample's knobs. Preloaded into the app, which finds it as its panel's USB MIDI card, or on MPC Sample as its serial "Control Surface" card, and driven through `/run/mpcsurface.fifo`. See [mpcsurface](mpcsurface/README.md) for commands.
+An emulated control surface for MPC, Force and MPC Sample: pads, buttons, the dial, Q-Links and the Sample's knobs. Preloaded into the app, which finds it as its panel's USB MIDI card, or on MPC Sample as its serial "Control Surface" card, and driven through the virtio MIDI port or `/run/mpcsurface.fifo`. See [mpcsurface](mpcsurface/README.md) for commands.
+
+## qengine-health
+Records the MPC message loop heartbeat in `/run/qengine-mpc.beat` for the CLI.
 
 ## montero
 Loads QML mods into Engine's UI, replacing its own files or adding new ones beside them. Built into Engine rootfs images, arm64 or armv7, with `new_instance.sh --montero`.

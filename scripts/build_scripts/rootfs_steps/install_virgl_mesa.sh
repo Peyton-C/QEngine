@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by the rootfs builders' privileged container — not executed on its own.
 #
 # Puts a virgl-capable Mesa into the mounted rootfs, in whichever of the two driver
@@ -60,8 +61,9 @@ install_virgl_mesa() {
         [ -e "$_lib/libmali.so.14.0.vendor" ] ||
             mv "$_lib/libmali.so.14.0" "$_lib/libmali.so.14.0.vendor"
         # The versioned files and their soname links, as Mesa installed them, plus
-        # the stand-in. The -f is for a second run.
-        cp -af "$_m"/lib*.so.* "$_lib/"
+        # the stand-in. Cached trees can have regular files in place of
+        # soname links. Replace the dangling links to the old Mali blob.
+        cp -a --remove-destination "$_m"/lib*.so.* "$_lib/"
         mkdir -p "$_lib/dri"
         cp -af "$_m"/dri/*_dri.so "$_lib/dri/"
         # The development names, which the blob's package pointed at itself. Nothing

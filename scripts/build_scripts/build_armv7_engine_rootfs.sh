@@ -253,6 +253,8 @@ build_docker_run shims --rm --platform linux/arm/v7 \
         gcc -O2 -Wall \
             -o /built/midisurface/midisurface_$SHIM_ARCH /shims/midisurface/midisurface.c -lasound
         gcc -O2 -Wall \
+            -o /built/midibridge/midibridge_$SHIM_ARCH /shims/midibridge/midibridge.c -lasound
+        gcc -O2 -Wall \
             -o /built/pcmhold/pcmhold_$SHIM_ARCH /shims/pcmhold/pcmhold.c -lasound
         gcc -shared -fPIC -O2 -Wall \
             -o /built/rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
@@ -379,6 +381,8 @@ elif [ "$MESA_LAYOUT" = mali ]; then
                 gcc -O2 -Wall \
                     -o /built/midisurface/midisurface_$SHIM_ARCH /shims/midisurface/midisurface.c -lasound
                 gcc -O2 -Wall \
+                    -o /built/midibridge/midibridge_$SHIM_ARCH /shims/midibridge/midibridge.c -lasound
+                gcc -O2 -Wall \
                     -o /built/pcmhold/pcmhold_$SHIM_ARCH /shims/pcmhold/pcmhold.c -lasound'
     fi
 else
@@ -405,6 +409,7 @@ for artifact in alsashim/alsashim_$SHIM_ARCH.so \
                 touchbridge/touchbridge_$SHIM_ARCH \
                 rk3288/vnctouchbridge/vnctouchbridge_$SHIM_ARCH \
                 midisurface/midisurface_$SHIM_ARCH \
+                midibridge/midibridge_$SHIM_ARCH \
                 pcmhold/pcmhold_$SHIM_ARCH \
                 rk3288/maliwindow/maliwindow_$SHIM_ARCH.so \
                 dtshim/dtshim_$SHIM_ARCH.so; do
@@ -563,6 +568,10 @@ ln -sf ../touchbridge.service /mnt/rootfs/etc/systemd/system/multi-user.target.w
 if [ "$APP_UNIT" = engine.service ]; then
     cp -a /shims/midisurface/midisurface.service /mnt/rootfs/etc/systemd/system/midisurface.service
     ln -sf ../midisurface.service /mnt/rootfs/etc/systemd/system/multi-user.target.wants/midisurface.service
+    install -m 755 /built/midibridge/midibridge_$SHIM_ARCH /mnt/rootfs/root/midibridge
+    cp -a /shims/midibridge/midibridge.service /mnt/rootfs/etc/systemd/system/
+    ln -sf ../midibridge.service /mnt/rootfs/etc/systemd/system/multi-user.target.wants/midibridge.service
+    sed -i 's/--motor-off </--motor-off --forward "QEngine MIDI" --echo-all </' /mnt/rootfs/etc/systemd/system/midisurface.service
 fi
 
 echo "--- disabling the tty1 getty (Application's display) ---"
@@ -582,6 +591,9 @@ ln -sf /dev/null /mnt/rootfs/etc/systemd/system/getty@tty1.service
 ln -sf /dev/null /mnt/rootfs/etc/systemd/system/autovt@tty1.service
 
 OVERRIDE="/mnt/rootfs/etc/systemd/system/$APP_UNIT.d/override.conf"
+if [ -x /mnt/rootfs/etc/enginex/engine-ui-guard ] && [ "$APP_UNIT" = engine.service ]; then
+    OVERRIDE="/mnt/rootfs/etc/systemd/system/$APP_UNIT.d/qengine.conf"
+fi
 mkdir -p "$(dirname "$OVERRIDE")"
 if [ "$APP_UNIT" = evil.service ] || [ "$APP_UNIT" = looper.service ]; then
     # Evil and Looper open their own card by name and segfault a few seconds after
@@ -948,6 +960,12 @@ EOF
     esac
 fi
 
+# EngineX OS 5.4.0.4 starts Engine through engine-ui-guard, which clears
+# LD_PRELOAD and sets it again from ENGINEX_UI_HOOK for Engine alone.
+if [ -x /mnt/rootfs/etc/enginex/engine-ui-guard ] && [ "$APP_UNIT" = engine.service ]; then
+    test -s /mnt/rootfs/etc/enginex/libengine-ui-hook.so
+    sed -i 's|^Environment=LD_PRELOAD=|Environment=ENGINEX_UI_HOOK=/etc/enginex/libengine-ui-hook.so:|' "$OVERRIDE"
+fi
 fi # modern rootfs installation
 
 unmount_rootfs /mnt/rootfs

@@ -10,7 +10,7 @@ struct Error {
     QString message;
 };
 struct Launch {
-    QString instance, accelerator, display = "vnc";
+    QString instance, accelerator, display = "vnc", fixture;
     bool snapshot = true, record = false, hostAudio = false;
 };
 using Cancel = std::function<bool()>;
@@ -34,6 +34,6 @@ struct Host {
 };
 QJsonValue qmp(const QJsonObject &run, QString command, QJsonObject args = {}, int timeoutMs = 2500);
 void capture(const QJsonObject &run, QString path, int head = 0);
-void tap(const QJsonObject &run, int x, int y, int ms, const Cancel &cancel);
+void tap(const QJsonObject &run, int x, int y, int ms, const Cancel &cancel, int head = 0);
 QJsonObject press(const QJsonObject &run, QString control, int ms, const Cancel &cancel);
 } // namespace QEngine

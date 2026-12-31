@@ -254,6 +254,10 @@ build_docker_run shims --rm --platform "$SHIM_PLATFORM" \
         # one single-quoted string.)
         gcc -shared -fPIC -O2 -Wall \
             -o /built/mpcsurface/mpcsurface_$SHIM_ARCH.so /shims/mpcsurface/mpcsurface.c -ldl -lpthread
+        if [ "$SHIM_ARCH" = arm64 ]; then
+            gcc -shared -fPIC -O2 -Wall -fvisibility=hidden -o /built/qengine-health/heartbeat.so \
+                /shims/qengine-health/qengine-health.c -ldl -lpthread
+        fi
         # For MPC and VX5, which it gives sound through a second card. It
         # resolves alsa-lib out of the app it is preloaded into.
         gcc -shared -fPIC -O2 -Wall \
@@ -448,6 +452,12 @@ if [ "$IS_MPC" = 1 ] || [ "$APP_UNIT" = ac50.service ]; then
     cp -a /built/mpcsurface/mpcsurface_$SHIM_ARCH.so /mnt/rootfs/root/mpcsurface.so
     chmod 755 /mnt/rootfs/root/mpcsurface.so
     PRELOAD="$PRELOAD:/root/mpcsurface.so"
+    if [ "$SHIM_ARCH" = arm64 ]; then
+        install -m 755 /built/qengine-health/heartbeat.so /mnt/rootfs/root/qengine-health.so
+        PRELOAD="$PRELOAD:/root/qengine-health.so"
+    fi
+    mkdir -p /mnt/rootfs/etc/qengine
+    touch /mnt/rootfs/etc/qengine/mpc-midi
 fi
 if [ "$IS_MPC" = 1 ] || [ "$APP_UNIT" = ac50.service ] ||
    [ "$APP_UNIT" = HV03.service ]; then

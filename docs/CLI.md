@@ -23,16 +23,16 @@ Put `--json` before the command for one compact JSON result. Times are milliseco
 | Command | Result |
 | --- | --- |
 | `list`, `inspect NAME` | Instance, product, architecture, firmware filename, version when recognizable and display count |
-| `start NAME [--accel ACCEL] [--display vnc\|egl-vnc] [--record] [--write]` | Run ID, effective settings, ports and paths. `--record` captures audio to `capture.wav`. `--write` changes the instance disks. |
+| `start NAME [--accel ACCEL] [--display vnc\|egl-vnc] [--record] [--write\|--fixture PATH]` | Run ID, effective settings, ports and paths. `--record` captures audio to `capture.wav`. `--write` changes the instance disks. `--fixture` attaches a raw disk for one disposable run. |
 | `build --name NAME [--firmware PATH] [--force]` | Create or rebuild an [instance](../scripts/build_scripts/INSTANCES.md). Build logs go to stderr. Ctrl-C cancels the active build. |
 | `runs`, `status ID`, `stop ID` | List live runs, query one or stop it after checking its UUID over QMP |
-| `wait ID CONDITION MS` | `running` checks QEMU, `login` the serial prompt and `guest` an SSH command. `application` returns `probe_unavailable` without a responsiveness probe. |
+| `wait ID CONDITION MS` | `running` checks QEMU, `login` the serial prompt and `guest` an SSH command. After `sshd`, `application` waits for two advancing MPC message loop samples. It returns `probe_unavailable` without a responsiveness probe. |
 | `sshd ID` | Start guest SSH with a per-run key |
 | `exec ID 'command'` | Guest stdout, stderr and exit status. Transport errors have a separate error field. |
 | `put ID LOCAL /remote`, `get ID /remote LOCAL` | Copy one file |
 | `capture ID FILE.ppm [HEAD]` | Capture a zero-based software head or the single VNC display for Legacy Engine and egl-vnc |
-| `tap ID X Y [MS]` | Tap the VNC display in guest pixels |
-| `press ID CONTROL [MS]` | Press a JP24 deck note such as `deck1.play`, `deck2.cue` or `deck1.jog`. The Play lamp alone cannot confirm audio. |
+| `tap ID X Y [MS] [--head N]` | Tap in guest pixels. JP22 uses head 0 for Deck 1, 1 for the primary centre screen and 2 for Deck 2. VNC shows Deck 1. Use software VNC for per-head capture and taps. |
+| `press ID CONTROL [MS]` | Press a JP24 deck note such as `deck1.play`, `deck2.cue` or `deck1.jog`. On MPC Live III, `play` returns the replayed CC button states and SysEx pad colours from before the press. Lamps alone cannot confirm audio. |
 
 Press and tap durations run from 10 to 5000 ms. A competing writer gets `input_busy`. Legacy Engine accepts one viewer, so a competing CLI capture or tap gets `display_busy`. QEngine stores metadata, logs and the SSH key in `build/runs/<id>/`. Keep that directory private. See the [playback check](../scripts/test/README.md) for the two-deck run.
 

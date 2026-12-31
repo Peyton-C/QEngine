@@ -3,6 +3,7 @@
 #include <QTcpServer>
 #include <QTcpSocket>
 #include <QtCore>
+#include <algorithm>
 #include <array>
 #include <csignal>
 #include <fcntl.h>
@@ -278,6 +279,7 @@ QJsonObject Host::guest(QString id, QString op, QStringList args, int timeout) c
     auto env = QProcessEnvironment::systemEnvironment();
     env.insert("QENGINE_RUNTIME", r["runtime"].toString());
     env.insert("QENGINE_TEST_DIR", out);
+    env.insert("QENGINE_PRODUCT", r["product"].toString());
     env.insert("QENGINE_TEST_KEY", key);
     p.setProcessEnvironment(env);
     QStringList options{"-q",
@@ -331,8 +333,31 @@ QJsonObject Host::guest(QString id, QString op, QStringList args, int timeout) c
 QJsonObject Host::wait(QString id, QString condition, int timeout) const {
     QDeadlineTimer deadline(timeout);
     if (condition == "application") {
-        status(id, timeout);
-        throw Error{"probe_unavailable"};
+        auto r = status(id, timeout);
+        const auto info = inspect(r["instance"].toString());
+        if (info["family"] != "mpc" && info["family"] != "mpc-sample")
+            throw Error{"probe_unavailable"};
+        // Observe two different samples from one UI process. A file left by
+        // a stopped application or a live systemd unit is insufficient.
+        QStringList last;
+        while (!deadline.hasExpired()) {
+            auto sample = guest(
+                id, "exec", {"test -f /root/qengine-health.so || exit 42; cat /run/qengine-mpc.beat"},
+                deadline.remainingTime());
+            if (sample["exit"] == 42)
+                throw Error{"probe_unavailable"};
+            auto now = sample["stdout"].toString().trimmed().split(' ');
+            if (sample["exit"] == 0 && now.size() == 2 && now.first().toInt() > 0) {
+                if (last.size() == 2 && last.first() == now.first() &&
+                    now.last().toULongLong() > last.last().toULongLong()) {
+                    r["heartbeat"] = now.last();
+                    return r;
+                }
+                last = now;
+            }
+            QThread::msleep(std::clamp<qint64>(deadline.remainingTime(), 0, 300));
+        }
+        throw Error{"timeout"};
     }
     if (condition != "running" && condition != "login" && condition != "guest")
         throw Error{"invalid_condition"};

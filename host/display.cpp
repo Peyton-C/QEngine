@@ -3,6 +3,7 @@
 #include "host.h"
 #include <QTcpSocket>
 #include <QtCore>
+#include <algorithm>
 
 namespace QEngine {
 namespace {
@@ -143,6 +144,26 @@ struct Rfb {
         }
     }
 };
+void selectTablet(const QJsonObject &r, int head) {
+    // Rootstock 11 accepts the QMP head yet delivers every event to
+    // the current mouse. The tablets register in command-line order.
+    QList<int> tablets;
+    for (auto m : qmp(r, "query-mice").toArray()) {
+        auto mouse = m.toObject();
+        if (mouse["absolute"].toBool() && mouse["name"] == "QEMU HID Tablet")
+            tablets << mouse["index"].toInt();
+    }
+    std::sort(tablets.begin(), tablets.end());
+    if (tablets.size() != r["heads"].toInt())
+        throw Error{"tablet_unavailable"};
+
+    if (!qmp(r, "human-monitor-command",
+             {{"command-line", "mouse_set " + QString::number(tablets[head])}})
+             .toString()
+             .trimmed()
+             .isEmpty())
+        throw Error{"tablet_unavailable"};
+}
 void hold(int ms, const Cancel &cancel) {
     QDeadlineTimer timer(ms);
     while (!timer.hasExpired() && !cancel())
@@ -164,6 +185,8 @@ Writer::Writer(const QJsonObject &run)
         qmp(run, "input-send-event", {{"events", QJsonArray{event}}});
         QFile::remove(pending);
     }
+    if (run["heads"].toInt() > 1)
+        selectTablet(run, 0);
 }
 
 void capture(const QJsonObject &r, QString path, int head) {
@@ -185,8 +208,53 @@ void capture(const QJsonObject &r, QString path, int head) {
         qmp(r, "screendump", a);
     }
 }
-void tap(const QJsonObject &r, int x, int y, int ms, const Cancel &cancel) {
+void tap(const QJsonObject &r, int x, int y, int ms, const Cancel &cancel, int head) {
+    const bool multi = r["heads"].toInt() > 1;
+    if (head < 0 || head >= r["heads"].toInt() || (head && r["display"] == "egl-vnc"))
+        throw Error{"invalid_head"};
     Writer writer(r);
+    if (multi && r["display"] == "vnc") {
+        // VNC is wired to Deck 1. Ask the selected scanout for its actual
+        // size before targeting its dedicated absolute tablet over QMP.
+        QTemporaryFile frame(r["runtime"].toString() + "/head-XXXXXX");
+        if (!frame.open())
+            throw Error{"capture_failed"};
+        capture(r, frame.fileName(), head);
+        frame.seek(0);
+        if (frame.readLine().trimmed() != "P6")
+            throw Error{"inactive_head"};
+        auto size = frame.readLine().simplified().split(' ');
+        int w = size.value(0).toInt(), h = size.value(1).toInt();
+        if (w < 2 || h < 2)
+            throw Error{"inactive_head"};
+        if (x < 0 || y < 0 || x >= w || y >= h)
+            throw Error{"invalid_point"};
+        auto abs = [](QString axis, int n, int max) {
+            return QJsonObject{
+                {"type", "abs"},
+                {"data", QJsonObject{{"axis", axis}, {"value", int(qint64(n) * 32767 / (max - 1))}}}};
+        };
+        auto pointer = [&](bool down) {
+            QJsonObject btn{{"type", "btn"}, {"data", QJsonObject{{"button", "left"}, {"down", down}}}};
+            qmp(r, "input-send-event",
+                {{"device", "qengine-gpu"},
+                 {"head", head},
+                 {"events", QJsonArray{abs("x", x, w), abs("y", y, h), btn}}});
+        };
+        if (cancel())
+            throw Error{"interrupted"};
+        if (!QFile(writer.pending).open(QIODevice::WriteOnly))
+            throw Error{"cannot_record_press"};
+        selectTablet(r, head);
+        pointer(true);
+        hold(ms, cancel);
+        pointer(false);
+        selectTablet(r, 0);
+        QFile::remove(writer.pending);
+        if (cancel())
+            throw Error{"interrupted"};
+        return;
+    }
     Rfb client(r);
     if (x < 0 || y < 0 || x >= client.width || y >= client.height)
         throw Error{"invalid_point"};
@@ -208,11 +276,14 @@ void tap(const QJsonObject &r, int x, int y, int ms, const Cancel &cancel) {
 
 // Resolve the same deck template and per-instance patches used by the panel.
 QJsonObject press(const QJsonObject &r, QString name, int ms, const Cancel &cancel) {
-    if (!r.contains("midi") || r["product"] != "JP24")
+    const bool akai = r["product"] == "ACVG";
+    if (!r.contains("midi") || (!akai && r["product"] != "JP24"))
         throw Error{"no_panel"};
     Layout layout;
     std::string error;
-    auto path = QDir(r["directory"].toString()).absoluteFilePath("../../../layouts/prime4g2.json");
+    auto path = QDir(r["directory"].toString())
+                    .absoluteFilePath(akai ? "../../../layouts/mpclive3.json"
+                                           : "../../../layouts/prime4g2.json");
     if (!loadLayout(path.toStdString(), layout, error))
         throw Error{QString::fromStdString(error)};
     const auto *control = layout.findElement(name.toStdString());
@@ -229,7 +300,7 @@ QJsonObject press(const QJsonObject &r, QString name, int ms, const Cancel &canc
         throw Error{"midi_unavailable"};
     // Discard replay before counting feedback from this press.
     QByteArray replay;
-    QDeadlineTimer drain(350);
+    QDeadlineTimer drain(akai ? 750 : 350);
     while (!drain.hasExpired() && midi.waitForReadyRead(drain.remainingTime()))
         replay += midi.readAll();
     replay += midi.readAll();
@@ -248,6 +319,33 @@ QJsonObject press(const QJsonObject &r, QString name, int ms, const Cancel &canc
     if (cancel())
         throw Error{"interrupted"};
     QJsonObject result{{"control", name}, {"released", true}};
+    if (akai) {
+        QJsonObject buttons, pads;
+        // mpcsurface forwards complete lamp messages. TCP may split one
+        // across reads, so decode only after collecting the replay.
+        for (int i = 0; i < replay.size();) {
+            auto byte = [&](int n) { return int(quint8(replay[i + n])); };
+            int status = byte(0);
+            if (status == 0xf0) {
+                auto end = replay.indexOf(char(0xf7), i);
+                if (end < 0)
+                    break;
+                if (end - i == 11 && byte(1) == 0x47 && byte(4) == 0x65 && byte(5) == 0 && byte(6) == 4)
+                    pads[QString::number(byte(7))] = QJsonArray{byte(8), byte(9), byte(10)};
+                i = end + 1;
+            } else if (i + 2 < replay.size() && (status & 0xf0) == 0xb0) {
+                buttons[QString::number((status & 15) * 128 + byte(1))] = byte(2) == 0   ? "off"
+                                                                          : byte(2) == 1 ? "dim"
+                                                                                         : "lit";
+                i += 3;
+            } else
+                ++i;
+        }
+        result["lamp_replay"] = !buttons.isEmpty() || !pads.isEmpty();
+        result["buttons"] = buttons;
+        result["pads"] = pads;
+        return result;
+    }
     result["lamp_replay"] = replay.contains(QByteArray::fromHex("f000020b7f14030005"));
     if (name.endsWith(".play")) {
         QByteArray prefix = QByteArray::fromHex("f000020b7f14030005");

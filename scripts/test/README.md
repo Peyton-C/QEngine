@@ -20,6 +20,16 @@ Set `QENGINE_PANEL_CHECK=$PWD/build/desktop/desktop/desktop-check` to click Play
 
 Run the JP24 playback workflow manually on a trusted self-hosted Linux x64 runner labelled `rootstock` with KVM access. Set `QENGINE_ASSETS` on the runner to the absolute path of the prepared checkout's `build/` outside the Actions workspace.
 
+## Device checks
+Run `scripts/test/consumers.py CASE NAME --accel ACCEL` with the [CLI](../../docs/CLI.md) and a freshly built instance. Each case stops its disposable runs on exit.
+
+| Case | Instance | Check |
+| --- | --- | --- |
+| `heads` | JP22, 5.3.0 | Three distinct scanouts, centre primary and one matching touch device per tap |
+| `live` | MPC Live III, 3.11.0 | Play, button and pad feedback, stopped and resumed message loop |
+| `sample` | MPC Sample, 1.4.0 | Pass `--fx PATH` to the Emu FX 1.0.0 aarch64 ZIP and install exfatprogs on the host. Checks installation and restart with a temporary SD card, then a clean boot. |
+| `enginex` | JP07, EngineX OS 5.4.0.4 | Tier 2 services, guard launcher and UI hook first in Engine’s preload list. The runner masks the hardware info, LoadPin and hostname units for this boot. It checks the stream-sync API. This version starts the download queue on first use, so the boot check omits port 6595. |
+
 ## Build checks
 Run `scripts/test/build.py` with the [CLI](../../docs/CLI.md) and e2fsprogs. It checks rebuilds and saved settings on temporary ext4 images without Docker or firmware.
 

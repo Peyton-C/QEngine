@@ -205,6 +205,24 @@ if [ -n "${QENGINE_RUNTIME:-}" ]; then
              -serial chardev:console)
 fi
 
+# Return effective settings after accelerator and display resolution. The
+# private QMP socket and UUID together identify this launch across clients.
+if [ -n "${QENGINE_RUN_ID:-}" ]; then
+    console+=(-uuid "$QENGINE_RUN_ID")
+    {
+        echo "accelerator=${ACCEL%%,*}"
+        echo "display=$DISPLAY_MODE"
+        echo "product=${PRODUCT_CODE:-}"
+        echo "heads=${GPU_MAX_OUTPUTS:-1}"
+        case "$DISPLAY_MODE" in vnc|egl-vnc) echo "vnc=$((5900 + VNC_DISPLAY))" ;; esac
+        if [ "${QEMU_NET:-on}" != off ]; then
+            echo "ssh=$SSH_PORT"
+            echo "legacy=${ENGINE_VNC_PORT:-}"
+        fi
+        echo "midi=${MIDI_PORT:-}"
+    } > "${QENGINE_RUNTIME:?}/settings" || exit 1
+fi
+
 # Unquoted on purpose: these hold multiple arguments and must word-split.
 # shellcheck disable=SC2086
 exec "$QEMU_BIN" \

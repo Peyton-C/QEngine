@@ -1,0 +1,38 @@
+# QEngine CLI
+Build the headless CLI with CMake 3.21, a C++17 compiler and Qt 6.4 or later with Core and Network. Run it from the checkout or set `QENGINE_ROOT` to its absolute path.
+
+```sh
+cmake -S . -B build/cli -DCMAKE_BUILD_TYPE=Release
+cmake --build build/cli --parallel
+q=build/cli/qengine
+$q list
+$q inspect jp24-check
+id=$($q --json start jp24-check --accel rootstock | jq -r .id)
+$q wait "$id" login 90000
+$q sshd "$id"
+$q exec "$id" 'systemctl is-active engine'
+$q capture "$id" screen.ppm
+$q stop "$id"
+```
+
+Use an [existing instance](../scripts/build_scripts/INSTANCES.md). QEngine starts QEMU detached with disposable disks, software VNC and fresh loopback ports. The shell launcher selects the accelerator and constructs the QEMU command. A second process can use the run ID. `stop` quits QEMU immediately. On writable disks, shut down the guest first.
+
+## Commands
+Put `--json` before the command for one compact JSON result. Times are milliseconds. The guest commands need OpenSSH, Python 3 and the guest's serial login.
+
+| Command | Result |
+| --- | --- |
+| `list`, `inspect NAME` | Instance, product, architecture, firmware filename, version when recognizable and display count |
+| `start NAME [--accel ACCEL] [--display vnc\|egl-vnc] [--record] [--write]` | Run ID, effective settings, ports and paths. `--record` captures audio to `capture.wav`. `--write` changes the instance disks. |
+| `runs`, `status ID`, `stop ID` | List live runs, query one or stop it after checking its UUID over QMP |
+| `wait ID CONDITION MS` | `running` checks QEMU, `login` the serial prompt and `guest` an SSH command. `application` returns `probe_unavailable` without a responsiveness probe. |
+| `sshd ID` | Start guest SSH with a per-run key |
+| `exec ID 'command'` | Guest stdout, stderr and exit status. Transport errors have a separate error field. |
+| `put ID LOCAL /remote`, `get ID /remote LOCAL` | Copy one file |
+| `capture ID FILE.ppm [HEAD]` | Capture a zero-based software head or the single VNC display for Legacy Engine and egl-vnc |
+| `tap ID X Y [MS]` | Tap the VNC display in guest pixels |
+| `press ID CONTROL [MS]` | Press a JP24 deck note such as `deck1.play`, `deck2.cue` or `deck1.jog`. The Play lamp alone cannot confirm audio. |
+
+Press and tap durations run from 10 to 5000 ms. A competing writer gets `input_busy`. Legacy Engine accepts one viewer, so a competing CLI capture or tap gets `display_busy`. QEngine stores metadata, logs and the SSH key in `build/runs/<id>/`. Keep that directory private. See the [playback check](../scripts/test/README.md) for the two-deck run.
+
+Rebuild older JP24 instances with `--force` to pick up the bridge that releases held notes when a client disconnects.

@@ -78,6 +78,16 @@ unset MIDI_PORT
 # shellcheck source=/dev/null
 . "$ENV_FILE"
 
+# The CLI reserves ports for this invocation. Only replace endpoints the
+# instance actually advertises, especially on images without midibridge.
+if [ -n "${QENGINE_RUN_ID:-}" ]; then
+    SSH_PORT=${QENGINE_SSH:?}
+    VNC_DISPLAY=$((QENGINE_VNC - 5900))
+    if [ -n "${MIDI_PORT:-}" ]; then MIDI_PORT=${QENGINE_MIDI:?}; fi
+    if [ -n "${ENGINE_VNC_PORT:-}" ]; then ENGINE_VNC_PORT=${QENGINE_LEGACY:?}; fi
+    export PRODUCT_CODE
+fi
+
 [ -n "$DISPLAY_OVERRIDE" ] && DISPLAY_MODE="$DISPLAY_OVERRIDE"
 
 # instance.env used to record a launcher filename instead of a display mode. Map the

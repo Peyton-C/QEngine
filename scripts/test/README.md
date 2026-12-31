@@ -4,7 +4,7 @@ These scripts boot an instance headless, play test tones through Engine and chec
 Engine's audio is captured with QEMU's wav backend instead of played, so a run needs no speakers and works the same on the Mac and over ssh on a test host. A gap in the file is a gap Engine would have played. Captures, logs, screenshots, tone images and the guest key go to `build/test/`, or to `QENGINE_TEST_DIR` when it is set.
 
 ## Prime 4 G2 playback
-Use a dedicated arm64 JP24 instance with Engine 5.4.0 on [Rootstock](../../docs/ROOTSTOCK.md). Install uv, OpenSSH, sfdisk, dosfstools and mtools. Prepare fresh disks once.
+Use a dedicated arm64 JP24 instance with Engine 5.4.0 on [Rootstock](../../docs/ROOTSTOCK.md). Build the [CLI](../../docs/CLI.md) and install uv, OpenSSH, sfdisk, dosfstools and mtools. Prepare fresh disks once.
 
 ```sh
 scripts/build_scripts/new_instance.sh --name jp24-check --device engine --product-code JP24 --firmware /path/to/PRIME4G2-5.4.0-Update.img
@@ -12,11 +12,14 @@ scripts/test/make_tones.sh 3
 scripts/test/playback.py jp24-check --prepare
 ```
 
-Run `scripts/test/playback.py jp24-check` for each check. QEMU uses `-snapshot`. The driver selects a track by touch, loads both decks, checks their Play lamps and measures each deck alone for five seconds and both together for 60. Each run keeps its logs, screenshots and capture under `build/playback-*/`.
+Run `scripts/test/playback.py jp24-check` for each check. QEMU uses `-snapshot`. The driver selects a track by touch, loads both decks, checks their Play lamps and measures each deck alone for five seconds and both together for 60. Each run keeps its logs, screenshots and capture under `build/runs/<id>/`.
 
 `wavcheck.py --expect` checks both channels every 50 ms. Each tone must reach 1% of full scale and stay within 1 Hz. The other deck must stay below 0.5% during a solo. A peak error above 30% of the fitted signal's RMS fails the check.
 
 Run the JP24 playback workflow manually on a trusted self-hosted Linux x64 runner labelled `rootstock` with KVM access. Set `QENGINE_ASSETS` on the runner to the absolute path of the prepared checkout's `build/` outside the Actions workspace.
+
+## Session checks
+Run `scripts/test/cli_sessions.py jp24-check NAME` with a second arm64 instance on Rootstock. Both runs use disposable disks. The check covers stale metadata, capture bounds, competing input and recovery after a writer exits. Set `QENGINE_CLI` to use a binary outside `build/cli/`.
 
 ## Scripts
 | Script | What it does |

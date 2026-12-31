@@ -1,0 +1,270 @@
+#include "host.h"
+#include <QTcpSocket>
+#include <QtCore>
+
+namespace QEngine {
+namespace {
+void send(QTcpSocket &s, QByteArray bytes) {
+    if (s.write(bytes) != bytes.size())
+        throw Error{"write_failed"};
+    QDeadlineTimer d(1000);
+    while (s.bytesToWrite())
+        if (d.hasExpired() || !s.waitForBytesWritten(d.remainingTime()))
+            throw Error{"write_timeout"};
+}
+struct Rfb {
+    QTcpSocket s;
+    QDeadlineTimer deadline{6000};
+    int width, height;
+    QLockFile lock;
+    QByteArray take(int n) {
+        QByteArray result;
+        while (result.size() < n) {
+            if (deadline.hasExpired() ||
+                (!s.bytesAvailable() && !s.waitForReadyRead(deadline.remainingTime())))
+                throw Error{"display_timeout"};
+            result += s.read(n - result.size());
+        }
+        return result;
+    }
+    int byte() { return quint8(take(1)[0]); }
+    int word() { return qFromBigEndian<quint16>(take(2).data()); }
+    int integer() { return qFromBigEndian<qint32>(take(4).data()); }
+    explicit Rfb(const QJsonObject &r) : lock(r["directory"].toString() + "/display.lock") {
+        bool legacy = r.contains("legacy");
+        if (legacy && !lock.tryLock())
+            throw Error{"display_busy"};
+        s.connectToHost(QHostAddress::LocalHost, r[legacy ? "legacy" : "vnc"].toInt());
+        if (!s.waitForConnected(1500))
+            throw Error{"display_unavailable"};
+        auto greeting = take(12);
+        if (!greeting.startsWith("RFB 003."))
+            throw Error{"invalid_rfb"};
+        int minor = greeting.mid(8, 3).toInt();
+        if (minor >= 7) {
+            send(s, minor >= 8 ? "RFB 003.008\n" : "RFB 003.007\n");
+            if (!take(byte()).contains(char(1)))
+                throw Error{"rfb_auth"};
+            send(s, "\1");
+            if (minor >= 8 && integer() != 0)
+                throw Error{"rfb_auth"};
+        } else {
+            send(s, "RFB 003.003\n");
+            if (integer() != 1)
+                throw Error{"rfb_auth"};
+        }
+        send(s, "\1");
+        width = word();
+        height = word();
+        if (!width || !height || width > 8192 || height > 8192)
+            throw Error{"inactive_display"};
+        take(16);
+        int len = integer();
+        if (len < 0 || len > 65536)
+            throw Error{"invalid_rfb"};
+        take(len);
+        // Qt 5.9 and 5.12 require a 32-bit client and a cursor encoding.
+        send(s, QByteArray::fromHex(
+                    "00000000 20180001 00ff00ff00ff 100800 000000 02000002 00000000 ffffff11"));
+    }
+    void pointer(int x, int y, bool down) {
+        QByteArray b;
+        QDataStream stream(&b, QIODevice::WriteOnly);
+        stream << quint8(5) << quint8(down) << quint16(x) << quint16(y);
+        send(s, b);
+    }
+    QByteArray frame() {
+        QByteArray b;
+        QDataStream stream(&b, QIODevice::WriteOnly);
+        stream << quint8(3) << quint8(0) << quint32(0) << quint16(width) << quint16(height);
+        send(s, b);
+        QByteArray rgb(width * height * 3, 0);
+        for (;;) {
+            int type = byte();
+            if (type == 2)
+                continue;
+            if (type == 3) {
+                take(3);
+                int n = integer();
+                if (n < 0 || n > 1048576)
+                    throw Error{"invalid_rfb"};
+                take(n);
+                continue;
+            }
+            if (type != 0)
+                throw Error{"unexpected_rfb"};
+            byte();
+            int count = word();
+            bool pixels = false;
+            while (count--) {
+                int x = word(), y = word(), w = word(), h = word(), encoding = integer();
+                if (encoding == -239 && w <= 1024 && h <= 1024) {
+                    take(w * h * 4 + ((w + 7) / 8) * h);
+                    continue;
+                }
+                if (encoding || x + w > width || y + h > height)
+                    throw Error{"invalid_rectangle"};
+                auto data = take(w * h * 4);
+                for (int i = 0; i < w * h; i++)
+                    for (int c = 0; c < 3; c++)
+                        rgb[((y + i / w) * width + x + i % w) * 3 + c] = data[i * 4 + 2 - c];
+                pixels |= w * h > 0;
+            }
+            if (pixels)
+                return "P6\n" + QByteArray::number(width) + " " + QByteArray::number(height) +
+                       "\n255\n" + rgb;
+        }
+    }
+};
+// RFB button masks are per client. A new viewer sending a zero mask
+// does not necessarily release a previous viewer's tablet press. On
+// Rootstock JP24 the QMP release reaches TouchBridge as BTN_TOUCH up.
+struct Writer {
+    QLockFile lock;
+    QString pending;
+    explicit Writer(const QJsonObject &run)
+        : lock(run["directory"].toString() + "/input.lock"),
+          pending(run["runtime"].toString() + "/pointer.down") {
+        lock.setStaleLockTime(0);
+        if (!lock.tryLock())
+            throw Error{"input_busy"};
+        if (!run.contains("legacy") && QFile::exists(pending)) {
+            QJsonObject button{{"button", "left"}, {"down", false}};
+            QJsonObject event{{"type", "btn"}, {"data", button}};
+            qmp(run, "input-send-event", {{"events", QJsonArray{event}}});
+            QFile::remove(pending);
+        }
+    }
+};
+void hold(int ms, const Cancel &cancel) {
+    QDeadlineTimer timer(ms);
+    while (!timer.hasExpired() && !cancel())
+        QThread::msleep(5);
+}
+} // namespace
+void capture(const QJsonObject &r, QString path, int head) {
+    bool stream = r.contains("legacy") || r["display"] == "egl-vnc";
+    if (head < 0 || head >= r["heads"].toInt() || (stream && head))
+        throw Error{"invalid_head"};
+    if (stream) {
+        Rfb client(r);
+        auto data = client.frame();
+        QSaveFile f(path);
+        if (!f.open(QFile::WriteOnly) || f.write(data) != data.size() || !f.commit())
+            throw Error{"capture_failed"};
+    } else {
+        QJsonObject a{{"filename", path}};
+        if (r["heads"].toInt() > 1) {
+            a["device"] = "qengine-gpu";
+            a["head"] = head;
+        }
+        qmp(r, "screendump", a);
+    }
+}
+void tap(const QJsonObject &r, int x, int y, int ms, const Cancel &cancel) {
+    Writer writer(r);
+    Rfb client(r);
+    if (x < 0 || y < 0 || x >= client.width || y >= client.height)
+        throw Error{"invalid_point"};
+    if (r.contains("legacy"))
+        client.frame();
+    // Resynchronize after a writer died with the button down.
+    client.pointer(x, y, false);
+    if (cancel())
+        throw Error{"interrupted"};
+    if (!r.contains("legacy") && !QFile(writer.pending).open(QIODevice::WriteOnly))
+        throw Error{"cannot_record_press"};
+    client.pointer(x, y, true);
+    hold(ms, cancel);
+    client.pointer(x, y, false);
+    QFile::remove(writer.pending);
+    if (cancel())
+        throw Error{"interrupted"};
+}
+
+// Resolve the same deck template and per-instance patches used by the panel.
+QJsonObject press(const QJsonObject &r, QString name, int ms, const Cancel &cancel) {
+    if (!r.contains("midi") || r["product"] != "JP24")
+        throw Error{"no_panel"};
+    QFile file(QDir(r["directory"].toString()).absoluteFilePath("../../../layouts/prime4g2.json"));
+    if (!file.open(QIODevice::ReadOnly))
+        throw Error{"layout_missing"};
+    auto layout = QJsonDocument::fromJson(file.readAll()).object();
+    int ch = -1, note = -1;
+    for (auto item : layout["elements"].toArray()) {
+        auto deck = item.toObject();
+        if (deck["use"] != "deck")
+            continue;
+        for (auto control : layout["templates"].toObject()["deck"].toArray()) {
+            auto id = control.toObject()["id"].toString();
+            if (id.isEmpty() || deck["prefix"].toString() + "." + id != name)
+                continue;
+            auto midi = control.toObject()["midi"].toObject();
+            auto patch = deck["patch"].toObject()[id].toObject()["midi"].toObject();
+            ch = patch["ch"].toInt(midi["ch"].toInt(deck["midi_channel"].toInt()));
+            note = patch["note"].toInt(midi["note"].toInt(-1));
+        }
+    }
+    if (ch < 0 || ch > 15 || note < 0 || note > 127)
+        throw Error{"invalid_control"};
+    Writer writer(r);
+    QTcpSocket midi;
+    midi.connectToHost(QHostAddress::LocalHost, r["midi"].toInt());
+    if (!midi.waitForConnected(1000))
+        throw Error{"midi_unavailable"};
+    // Discard replay before counting feedback from this press.
+    QByteArray replay;
+    QDeadlineTimer drain(350);
+    while (!drain.hasExpired() && midi.waitForReadyRead(drain.remainingTime()))
+        replay += midi.readAll();
+    replay += midi.readAll();
+    auto button = [&](bool down) {
+        QByteArray b;
+        b += char((down ? 0x90 : 0x80) | ch);
+        b += char(note);
+        b += char(down ? 127 : 0);
+        send(midi, b);
+    };
+    if (cancel())
+        throw Error{"interrupted"};
+    button(true);
+    hold(ms, cancel);
+    button(false);
+    if (cancel())
+        throw Error{"interrupted"};
+    QJsonObject result{{"control", name}, {"released", true}};
+    result["lamp_replay"] = replay.contains(QByteArray::fromHex("f000020b7f14030005"));
+    if (name.endsWith(".play")) {
+        QByteArray prefix = QByteArray::fromHex("f000020b7f14030005");
+        prefix += char(ch);
+        prefix += char(note);
+        QByteArray data;
+        bool bright = false;
+        QDeadlineTimer timer(2000);
+        while (!timer.hasExpired() && !cancel()) {
+            if (!midi.waitForReadyRead(qMin<qint64>(100, timer.remainingTime())))
+                continue;
+            data += midi.readAll();
+            int end;
+            while ((end = data.indexOf(char(0xf7))) >= 0) {
+                auto msg = data.left(end + 1).right(15);
+                data.remove(0, end + 1);
+                if (msg.size() != 15 || !msg.startsWith(prefix))
+                    continue;
+                auto rgb = msg.mid(11, 3);
+                if (rgb == QByteArray(3, 0))
+                    continue;
+                if (timer.remainingTime() > 1000)
+                    bright = rgb == QByteArray::fromHex("00117f");
+                else if (rgb != QByteArray::fromHex("00117f"))
+                    bright = false;
+            }
+            data = data.right(14);
+        }
+        if (cancel())
+            throw Error{"interrupted"};
+        result["play_lamp"] = bright;
+    }
+    return result;
+}
+} // namespace QEngine

@@ -1,0 +1,31 @@
+#pragma once
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QStringList>
+#include <functional>
+
+namespace QEngine {
+struct Error {
+    QString message;
+};
+struct Launch {
+    QString instance, accelerator, display = "vnc";
+    bool snapshot = true, record = false;
+};
+struct Host {
+    QString root;
+    QJsonObject inspect(QString name) const;
+    QJsonArray list() const;
+    QJsonArray runs() const;
+    QJsonObject start(const Launch &) const;
+    QJsonObject status(QString id, int timeoutMs = 2500) const;
+    void stop(QString id) const;
+    QJsonObject wait(QString id, QString condition, int timeoutMs) const;
+    QJsonObject guest(QString id, QString operation, QStringList args, int timeoutMs) const;
+};
+using Cancel = std::function<bool()>;
+QJsonValue qmp(const QJsonObject &run, QString command, QJsonObject args = {}, int timeoutMs = 2500);
+void capture(const QJsonObject &run, QString path, int head = 0);
+void tap(const QJsonObject &run, int x, int y, int ms, const Cancel &cancel);
+QJsonObject press(const QJsonObject &run, QString control, int ms, const Cancel &cancel);
+} // namespace QEngine

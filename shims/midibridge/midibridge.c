@@ -135,6 +135,28 @@ static void replay(void) {
         }
 }
 
+/* A host killed during a press cannot send its release. Track only
+ * notes we delivered, never Engine's own lamp messages. */
+static unsigned char held[16][128];
+
+static void release_notes(void) {
+    for (int ch = 0; ch < 16; ch++) {
+        for (int note = 0; note < 128; note++) {
+            if (!held[ch][note]) continue;
+            snd_seq_event_t ev;
+            snd_seq_ev_clear(&ev);
+            snd_seq_ev_set_noteoff(&ev, ch, note, 0);
+            snd_seq_ev_set_source(&ev, my_port);
+            snd_seq_ev_set_subs(&ev);
+            snd_seq_ev_set_direct(&ev);
+            if (snd_seq_event_output_direct(seq, &ev) >= 0) {
+                held[ch][note] = 0;
+                fprintf(stderr, "released host note %d:%d\n", ch, note);
+            }
+        }
+    }
+}
+
 static void set_host_up(int up) {
     if (up == host_up) return;
     host_up = up;
@@ -144,6 +166,7 @@ static void set_host_up(int up) {
     printf("host %s\n", up ? "connected" : "disconnected");
     fflush(stdout);
     if (up) replay();
+    else release_notes();
 }
 
 /* Bytes from the host, out to whoever subscribes to our port. */
@@ -167,7 +190,10 @@ static void from_host(void) {
         snd_seq_ev_set_source(&ev, my_port);
         snd_seq_ev_set_subs(&ev);
         snd_seq_ev_set_direct(&ev);
-        snd_seq_event_output_direct(seq, &ev);
+        if (snd_seq_event_output_direct(seq, &ev) >= 0 &&
+            (ev.type == SND_SEQ_EVENT_NOTEON || ev.type == SND_SEQ_EVENT_NOTEOFF))
+            held[ev.data.note.channel][ev.data.note.note] =
+                ev.type == SND_SEQ_EVENT_NOTEON && ev.data.note.velocity;
     }
 }
 

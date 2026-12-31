@@ -3,6 +3,9 @@
 #include <QFile>
 
 namespace QEngine {
+bool validDisplay(const QString &mode);
+void lockInstance(QFile &lock, QString dir);
+QString rootUuid(QString image);
 QMap<QString, QString> fields(QString path);
 
 struct RunEndpoints {

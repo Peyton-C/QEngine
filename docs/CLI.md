@@ -24,6 +24,7 @@ Put `--json` before the command for one compact JSON result. Times are milliseco
 | --- | --- |
 | `list`, `inspect NAME` | Instance, product, architecture, firmware filename, version when recognizable and display count |
 | `start NAME [--accel ACCEL] [--display vnc\|egl-vnc] [--record] [--write]` | Run ID, effective settings, ports and paths. `--record` captures audio to `capture.wav`. `--write` changes the instance disks. |
+| `build --name NAME [--firmware PATH] [--force]` | Create or rebuild an [instance](../scripts/build_scripts/INSTANCES.md). Build logs go to stderr. Ctrl-C cancels the active build. |
 | `runs`, `status ID`, `stop ID` | List live runs, query one or stop it after checking its UUID over QMP |
 | `wait ID CONDITION MS` | `running` checks QEMU, `login` the serial prompt and `guest` an SSH command. `application` returns `probe_unavailable` without a responsiveness probe. |
 | `sshd ID` | Start guest SSH with a per-run key |

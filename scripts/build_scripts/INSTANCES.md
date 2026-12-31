@@ -2,7 +2,7 @@
 QEngine keeps each emulated device in `build/instances/<name>/`, with its own rootfs, writable disks, ports and configuration. Kernels and initrds are shared per architecture. Use separate instances to run different devices or firmware versions side by side.
 
 ## Create
-Run from the repository root with Docker running:
+Build the [CLI](../../docs/CLI.md), start Docker and run from the repository root:
 
 ```sh
 scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
@@ -14,10 +14,11 @@ scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
 | Option | Effect |
 | --- | --- |
 | `--name NAME` | Selects the instance directory |
-| `--firmware PATH` | Supplies firmware, required on every invocation |
+| `--firmware PATH` | Supplies firmware, defaults to the recorded path on rebuild |
 | `--device FAMILY` | Selects `engine`, `mpc`, `mpc-sample`, `drummodule` or `headrush`; QEngine checks the rootfs matches |
 | `--product-code CODE` | Selects the identity built into the rootfs |
 | `--montero` / `--no-montero` | Enables or removes MONTERO for Qt 6 Engine |
+| `--audio-card-name NAME` | Overrides the detected armv7 Engine audio card for this product |
 | `--size BYTES` | Sets rootfs capacity, normally 4 GiB |
 | `--force` | Rebuilds the rootfs while keeping writable disks |
 | `--binwalk` | Uses unverified extraction for this invocation |
@@ -102,16 +103,15 @@ MEM=2048 QEMU_AUDIO=off scripts/qemu/run_instance.sh --name rmz2-5.0.4
 For a persistent override from this second table, use an exported assignment such as `export MEM=2048` in `instance.env`. Plain assignments for these keys are not forwarded by `run_instance.sh`. Recorded keys such as `SMP` take precedence over an incoming environment value.
 
 ## Rebuild
-Stop the guest, then rerun creation with `--force`:
+Stop the guest. Use `--force` to rebuild from the recorded firmware or add `--firmware PATH` to replace it.
 
 ```sh
-scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 \
-    --firmware /path/to/SYSTEMONE-5.0.4-Update.img --force
+scripts/build_scripts/new_instance.sh --name rmz2-5.0.4 --force
 ```
 
 QEngine keeps the recorded product-code and MONTERO choices unless you override them. It keeps `data_disk.img`, `emmc.img`, `sdcard.img` and `content.img`, so guest settings and writable overlays survive. Pass `--size` again if you need a non-default rootfs size.
 
-Every creation run rewrites `instance.env`, even when it reuses a completed rootfs. Save custom ports, display settings and other overrides before running it, then reapply them. Without `--force`, changed firmware or build options do not replace an existing completed rootfs. QEngine checks the new rootfs beside the old one before replacing it.
+QEngine keeps compatible ports, display mode, `SMP` and `export MEM`. It checks the new rootfs for its UUID, screen size, MIDI bridge and Legacy Engine endpoint, and takes the display count from the product registry. Reapply other exported overrides after rebuilding. Changing firmware or build options requires `--force`.
 
 ## Cancellation
 Press Ctrl-C to stop a build. QEngine removes its containers and releases its loop devices. A cancelled rebuild leaves the previous image available. If the host stops during the final rename, `.build` blocks launch until you rebuild.
@@ -133,6 +133,6 @@ Failed builds print their working directory. After the build process stops, run 
 Back up writable disks before resetting guest state. With the guest stopped, removing its data or SD image lets the next creation run make a blank replacement. Copy sparse images with `rsync --sparse`; check allocated storage with `du -h`.
 
 ## Stopping
-Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. Never run two guests against the same disks. The builder and launcher hold the same exclusive lock until they exit, including disposable runs. Install `flock` or Python 3.
+Run `poweroff` in the guest and wait for QEMU to exit before rebuilding or copying images. Never run two guests against the same disks. The builder and launcher hold the same exclusive lock until they exit, including disposable runs.
 
 For feature support, use the [device tables](../../README.md). Target-specific instructions live in [arm64 Engine](BUILD_ARM64.md), [armv7 Engine](BUILD_ARMV7_ENGINE.md), [MPC](BUILD_MPC.md), [MPC Sample](BUILD_MPC_SAMPLE.md), [Alesis](BUILD_ALESIS.md) and [HeadRush](BUILD_HEADRUSH.md).

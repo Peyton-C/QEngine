@@ -20,6 +20,9 @@ Set `QENGINE_PANEL_CHECK=$PWD/build/desktop/desktop/desktop-check` to click Play
 
 Run the JP24 playback workflow manually on a trusted self-hosted Linux x64 runner labelled `rootstock` with KVM access. Set `QENGINE_ASSETS` on the runner to the absolute path of the prepared checkout's `build/` outside the Actions workspace.
 
+## Build checks
+Run `scripts/test/build.py` with the [CLI](../../docs/CLI.md) and e2fsprogs. It checks rebuilds and saved settings on temporary ext4 images without Docker or firmware.
+
 ## Session checks
 Run `scripts/test/launch.py` with the [CLI](../../docs/CLI.md) and e2fsprogs to check QEMU arguments, display fallback and locking without firmware. The accelerator checks use a stand-in for QEMU.
 

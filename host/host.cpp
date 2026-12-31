@@ -36,7 +36,7 @@ QMap<QString, QString> fields(QString path) {
             "ARCH",       "DEVICE",          "FIRMWARE_IMG", "PRODUCT_CODE",    "DISPLAY_MODE",
             "LAUNCHER",   "ROOTFS_IMG",      "DATA_IMG",     "SD_IMG",          "KERNEL_IMG",
             "INITRD_IMG", "SSH_PORT",        "VNC_DISPLAY",  "ENGINE_VNC_PORT", "MIDI_PORT",
-            "SMP",        "GPU_MAX_OUTPUTS", "SCREEN"};
+            "SMP",        "GPU_MAX_OUTPUTS", "SCREEN",       "MONTERO",         "AUDIO_CARD_NAME"};
         if (recorded.contains(key) || (exported && !key.startsWith("QENGINE_")))
             values.insert(key, v);
     }

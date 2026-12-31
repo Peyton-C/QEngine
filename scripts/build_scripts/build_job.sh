@@ -1,5 +1,5 @@
 # shellcheck shell=bash
-# Sourced by new_instance.sh and every script it runs, not executed on its own.
+# Sourced by the Linux builders, not executed on its own.
 #
 # A build job: one ID, one private directory, and a record of every Docker
 # container, image and loop device the build allocates, so two builds can run at
@@ -7,11 +7,8 @@
 #
 #   build_job_init
 #
-# The first script of a build to call it starts the job; every script it runs
-# finds QENGINE_BUILD_ID and QENGINE_BUILD_DIR in the environment and joins it.
-# A job started here lives in /tmp/qengine-build-<ID>, or in
-# $BUILD_JOB_PARENT/<ID> when that is set: new_instance.sh uses the instance directory
-# so the finished rootfs can be renamed into place.
+# host/build.cpp provides QENGINE_BUILD_ID and QENGINE_BUILD_DIR. A builder
+# invoked directly creates its own temporary job and passes it to its children.
 #
 # Before this, every builder staged under fixed-prefix names in /tmp, compiled its
 # shims into the shared shims/ tree, ran unnamed containers from a tag another
@@ -33,7 +30,7 @@
 #
 # Written for bash 3.2, which is /bin/bash on macOS.
 
-_BUILD_JOB_DIR_SELF="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
 
 _build_job_new_id() {
     # The alphabet session IDs use. Read a fixed amount rather than piping
@@ -50,11 +47,7 @@ build_job_init() {
         BUILD_JOB_OWNER=0
     else
         QENGINE_BUILD_ID="$(_build_job_new_id)"
-        if [ -n "${BUILD_JOB_PARENT:-}" ]; then
-            QENGINE_BUILD_DIR="$BUILD_JOB_PARENT/$QENGINE_BUILD_ID"
-        else
-            QENGINE_BUILD_DIR="/tmp/qengine-build-$QENGINE_BUILD_ID"
-        fi
+        QENGINE_BUILD_DIR="/tmp/qengine-build-$QENGINE_BUILD_ID"
         # Read by the script that sourced this: it finishes the job it started.
         # shellcheck disable=SC2034
         BUILD_JOB_OWNER=1
@@ -257,74 +250,6 @@ PY
 build_publish_file() {
     mv -f "$1" "$2.part.$$"
     mv -f "$2.part.$$" "$2"
-}
-
-# Every process below $1, deepest first. ps rather than pgrep -P, which differs
-# between macOS and procps in what it prints for no match.
-_build_descendants() {
-    local _kids _k
-    _kids="$(ps -A -o pid= -o ppid= | awk -v p="$1" '$2 == p { print $1 }')"
-    for _k in $_kids; do
-        _build_descendants "$_k"
-        printf '%s\n' "$_k"
-    done
-}
-
-# build_run <command> [args]...: run a command in the background and wait for
-# it. Bash runs a trap only once the foreground command returns, and a builder
-# waiting on `docker run` may not return for minutes, so anything long runs this
-# way to let a cancel act at once. Its status is the command's.
-build_run() {
-    "$@" &
-    _BUILD_CHILD=$!
-    wait "$_BUILD_CHILD"
-}
-
-# build_job_cancel <exit status>: the INT and TERM handler of the script that
-# owns the build's process tree, new_instance.sh. Stops that tree, removes the
-# build's running containers, kills the tree, then has cancel_build.sh look
-# again for this build's containers and loop devices, and nothing else's. Exits
-# with the status given, 130 or 143 by convention. A later signal is ignored, so
-# a second Ctrl-C cannot interrupt the cleanup.
-#
-# The containers go before the tree dies and before cancel_build.sh's own
-# checks: a privileged container holds the rootfs mounted for only a second or
-# two, and the point of cancelling is that it stops there. Stopping the tree
-# first keeps a builder from starting another container meanwhile; one whose
-# request was already on its way is caught by cancel_build.sh.
-build_job_cancel() {
-    local _pass _p _tree _ids
-    trap '' INT TERM
-    # Nothing here may end the handler early: a failed note on a full disk
-    # would otherwise leave the tree stopped and the containers running.
-    set +e
-    echo "--- cancelling build $QENGINE_BUILD_ID ---" >&2
-    build_note phase name=cancelling
-    _tree="$(_build_descendants $$)"
-    for _p in $_tree; do kill -STOP "$_p" 2>/dev/null || true; done
-    _ids="$(docker ps -q --filter "label=org.qengine.build=$QENGINE_BUILD_ID" 2>/dev/null || true)"
-    if [ -n "$_ids" ]; then
-        # shellcheck disable=SC2086
-        docker rm -f $_ids >/dev/null 2>&1 || true
-        build_note cancel_removed containers="$(printf '%s' "$_ids" | tr '\n' ' ')"
-    fi
-    # Twice, for anything a dying parent started between the two looks.
-    for _pass in 1 2; do
-        for _p in $(_build_descendants $$); do
-            kill -KILL "$_p" 2>/dev/null || true
-        done
-    done
-    wait 2>/dev/null || true
-    # Read by the caller's EXIT trap, which keeps the workspace when something
-    # of the build may still be attached to it.
-    # shellcheck disable=SC2034
-    if "$_BUILD_JOB_DIR_SELF/cancel_build.sh" "$QENGINE_BUILD_DIR" >&2; then
-        BUILD_JOB_CLEAN=1
-    else
-        BUILD_JOB_CLEAN=0
-    fi
-    build_note phase name=cancelled
-    exit "$1"
 }
 
 # build_job_finish <exit status>: the EXIT handler of a script that may have

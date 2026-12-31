@@ -48,6 +48,15 @@ QString probe(QString bin, QStringList args, bool required = false) {
         throw Error{bin + ": " + (output.isEmpty() ? p.errorString() : output)};
     return output;
 }
+} // namespace
+bool validDisplay(const QString &mode) {
+    return QStringList{"sdl", "sdl-gl", "vnc", "egl-vnc", "none", "cocoa"}.contains(mode);
+}
+void lockInstance(QFile &lock, QString dir) {
+    lock.setFileName(dir + "/.run.lock");
+    if (!lock.open(QFile::Append) || flock(lock.handle(), LOCK_EX | LOCK_NB) != 0)
+        throw Error{"cannot lock " + dir + ", missing, running or building"};
+}
 QString rootUuid(QString image) {
     auto bin = find({"dumpe2fs", "/sbin/dumpe2fs", "/usr/sbin/dumpe2fs",
                      "/opt/homebrew/opt/e2fsprogs/sbin/dumpe2fs"});
@@ -59,6 +68,7 @@ QString rootUuid(QString image) {
         throw Error{"cannot read filesystem UUID from " + image};
     return uuid;
 }
+namespace {
 void instance(Env &env, QString path) {
     // Older instances used LAUNCHER. Read data assignments only, including
     // exported overrides, without evaluating the file as a program.
@@ -183,7 +193,7 @@ QString displayMode(QString mode, QString gl, QString bin, QStringList &messages
     if (mode.isEmpty())
         mode = QSysInfo::kernelType() == "darwin" ? (serves("egl-headless") ? "egl-vnc" : "cocoa")
                                                   : "sdl-gl";
-    if (!QStringList{"sdl", "sdl-gl", "vnc", "egl-vnc", "none", "cocoa"}.contains(mode))
+    if (!validDisplay(mode))
         throw Error{"invalid display mode: " + mode};
     if (gl == "on") {
         if (mode == "sdl")
@@ -235,9 +245,7 @@ QemuCommand::QemuCommand(const QString &root, const Launch &opt, QString gl, con
         if (opt.instance.contains('/') || opt.instance == "." || opt.instance == "..")
             throw Error{"invalid_instance"};
         auto dir = root + "/build/instances/" + opt.instance;
-        lock.setFileName(dir + "/.run.lock");
-        if (!lock.open(QFile::Append) || flock(lock.handle(), LOCK_EX | LOCK_NB) != 0)
-            throw Error{"cannot lock " + dir + ", missing, running or building"};
+        lockInstance(lock, dir);
         if (QFile::exists(dir + "/.build"))
             throw Error{"incomplete instance, rebuild " + opt.instance};
         instance(env, dir + "/instance.env");

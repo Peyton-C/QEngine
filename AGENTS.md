@@ -53,7 +53,8 @@ update .img  ->  new_instance.sh  ->  build/instances/<name>/  ->  run_instance.
 
 | Path | What |
 | --- | --- |
-| `scripts/build_scripts/` | `new_instance.sh`, a rootfs builder per family and architecture, the kernel builder, the Mesa and qtwayland builders, and patches to QEMU, ANGLE, qtwayland and Qt 5's software renderer |
+| `host/build.cpp` | Firmware and product selection, build dispatch, cancellation and instance settings for the CLI and `new_instance.sh` |
+| `scripts/build_scripts/` | A rootfs builder per family and architecture, the kernel builder, the Mesa and qtwayland builders, and patches to QEMU, ANGLE, qtwayland and Qt 5's software renderer |
 | `scripts/build_scripts/rootfs_steps/` | Steps the builders source into their privileged container: telemetry, devicetree, MONTERO, Mesa, Legacy Engine, resizing, checks |
 | `host/launch.cpp` | The QEMU command line for the CLI, desktop and foreground wrappers in `scripts/qemu/` |
 | `scripts/pi/` | Staging an instance for the Pi and running it there, its services and sway configs |

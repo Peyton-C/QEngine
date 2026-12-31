@@ -31,6 +31,14 @@
 _EXTRACT_ROOTFS_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 extract_rootfs() {
+    # Assemble the very image the coordinator identified, even if the updater
+    # changes while the build runs. Standalone builders still extract below.
+    if [ "${QENGINE_USE_PROBE:-}" = 1 ]; then
+        _probe="${QENGINE_BUILD_DIR:?}/work/probe.img"
+        EXTRACTED_ROOTFS_SIZE="$(wc -c < "$_probe")"
+        mv "$_probe" "$2"
+        return
+    fi
     _updater_img=""
     case "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" in
         504b0304|4d5a*|377abcaf)

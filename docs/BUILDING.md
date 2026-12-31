@@ -19,7 +19,7 @@ Run commands from the repository root. Start Docker before building; the builder
 export PATH="$(brew --prefix e2fsprogs)/sbin:$PATH"
 ```
 
-Build the [CLI](CLI.md) or desktop before launching an instance. The shell wrappers look for `build/cli/qengine` and then `build/desktop/qengine`. Set `QENGINE_CLI` to use another binary.
+Build the [CLI](CLI.md) or desktop before creating or launching an instance. The shell wrappers look for `build/cli/qengine` and then `build/desktop/qengine`. Set `QENGINE_CLI` to use another binary.
 
 ## Instance
 Point `--firmware` at an update image, a zipped image, a Mac updater zip or a Windows updater executable. QEngine detects the family and architecture from the extracted rootfs.
@@ -35,7 +35,7 @@ The launcher prints the serial, SSH and VNC connection details. Log in as `root`
 | Build option | Effect |
 | --- | --- |
 | `--name NAME` | Creates or reuses `build/instances/NAME/` |
-| `--firmware PATH` | Supplies the firmware, required on every invocation |
+| `--firmware PATH` | Supplies the firmware, defaults to the recorded path on rebuild |
 | `--device FAMILY` | Selects a family explicitly; QEngine checks it against the rootfs |
 | `--product-code CODE` | Selects the product identity and records it for later rebuilds |
 | `--montero` / `--no-montero` | Enables or removes MONTERO on Qt 6 Engine; records the choice |
@@ -45,7 +45,7 @@ The launcher prints the serial, SSH and VNC connection details. Log in as `root`
 
 Use a new instance name for another device or firmware version. Use `--force` to apply changed shims, firmware or build options to an existing instance. Without it, QEngine keeps a completed rootfs. Stop that instance before rebuilding it.
 
-`new_instance.sh` rewrites `instance.env` when it runs. It carries forward recorded product-code and MONTERO choices, but custom launch settings should be saved and reapplied after a rebuild. Pass `--size` again when rebuilding a non-default image size.
+QEngine keeps the product, MONTERO and [compatible launch settings](../scripts/build_scripts/INSTANCES.md#rebuild) across rebuilds. Pass `--size` again when rebuilding a non-default image size.
 
 ## Targets
 | Family | Architecture | Guide |
@@ -72,13 +72,13 @@ QEngine reads the firmware container directly and checks its embedded rootfs dig
 The readers live in [scripts/build_scripts/](../scripts/build_scripts/). Use `--binwalk` only for a container QEngine cannot read or to compare extraction results. That path does not verify the rootfs. Binwalk 3 cannot unpack plain FIT firmware, and binwalk 2 produces a broken rootfs from SYSTEM ONE 5.2.0. QEngine does not record this extraction override in `instance.env`.
 
 ## Rootfs
-`new_instance.sh` reads `registry/families.txt` and selects a builder from rootfs markers and the dynamic loader's architecture. `ld-linux-aarch64.so.1` selects arm64; `ld-linux-armhf.so.3` selects armhf. The firmware filename and product code do not determine the architecture.
+QEngine reads `registry/families.txt` and selects a builder from rootfs markers and the dynamic loader's architecture. `ld-linux-aarch64.so.1` selects arm64; `ld-linux-armhf.so.3` selects armhf. The firmware filename and product code do not determine the architecture.
 
 The builder grows the raw image with `qemu-img`, checks the filesystem with `e2fsck`, and grows it with `resize2fs`. It compiles shims from source, installs the matching graphics libraries, and configures the application service and hardware stand-ins. Every builder runs the shared telemetry-blocking step. The firmware's application binary stays unmodified.
 
 Shared steps live in [rootfs_steps/](../scripts/build_scripts/rootfs_steps/). Builders source them inside the privileged container; they are safe to apply again to the same image. See [Identity](engine/IDENTITY.md), [Display and input](engine/DISPLAY.md) and [Audio and MIDI](engine/AUDIO_MIDI.md) for Engine's shim mechanisms.
 
-`new_instance.sh` writes `.rootfs.complete` only after the rootfs builder succeeds. If a build fails, rerun the same command; an image without that marker is rebuilt. Later failures, such as kernel preparation, can reuse the completed rootfs.
+QEngine publishes the verified rootfs and `.rootfs.complete` after preparing the disks, kernel and settings. Rerun a failed build with the same options.
 
 ## Toolchain
 Build userspace tools for the guest's architecture and against a glibc no newer than the guest's. The contemporary shim builders use Debian bookworm; legacy Engine shims link against the extracted firmware's own libraries. Qt-linked plugins also need matching Qt headers and libraries. Follow the target builder rather than copying libraries from the host.

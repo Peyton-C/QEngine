@@ -3,7 +3,7 @@
 #include <csignal>
 using namespace QEngine;
 static volatile sig_atomic_t interrupted = 0;
-static void interrupt(int) { interrupted = 1; }
+static void interrupt(int sig) { interrupted = sig; }
 static bool cancelled() { return interrupted != 0; }
 static int number(QString s, int min, int max) {
     bool ok;
@@ -16,6 +16,43 @@ static QJsonObject execute(Host h, QStringList a) {
     if (a.size() < 1)
         throw Error{"expected_command"};
     QString op = a.takeFirst();
+    if (op == "build") {
+        Build b;
+        while (!a.isEmpty()) {
+            auto flag = a.takeFirst();
+            if (flag == "--force")
+                b.force = true;
+            else if (flag == "--binwalk")
+                b.binwalk = true;
+            else if (flag == "--montero")
+                b.montero = true;
+            else if (flag == "--no-montero")
+                b.montero = false;
+            else {
+                if (a.isEmpty() || a.first().startsWith("--"))
+                    throw Error{"missing value for " + flag};
+                auto v = a.takeFirst();
+                if (flag == "--name")
+                    b.instance = v;
+                else if (flag == "--firmware")
+                    b.firmware = v;
+                else if (flag == "--device")
+                    b.family = v;
+                else if (flag == "--product-code")
+                    b.product = v;
+                else if (flag == "--size")
+                    b.size = v;
+                else if (flag == "--audio-card-name")
+                    b.audioCard = v;
+                else
+                    throw Error{"unknown option " + flag};
+            }
+        }
+        signal(SIGINT, interrupt);
+        signal(SIGTERM, interrupt);
+        return h.build(b, cancelled,
+                       [](const QByteArray &data) { fwrite(data.data(), 1, data.size(), stderr); });
+    }
     if (op == "run" || op == "run-raw")
         return foreground(h, a, op == "run-raw");
     if (op == "list" && a.isEmpty())
@@ -100,7 +137,8 @@ int main(int argc, char **argv) {
         }
         result = execute(host, a);
     } catch (const Error &e) {
-        result = {{"error", e.message}, {"exit", 1}};
+        result = {{"error", e.message},
+                  {"exit", e.message == "build_cancelled" ? 128 + int(interrupted) : 1}};
     }
     auto json = QJsonDocument(result).toJson(compact ? QJsonDocument::Compact : QJsonDocument::Indented);
     puts(json.constData());

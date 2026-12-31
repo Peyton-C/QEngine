@@ -11,7 +11,8 @@ QENGINE_RUNTIME="$run" AUDIODEV_BACKEND="wav,path=$wav" \
     nohup scripts/qemu/run_instance.sh --name "$name" --display vnc --no-gl \
     > "$run/qemu.log" 2>&1 < /dev/null &
 pid=$!
-for ((i=0; i<100; i++)); do
+# QEMU feature probes and dumpe2fs can take over ten seconds on a Pi 400.
+for ((i=0; i<600; i++)); do
     kill -0 "$pid" 2>/dev/null || break
     if [ -S "$run/qmp" ] && [ -S "$run/serial" ]; then
         ln -sfn "$run" "$OUT/$name.run"

@@ -7,6 +7,9 @@
 #include <array>
 #include <csignal>
 #include <fcntl.h>
+#include <sys/wait.h>
+#include <thread>
+#include <unistd.h>
 
 namespace QEngine {
 namespace {
@@ -168,7 +171,6 @@ QJsonObject Host::start(const Launch &opt) const {
     QLockFile launching(root + "/build/runs/start.lock");
     if (!launching.tryLock(10000))
         throw Error{"launch_busy"};
-    QProcess p;
     RunEndpoints run{id, rt, out, {}};
     // Reserve all four together. Serialize the gap between closing the
     // reservations and QEMU binding them. Other launchers can still win,
@@ -182,28 +184,51 @@ QJsonObject Host::start(const Launch &opt) const {
         run.ports.insert(key, port.serverPort());
     }
     QemuCommand cmd(root, opt, opt.display == "vnc" ? "off" : "on", run);
-    p.setProgram(cmd.program);
-    p.setArguments(cmd.args);
-    // The lock is close-on-exec in the parent so unrelated children, including
-    // other launches from the desktop, cannot keep this instance locked.
-    p.setChildProcessModifier([fd = cmd.lock.handle()] {
-        if (fcntl(fd, F_SETFD, 0) < 0)
-            _exit(126);
-    });
     QFile logFile(log);
     if (!logFile.open(QFile::WriteOnly))
         throw Error{"cannot create " + log};
     logFile.write(cmd.messages.join('\n').toUtf8() + "\n");
     logFile.close();
-    p.setWorkingDirectory(root);
-    p.setStandardInputFile(QProcess::nullDevice());
-    p.setStandardOutputFile(log, QIODevice::Append);
-    p.setProcessChannelMode(QProcess::MergedChannels);
+    // startDetached loses the right to reap the child. Keep it until
+    // publication so even a wedged QMP server can be killed without a PID
+    // reuse race. Prepare everything before fork on the threaded desktop.
+    QList<QByteArray> bytes{QFile::encodeName(QStandardPaths::findExecutable(cmd.program))};
+    for (const auto &arg : cmd.args)
+        bytes << arg.toLocal8Bit();
+    QList<char *> argv;
+    for (auto &arg : bytes)
+        argv << arg.data();
+    argv << nullptr;
+    auto args = argv.data();
+    auto cwd = QFile::encodeName(root);
+    auto path = QFile::encodeName(log);
+    int fd = cmd.lock.handle();
     for (auto &port : ports)
         port.close();
-    qint64 pid;
-    if (!p.startDetached(&pid))
+    pid_t pid = fork();
+    if (pid < 0)
         throw Error{"launch_failed: " + log};
+    if (!pid) {
+        int input = open("/dev/null", O_RDONLY | O_CLOEXEC);
+        int output = open(path.constData(), O_WRONLY | O_APPEND | O_CLOEXEC);
+        if (setsid() < 0 || chdir(cwd.constData()) || fcntl(fd, F_SETFD, 0) < 0 || dup2(input, 0) < 0 ||
+            dup2(output, 1) < 0 || dup2(output, 2) < 0)
+            _exit(126);
+        execv(args[0], args);
+        _exit(127);
+    }
+    auto exited = [&] {
+        if (!pid)
+            return true;
+        auto result = waitpid(pid, nullptr, WNOHANG);
+        if (result == pid || (result < 0 && errno == ECHILD))
+            pid = 0;
+        return !pid;
+    };
+    auto reap = [](pid_t child) {
+        while (waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
+        }
+    };
     QJsonObject r{{"id", id},   {"instance", opt.instance}, {"runtime", rt},
                   {"log", log}, {"directory", out},         {"snapshot", opt.snapshot}};
     r["pid"] = pid;
@@ -212,7 +237,7 @@ QJsonObject Host::start(const Launch &opt) const {
     QDeadlineTimer deadline(20000);
     try {
         while (!QFile::exists(rt + "/qmp")) {
-            if (deadline.hasExpired() || !QFile::exists(log) || (::kill(pid, 0) < 0 && errno == ESRCH))
+            if (deadline.hasExpired() || !QFile::exists(log) || exited())
                 throw Error{"launch_failed: " + log};
             QThread::msleep(40);
         }
@@ -239,13 +264,21 @@ QJsonObject Host::start(const Launch &opt) const {
         auto json = QJsonDocument(r).toJson();
         if (!f.open(QFile::WriteOnly) || f.write(json) != json.size() || !f.commit())
             throw Error{"cannot save run"};
+        std::thread(reap, pid).detach();
         tmp.setAutoRemove(false);
         return r;
     } catch (...) {
-        try {
-            qmp(r, "quit");
-        } catch (const Error &) {
+        for (int signal : {SIGTERM, SIGKILL}) {
+            if (exited())
+                break;
+            ::kill(pid, signal);
+            QDeadlineTimer grace(500);
+            while (!exited() && !grace.hasExpired())
+                QThread::msleep(10);
         }
+        // Even SIGKILL can be delayed by uninterruptible disk I/O.
+        if (!exited())
+            std::thread(reap, pid).detach();
         throw;
     }
 }

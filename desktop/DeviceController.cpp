@@ -53,6 +53,7 @@ DeviceController::DeviceController(QString root) : host{root} {
             refresh();
         emit statsChanged();
     });
+    connect(&scan, &QFutureWatcher<Snapshot>::finished, this, &DeviceController::applySnapshot);
     poll.start(1500);
     refresh();
 }
@@ -61,9 +62,32 @@ DeviceController::~DeviceController() {
     action.waitForFinished();
 }
 void DeviceController::refresh() {
-    try {
-        auto runs = host.runs();
-        auto list = host.list();
+    if (scanning || busy)
+        return;
+    scanning = true;
+    scan.setFuture(QtConcurrent::run([host = host, epoch = generation] {
+        Snapshot snapshot{{}, {}, {}, epoch};
+        try {
+            snapshot.runs = host.runs();
+            snapshot.list = host.list();
+        } catch (const Error &e) {
+            snapshot.error = e.message;
+        }
+        return snapshot;
+    }));
+}
+void DeviceController::applySnapshot() {
+    scanning = false;
+    const auto snapshot = scan.result();
+    if (snapshot.epoch != generation || busy) {
+        refresh();
+        return;
+    }
+    if (!snapshot.error.isEmpty()) {
+        message = snapshot.error;
+    } else {
+        const auto &runs = snapshot.runs;
+        const auto &list = snapshot.list;
         QVariantList rows;
         QJsonObject next;
         for (auto v : list) {
@@ -85,8 +109,6 @@ void DeviceController::refresh() {
         instances = rows;
         if (next.value("id").toString() != current.value("id").toString())
             bind(next);
-    } catch (const Error &e) {
-        message = e.message;
     }
     emit changed();
 }
@@ -96,6 +118,7 @@ void DeviceController::select(QString name) {
     detach();
     selected = name;
     message.clear();
+    emit changed();
     refresh();
 }
 void DeviceController::detach() {
@@ -204,7 +227,7 @@ void DeviceController::control(bool take) {
             writer = std::make_unique<Writer>(current);
             if (current.contains("touch"))
                 touch.connectToServer(current["touch"].toString());
-            if (current.contains("midi") && current["product"] == "JP24")
+            if (usesPanel())
                 midi.connectToHost(QHostAddress::LocalHost, current["midi"].toInt());
         } catch (const Error &e) {
             message = e.message;

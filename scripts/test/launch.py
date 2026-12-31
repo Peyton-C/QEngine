@@ -12,6 +12,90 @@ ROOT = Path(__file__).resolve().parents[2]
 CLI = Path(os.environ.get("QENGINE_CLI", ROOT / "build/cli/qengine")).resolve()
 
 
+def failed_start(root, qemu, instance, env):
+    # A real child holds the inherited lock, accepts QMP and ignores TERM.
+    # On retry the same fixture completes the UUID and status handshake.
+    qemu.write_text("""#!/usr/bin/env python3
+import json, os, signal, socket, sys, time
+from pathlib import Path
+if "-qmp" not in sys.argv:
+    print("virtio-sound-pci")
+    sys.exit()
+endpoint = sys.argv[sys.argv.index("-qmp") + 1].split(",")[0][5:]
+uuid = sys.argv[sys.argv.index("-uuid") + 1]
+Path("pid").write_text(str(os.getpid()))
+sock = socket.socket(socket.AF_UNIX)
+sock.bind(endpoint)
+sock.listen()
+if os.environ.get("STALL"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    client, _ = sock.accept()
+    time.sleep(30)
+    sys.exit()
+Path(endpoint).with_name("console.log").touch()
+while True:
+    client, _ = sock.accept()
+    with client, client.makefile("r") as incoming:
+        client.sendall(b'{"QMP":{}}\\n')
+        for line in incoming:
+            cmd = json.loads(line)["execute"]
+            data = {"query-uuid": {"UUID":uuid}, "query-status":{"running":True,"status":"running"}}
+            client.sendall((json.dumps({"return":data.get(cmd,{})})+"\\n").encode())
+            if cmd == "quit":
+                os.unlink(endpoint)
+                sys.exit()
+""")
+    env = dict(env, MIDI_PORT="")
+    start = [CLI, "--json", "start", "test", "--accel", "tcg"]
+    with subprocess.Popen(["sleep", "30"]) as other:
+        try:
+            result = subprocess.run(start, env=env | {"STALL": "1"}, timeout=9, capture_output=True)
+            assert result.returncode and json.loads(result.stdout)["error"] == "qmp_timeout", result
+            pid = int((root / "pid").read_text())
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                pass
+            else:
+                raise AssertionError("unresponsive QEMU survived startup")
+            with (instance / ".run.lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            run = json.loads(subprocess.check_output(start, env=env, timeout=10))
+            subprocess.run([CLI, "--json", "stop", run["id"]], env=env, check=True, timeout=15)
+            assert other.poll() is None
+        finally:
+            if other.poll() is None:
+                other.terminate()
+
+
+def deploy_preflight(root):
+    # Simulate a successful cross-host transfer of sources but a native CLI
+    # whose dynamic loader fails. No disk should have reached rsync yet.
+    scripts = root / "scripts/test"
+    scripts.mkdir(parents=True)
+    for name in ("common.sh", "deploy.sh"):
+        (scripts / name).write_bytes((ROOT / "scripts/test" / name).read_bytes())
+    (root / "build/instances/test/instance.env").write_text(
+        "KERNEL_IMG=kernel\nINITRD_IMG=initrd\nSSH_PORT=2222\nVNC_DISPLAY=1\n")
+    (root / "usb.img").write_bytes(b"tones")
+    for name, body in {
+        "ssh": 'shift; exec "$@"',
+        "rsync": 'echo "$@" >> transfers',
+        "cmake": 'mkdir -p build/cli; echo "#!/bin/sh" > build/cli/qengine; '
+                 'echo "exit 78" >> build/cli/qengine; chmod +x build/cli/qengine',
+        "qemu-system-aarch64": "exit 1",
+    }.items():
+        (root / name).write_text("#!/bin/sh\n" + body + "\n")
+        (root / name).chmod(0o700)
+    env = dict(PATH=f"{root}:{os.environ['PATH']}", QENGINE_REMOTE="stage",
+               QENGINE_TEST_DIR=str(root), QENGINE_TEST_KEY=str(root / "usb.img"))
+    result = subprocess.run(["bash", scripts / "deploy.sh", "fixture", "test"],
+                            cwd=root, env=env, timeout=10)
+    assert result.returncode == 78, result
+    transfers = (root / "transfers").read_text().splitlines()
+    assert len(transfers) == 1 and "CMakeLists.txt" in transfers[0], transfers
+
+
 def check(root):
     instance = root / "build/instances/test"
     instance.mkdir(parents=True)
@@ -79,6 +163,7 @@ esac
     with (instance / ".run.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         run(*named, error="cannot lock")
+    failed_start(root, qemu, instance, env)
     (instance / ".build").touch()
     run(*named, error="incomplete instance")
 
@@ -86,4 +171,5 @@ esac
 if __name__ == "__main__":
     with TemporaryDirectory(dir=ROOT / "build") as tmp:
         check(Path(tmp))
+        deploy_preflight(Path(tmp))
     print("Launch checks passed")

@@ -2,6 +2,7 @@
 #include "DeviceController.hpp"
 #include "GuestScreenItem.hpp"
 #include <QGuiApplication>
+#include <QLocalServer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -46,7 +47,8 @@ int main(int argc, char **argv) {
     if (argc == 1)
         return 0;
     bool playOnly = argc == 5 && QByteArray(argv[1]) == "--play";
-    if (argc != 3 && !playOnly)
+    bool ownership = argc == 5 && QByteArray(argv[1]) == "--ownership";
+    if (argc != 3 && !playOnly && !ownership)
         return 2;
     auto attach = [&](QString name) {
         device.select(name);
@@ -61,6 +63,71 @@ int main(int argc, char **argv) {
             qFatal("Cannot take control");
         QTest::qWait(600);
     };
+    if (ownership) {
+        auto cli = QCoreApplication::applicationDirPath() + "/../qengine";
+        auto compete = [&](bool busy) {
+            QProcess process;
+            process.start(cli, {"--json", "tap", device.runInfo()["id"].toString(), "20", "20"});
+            if (!process.waitForFinished(5000))
+                qFatal("CLI tap timed out");
+            auto reply = QJsonDocument::fromJson(process.readAllStandardOutput()).object();
+            if (busy ? reply["error"] != "input_busy" : !reply["released"].toBool())
+                qFatal("Unexpected CLI writer result");
+        };
+        auto tap = [&] {
+            auto pt = screen->mapToScene(screen->mapFromGuestUv(.5, .5)).toPoint();
+            QTest::mousePress(window, Qt::LeftButton, {}, pt);
+            if (!screen->pointerDown())
+                qFatal("LCD press missed");
+            QTest::mouseRelease(window, Qt::LeftButton, {}, pt);
+            if (screen->pointerDown())
+                qFatal("LCD release missed");
+        };
+        for (int i : {2, 3}) {
+            attach(argv[i]);
+            if (!device.runInfo().contains("midi") ||
+                device.runInfo()["product"] != (i == 2 ? "ACVG" : "NH08S"))
+                qFatal("Expected MIDI-capable ACVG and NH08S");
+            tap();
+            compete(true);
+            device.control(false);
+            compete(false);
+        }
+        attach(argv[3]);
+        // A private fake session accepts QMP but never greets the poller.
+        QTemporaryDir rt("/tmp/qengine-poll-XXXXXX");
+        QString uuid = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        QDir dir("build/runs/" + uuid);
+        QLocalServer stalled;
+        if (!rt.isValid() || !stalled.listen(rt.path() + "/qmp") || !QDir().mkpath(dir.path()))
+            qFatal("Cannot create polling fixture");
+        QSaveFile file(dir.filePath("run.json"));
+        if (!file.open(QIODevice::WriteOnly))
+            qFatal("Cannot open polling fixture");
+        file.write(QJsonDocument(QJsonObject{{"id", uuid}, {"runtime", rt.path()}}).toJson());
+        if (!file.commit())
+            qFatal("Cannot publish polling fixture");
+        QElapsedTimer gap;
+        gap.start();
+        QTimer heartbeat;
+        qint64 longest = 0;
+        QObject::connect(&heartbeat, &QTimer::timeout, [&] { longest = qMax(longest, gap.restart()); });
+        heartbeat.start(25);
+        bool accepted = QTest::qWaitFor([&] { return stalled.hasPendingConnections(); }, 5000);
+        dir.removeRecursively();
+        if (!accepted)
+            qFatal("Refresh did not query stalled QMP");
+        tap();
+        attach(argv[4]);
+        heartbeat.stop();
+        if (longest > 1000 || device.runInfo()["product"] != "JP24")
+            qFatal("Refresh blocked the GUI or rebound a stale run");
+        tap();
+        compete(true);
+        device.control(false);
+        qInfo() << "Ownership and polling passed, longest GUI tick (ms)" << longest;
+        return 0;
+    }
     auto drag = [&](QString name) {
         auto target = item(name);
         auto at = target->mapToScene(QPointF(target->width() * .8, target->height() * .5)).toPoint();

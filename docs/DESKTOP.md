@@ -34,6 +34,8 @@ USB attaches a raw disk image read-only. Console shows recent serial output. Ins
 ## Checks
 Add `-DQENGINE_DESKTOP_TESTS=ON` when configuring with Qt Test installed. Start two disposable guests through the CLI, with a prepared JP24 first. Run `build/desktop/desktop/desktop-check FIRST SECOND` with their instance names. The check replays mouse and touch input through the window, including two faders, Shift and a pad, jog and crossfader, knob and LCD, cancellation, focus loss and instance switching. It writes screenshots under `build/`. On a headless Linux host set `QT_QPA_PLATFORM=offscreen` and `QT_QUICK_BACKEND=software`.
 
+Start disposable ACVG, NH08S and JP24 guests with MIDI enabled. Run `build/desktop/desktop/desktop-check --ownership ACVG_NAME NH08S_NAME JP24_NAME` from the checkout. It checks LCD input, competing CLI taps and switching guests while a test QMP connection stalls.
+
 Run the [touch check](../scripts/test/README.md#device-checks) first to confirm that Engine’s touchscreen receives two contacts. With a track loaded and the waveform visible on a disposable JP24 guest, release input and run `build/desktop/desktop/desktop-check --pinch NAME`. The beat markers should move closer together.
 
 See the [playback check](../scripts/test/README.md) to measure audio through the panel.

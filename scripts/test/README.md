@@ -69,8 +69,12 @@ Pass `QEMU_EXTRA_ARGS=-snapshot` to `boot.sh` to leave the instance's disks unto
 On the Mac, arm64 runs under HVF and armv7 under TCG, as Apple Silicon has no AArch32. To hear CoreAudio instead of checking a file, start the instance with `run_instance.sh` and leave `AUDIODEV_BACKEND` unset.
 
 ## A run on a test host
-Build on the Mac and run on the host, which needs only QEMU, ssh and Python 3. `deploy.sh` keeps a copy of `scripts/` and the shared kernels under `~/qengine` on the host, or `QENGINE_REMOTE`, so it works on a fresh one:
+Install Bash, rsync, OpenSSH, Python 3, e2fsprogs, QEMU with `qemu-system-aarch64`, CMake 3.21 or later, Make or Ninja, a C++17 compiler and Qt 6.4 or later with Core and Network development files on the host. `deploy.sh` builds and runs the native CLI there before copying disks.
+
+Use a dedicated directory on the host. `deploy.sh` replaces the staged sources, keys and images under `~/qengine` or `QENGINE_REMOTE`. Stop the guest before redeploying. QEMU discards guest writes on exit. A successful deployment checks both tone files over guest SSH.
 ```
+scripts/test/make_tones.sh
+export QENGINE_REMOTE=qengine-test
 scripts/test/deploy.sh user@host prime4-5.3.0
 scripts/test/trial.sh -H user@host prime4-5.3.0 60
 ```

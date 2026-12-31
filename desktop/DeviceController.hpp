@@ -24,8 +24,7 @@ class DeviceController : public QObject {
     ~DeviceController();
     RfbClient &rfb() { return viewer; }
     bool writing() const {
-        return writer && connected &&
-               (!current.contains("midi") || midi.state() == QTcpSocket::ConnectedState);
+        return writer && connected && (!usesPanel() || midi.state() == QTcpSocket::ConnectedState);
     }
     QVariantMap runInfo() const { return current.toVariantMap(); }
     qint64 feedbackMs() const { return latency; }
@@ -52,7 +51,16 @@ class DeviceController : public QObject {
     void statsChanged();
 
   private:
+    bool usesPanel() const { return current["product"] == "JP24" && current.contains("midi"); }
+    struct Snapshot {
+        QJsonArray runs, list;
+        QString error;
+        quint64 epoch;
+    };
+    QFutureWatcher<Snapshot> scan;
+    bool scanning = false;
     void refresh();
+    void applySnapshot();
     void detach();
     void bind(QJsonObject run);
     void receive();

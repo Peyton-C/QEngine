@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ContactItem.hpp"
 #include "RfbClient.hpp"
 
 #include <QElapsedTimer>
@@ -17,7 +18,7 @@ class DeviceController;
 // changed pixels into a persistent GPU texture (QRhiTexture when running on an
 // RHI backend such as OpenGL, Vulkan or Metal; dirty-row QImage fallback on the
 // Qt Quick software backend).
-class GuestScreenItem : public QQuickItem {
+class GuestScreenItem : public ContactItem {
     Q_OBJECT
     Q_PROPERTY(QObject *controller READ controller WRITE setController NOTIFY controllerChanged)
     Q_PROPERTY(int guestWidth READ guestWidth NOTIFY guestSizeChanged)
@@ -67,11 +68,7 @@ class GuestScreenItem : public QQuickItem {
   protected:
     QSGNode *updatePaintNode(QSGNode *oldNode, UpdatePaintNodeData *data) override;
     void geometryChange(const QRectF &newGeometry, const QRectF &oldGeometry) override;
-    void mousePressEvent(QMouseEvent *event) override;
-    void mouseMoveEvent(QMouseEvent *event) override;
-    void mouseReleaseEvent(QMouseEvent *event) override;
-    void mouseUngrabEvent() override;
-    void touchEvent(QTouchEvent *event) override;
+    bool contains(const QPointF &p) const override { return computeContentRect().contains(p); }
 
   private:
     QRectF computeContentRect() const;

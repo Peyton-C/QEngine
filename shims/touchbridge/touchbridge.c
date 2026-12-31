@@ -299,6 +299,80 @@ static void sync_report(void) { emit(EV_SYN, SYN_REPORT, 0); }
  * and the reader ends the frame on the real position. */
 static int neighbour(int v) { return v > 0 ? v - 1 : v + 1; }
 
+/* The tablet owns slot zero. Extra fingers arrive over a run-private
+ * virtio port as "slot x y\n" in 16-bit normalized coordinates. A negative
+ * pair lifts the finger. All slots belong to this same uinput device so Qt
+ * can recognize a pinch. A disconnected writer must not leave fingers down. */
+static unsigned extra;
+static void contact(int slot, int x, int y) {
+    if (slot < 1 || slot > 9 || x > 65535 || y > 65535) return;
+    unsigned bit = 1u << slot;
+    if (x < 0 || y < 0) {
+        if (!(extra & bit)) return;
+        emit(EV_ABS, ABS_MT_SLOT, slot);
+        emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
+        extra &= ~bit;
+        if (!extra && !touch_active) emit(EV_KEY, BTN_TOUCH, 0);
+    } else {
+        x = (int)((long long)x * (screen_w - 1) / 65535);
+        y = (int)((long long)y * (screen_h - 1) / 65535);
+        emit(EV_ABS, ABS_MT_SLOT, slot);
+        if (!(extra & bit)) {
+            emit(EV_ABS, ABS_MT_TRACKING_ID, slot + 1);
+            if (!extra && !touch_active) emit(EV_KEY, BTN_TOUCH, 1);
+            extra |= bit;
+            emit(EV_ABS, ABS_MT_POSITION_X, neighbour(x));
+            emit(EV_ABS, ABS_MT_POSITION_Y, neighbour(y));
+        }
+        emit(EV_ABS, ABS_MT_POSITION_X, x);
+        emit(EV_ABS, ABS_MT_POSITION_Y, y);
+    }
+    sync_report();
+}
+
+static int contact_port(void) {
+    if (opt_index) return -1;
+    DIR *dir = opendir("/sys/class/virtio-ports");
+    if (!dir) return -1;
+    int fd = -1;
+    struct dirent *e;
+    while ((e = readdir(dir))) {
+        if (e->d_name[0] == '.') continue;
+        char path[320], name[64];
+        snprintf(path, sizeof path, "/sys/class/virtio-ports/%s/name", e->d_name);
+        FILE *f = fopen(path, "r");
+        if (!f) continue;
+        int match = fgets(name, sizeof name, f) && !strcmp(name, "org.qengine.touch\n");
+        fclose(f);
+        if (!match) continue;
+        snprintf(path, sizeof path, "/dev/%s", e->d_name);
+        fd = open(path, O_RDWR | O_NONBLOCK | O_CLOEXEC);
+        break;
+    }
+    closedir(dir);
+    return fd;
+}
+
+static void contacts_read(int fd, int disconnected) {
+    static char line[40];
+    static size_t used;
+    char data[512];
+    ssize_t n = read(fd, data, sizeof data);
+    for (ssize_t i = 0; i < n; i++) {
+        if (data[i] == '\n') {
+            line[used] = 0;
+            int slot, x, y;
+            if (sscanf(line, "%1d %6d %6d", &slot, &x, &y) == 3)
+                contact(slot, x, y);
+            used = 0;
+        } else if (used < sizeof line - 1) line[used++] = data[i];
+    }
+    if (disconnected || n == 0) {
+        used = 0;
+        for (int i = 1; i <= 9; ++i) contact(i, -1, -1);
+    }
+}
+
 static void touch_down(int x, int y) {
     emit(EV_ABS, ABS_MT_SLOT, 0);
     emit(EV_ABS, ABS_MT_TRACKING_ID, 1);
@@ -326,7 +400,7 @@ static void touch_move(int x, int y) {
 static void touch_up(void) {
     emit(EV_ABS, ABS_MT_SLOT, 0);
     emit(EV_ABS, ABS_MT_TRACKING_ID, -1);
-    emit(EV_KEY, BTN_TOUCH, 0);
+    if (!extra) emit(EV_KEY, BTN_TOUCH, 0);
     sync_report();
 }
 
@@ -821,7 +895,23 @@ int main(int argc, char **argv) {
     int btn_down = 0;
     int cur_x = 0, cur_y = 0;
 
-    for (;;) {
+    int port = contact_port();
+    while (1) {
+        if (port >= 0) {
+            // virtio_console reports HUP continuously without a host.
+            // Poll just the tablet between checks for reconnection.
+            struct pollfd fds[] = {{srcfd, POLLIN, 0}, {port, POLLIN, 0}};
+            if (poll(fds, 2, -1) < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (fds[1].revents) {
+                int gone = fds[1].revents & (POLLHUP | POLLERR | POLLNVAL);
+                contacts_read(port, gone);
+                if (gone && !fds[0].revents) poll(fds, 1, 40);
+            }
+            if (!fds[0].revents) continue;
+        }
         ssize_t n = read(srcfd, &ev, sizeof(ev));
         if (n != (ssize_t)sizeof(ev)) {
             if (n < 0 && errno == EINTR) continue;

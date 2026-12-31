@@ -4,6 +4,7 @@
 import argparse
 import json
 import os
+import struct
 import subprocess
 import tempfile
 import time
@@ -247,8 +248,56 @@ for i in 0 1 2; do kill $(cat /run/reader$i); wc -c </run/head$i; done""",
                 raise RuntimeError(n, counts)
 
 
+def touch(args):
+    # JP24 is arm64. Read the same protocol B event stream as Engine,
+    # including the tracking IDs, not just the desktop's pointer state.
+    driver = os.environ.get(
+        "QENGINE_PANEL_CHECK", ROOT / "build/desktop/desktop/desktop-check"
+    )
+    with boot(args) as run, tempfile.TemporaryDirectory() as tmp:
+        deadline = time.monotonic() + 90
+        while not guest(
+            run,
+            """node=$(readlink -f /dev/input/qengine-touch0)
+ls -l /proc/$(pidof Engine)/fd 2>/dev/null | grep -F " -> $node" || true""",
+        ):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Engine has not opened the touchscreen")
+            time.sleep(1)
+        guest(
+            run,
+            """nohup cat /dev/input/qengine-touch0 >/run/contacts 2>/dev/null </dev/null &
+echo $! >/run/reader""",
+        )
+        subprocess.run(
+            [driver, "--lcd", args.instance], cwd=ROOT, timeout=45, check=True
+        )
+        guest(run, "kill $(cat /run/reader)")
+        events = Path(tmp) / "contacts"
+        call("get", run, "/run/contacts", events)
+        slot = 0
+        changes = []
+        for _, _, kind, code, value in struct.iter_unpack(
+            "<qqHHi", events.read_bytes()
+        ):
+            if kind == 3 and code == 47:  # ABS_MT_SLOT
+                slot = value
+            elif kind == 3 and code == 57:  # ABS_MT_TRACKING_ID
+                changes.append((slot, value))
+            elif kind == 1 and code == 330:  # BTN_TOUCH
+                changes.append(("down", value))
+        if changes != [(0, 1), ("down", 1), (1, 2), (1, -1), (0, -1), ("down", 0)]:
+            raise RuntimeError(changes)
+
+
 if __name__ == "__main__":
-    cases = {"enginex": enginex, "sample": sample, "live": live, "heads": heads}
+    cases = {
+        "enginex": enginex,
+        "sample": sample,
+        "live": live,
+        "heads": heads,
+        "touch": touch,
+    }
     parser = argparse.ArgumentParser()
     parser.add_argument("case", choices=cases)
     parser.add_argument("instance")

@@ -29,6 +29,8 @@ QEngine rewrites screen configuration for the virtual connector and serves panel
 ## Touch
 Engine expects touch events. On EGLFS, `touchbridge` finds QEMU's tablet by its device name and absolute-axis capabilities, then emits uinput multitouch events. It does not depend on a fixed `/dev/input/eventN` number. Qt consumes the synthetic device through `evdevtouch`.
 
+On single-screen JP24 runs with MIDI, QEngine gives the desktop a private `org.qengine.touch` virtio port. The tablet owns slot 0. `touchbridge` sends the other contacts to slots 1 through 9 of the same device and releases them when the desktop disconnects.
+
 On legacy firmware, `vnctouchbridge` translates the VNC client's pointer messages instead. Use the instance's Engine VNC port so those messages pass through the bridge. A rendered frame alone does not establish input support; the [legacy guide](LEGACY.md) and [armv7 build guide](../../scripts/build_scripts/BUILD_ARMV7_ENGINE.md) describe the checked interactions and remaining limits.
 
 ## Pi

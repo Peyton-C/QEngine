@@ -23,6 +23,7 @@ int main(int argc, char **argv) {
     });
     QQuickStyle::setStyle("Basic");
     DeviceController device(QDir::currentPath());
+    qmlRegisterType<ContactItem>("QEngine", 1, 0, "ContactItem");
     qmlRegisterType<GuestScreenItem>("QEngine", 1, 0, "GuestScreenItem");
     std::atomic<int> swaps{0};
     QQmlApplicationEngine engine;
@@ -98,10 +99,137 @@ int main(int argc, char **argv) {
         device.control(false);
         return ok ? 0 : 1;
     }
+    if (QByteArray(argv[1]) == "--lcd" || QByteArray(argv[1]) == "--pinch") {
+        attach(argv[2]);
+        if (!device.runInfo().contains("touch"))
+            qFatal("No guest contact socket");
+        window->setProperty("screenOnly", true);
+        QTest::qWait(250);
+        auto at = [&](double u) { return screen->mapToScene(screen->mapFromGuestUv(u, .48)).toPoint(); };
+        auto touch = QTest::touchEvent(window, QTest::createTouchDevice(), false);
+        touch.press(11, at(.16)).commit();
+        QTest::qWait(120);
+        touch.stationary(11).press(12, at(.84)).commit();
+        QTest::qWait(120);
+        double distance = .34;
+        if (QByteArray(argv[1]) == "--pinch") {
+            for (int i = 1; i <= 20; ++i) {
+                distance -= .012;
+                touch.move(11, at(.5 - distance)).move(12, at(.5 + distance)).commit();
+                QTest::qWait(35);
+            }
+        }
+        touch.release(12, at(.5 + distance)).stationary(11).commit();
+        QTest::qWait(120);
+        if (!screen->pointerDown())
+            qFatal("Secondary release lifted the primary");
+        touch.release(11, at(.5 - distance)).commit();
+        QTest::qWait(120);
+        if (screen->pointerDown())
+            qFatal("Stuck LCD contact");
+        device.control(false);
+        return 0;
+    }
     attach(argv[1]);
     window->resize(1240, 820);
     QTest::qWait(300);
     window->grabWindow().save("build/live.png");
+    auto contacts = [&] {
+        qInfo() << "Window active" << window->isActive();
+        auto panel = QTest::createTouchDevice();
+        auto touch = QTest::touchEvent(window, panel, false);
+        auto commit = [&](auto &points) {
+            points.commit();
+            QTest::qWait(45);
+        };
+        auto pos = [&](QString id) {
+            auto target = item(id);
+            return target->mapToScene(target->boundingRect().center()).toPoint();
+        };
+        auto held = [&](QString id) { return item(id)->property("held").toBool(); };
+        auto value = [&](QString id) { return item(id)->property("value").toDouble(); };
+        auto left = pos("deck1.pitch"), right = pos("deck2.pitch");
+        commit(touch.press(1, left).press(2, right));
+        commit(touch.move(1, left - QPoint(0, 23)).move(2, right + QPoint(0, 23)));
+        if (value("deck1.pitch") <= .5 || value("deck2.pitch") >= .5)
+            qFatal("Two independent faders failed");
+        commit(touch.release(1, right).stationary(2));
+        if (held("deck1.pitch") || !held("deck2.pitch"))
+            qFatal("Released the other fader");
+        commit(touch.release(2, right));
+
+        auto shift = pos("deck1.shift"), pad = pos("deck1.pad1");
+        commit(touch.press(3, shift));
+        commit(touch.stationary(3).press(4, pad));
+        if (!held("deck1.shift") || !held("deck1.pad1"))
+            qFatal("Missing Shift or pad");
+        commit(touch.move(3, pad).release(4, pad));
+        if (!held("deck1.shift") || held("deck1.pad1"))
+            qFatal("Contact changed controls");
+        commit(touch.release(3, pad));
+
+        auto jog = pos("deck1.jog"), cross = pos("crossfader");
+        commit(touch.press(5, jog + QPoint(45, 0)).press(6, cross));
+        commit(touch.move(5, jog + QPoint(0, 45)).move(6, cross + QPoint(12, 0)));
+        if (!held("deck1.jog") || value("crossfader") <= .5 ||
+            !item("deck1.jog")->property("turns").toDouble())
+            qFatal("Jog and crossfader failed");
+        QTouchEvent cancel(QEvent::TouchCancel, panel);
+        QCoreApplication::sendEvent(window, &cancel);
+        if (held("deck1.jog") || held("crossfader"))
+            qFatal("Touch cancel failed");
+
+        auto knob = pos("phones.level"), lcd = pos("lcd");
+        auto initial = value("phones.level");
+        QSignalSpy sent(screen, &GuestScreenItem::guestPointerSent);
+        QTest::mousePress(window, Qt::LeftButton, {}, shift);
+        commit(touch.press(7, knob).press(8, lcd));
+        commit(touch.move(7, knob + QPoint(0, 25)).stationary(8));
+        if (!screen->pointerDown() || !held("deck1.shift") || value("phones.level") >= initial)
+            qFatal("Mouse, knob and LCD failed");
+        commit(touch.stationary(7).release(8, lcd));
+        if (screen->pointerDown() || !held("phones.level") || sent.count() != 2)
+            qFatal("Duplicate or lost LCD tap");
+        QTest::mouseRelease(window, Qt::LeftButton, {}, shift);
+        commit(touch.release(7, knob));
+        if (held("phones.level") || held("deck1.shift"))
+            qFatal("Stuck mouse or knob");
+        // A platform may replay an accepted touch as a compatibility
+        // mouse click after the last finger is already up.
+        auto mouse = [&](QEvent::Type type) {
+            QMouseEvent event(type, lcd, lcd, window->mapToGlobal(lcd), Qt::LeftButton,
+                              type == QEvent::MouseButtonPress ? Qt::LeftButton : Qt::NoButton, {},
+                              Qt::MouseEventSynthesizedBySystem);
+            QCoreApplication::sendEvent(window, &event);
+        };
+        mouse(QEvent::MouseButtonPress);
+        mouse(QEvent::MouseButtonRelease);
+        if (sent.count() != 2)
+            qFatal("Synthetic mouse duplicated a touchscreen tap");
+
+        commit(touch.press(13, shift));
+        commit(touch.stationary(13).press(14, shift));
+        commit(touch.release(13, shift).stationary(14));
+        commit(touch.move(14, pad));
+        if (held("deck1.shift") || held("deck1.pad1"))
+            qFatal("Second contact stole an occupied control");
+        commit(touch.release(14, pad));
+
+        commit(touch.press(9, shift).press(10, pad));
+        QQuickWindow other;
+        other.resize(80, 80);
+        other.show();
+        other.requestActivate();
+        if (!QTest::qWaitFor(
+                [&] { return !window->isActive() && !held("deck1.shift") && !held("deck1.pad1"); },
+                2000))
+            qFatal("Touch focus loss failed");
+        other.hide();
+        window->requestActivate();
+        commit(touch.release(9, shift).release(10, pad));
+        qInfo() << "Contact checks passed";
+    };
+    contacts();
     QTest::keyClick(window, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
     QTest::qWait(150);
     if (screen->width() < 600)
@@ -132,7 +260,7 @@ int main(int argc, char **argv) {
     QTest::mouseClick(window, Qt::LeftButton, {},
                       play->mapToScene(play->boundingRect().center()).toPoint(), 100);
     QTest::qWait(300);
-    QWindow other;
+    QQuickWindow other;
     other.resize(80, 80);
     auto cue = item("deck1.cue");
     QTest::mousePress(window, Qt::LeftButton, {},

@@ -25,6 +25,7 @@ Run `scripts/test/consumers.py CASE NAME --accel ACCEL` with the [CLI](../../doc
 
 | Case | Instance | Check |
 | --- | --- | --- |
+| `touch` | JP24, 5.4.0 | Build the [desktop checks](../../docs/DESKTOP.md#checks). Verify two simultaneous tracking IDs and independent releases on the touchscreen Engine has open. |
 | `heads` | JP22, 5.3.0 | Three distinct scanouts, centre primary and one matching touch device per tap |
 | `live` | MPC Live III, 3.11.0 | Play, button and pad feedback, stopped and resumed message loop |
 | `sample` | MPC Sample, 1.4.0 | Pass `--fx PATH` to the Emu FX 1.0.0 aarch64 ZIP and install exfatprogs on the host. Checks installation and restart with a temporary SD card, then a clean boot. |

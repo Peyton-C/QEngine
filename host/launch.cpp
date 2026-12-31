@@ -377,6 +377,11 @@ QemuCommand::QemuCommand(const QString &root, const Launch &opt, QString gl, con
              << "socket,id=midi,host=127.0.0.1,port=" + port("midi", "MIDI_PORT") + ",server=on,wait=off"
              << "-device" << "virtserialport,chardev=midi,name=org.qengine.midi";
     }
+    if (managed && !legacy && heads == 1 && settings.contains("midi") && settings["product"] == "JP24") {
+        args << "-chardev" << "socket,id=touch,path=" + rt + "/touch,server=on,wait=off" << "-device"
+             << "virtserialport,chardev=touch,name=org.qengine.touch";
+        settings["touch"] = run.runtime + "/touch";
+    }
     if (managed) {
         if (opt.snapshot)
             args << "-snapshot";

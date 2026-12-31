@@ -1,4 +1,5 @@
 import QtQuick
+import QEngine 1.0
 
 Item {
     id: control
@@ -20,6 +21,7 @@ Item {
     property real velocity: 0
     property real lastTime: 0
     property real lastAngle: 0
+    property real pressY: 0
     property real startValue: 0
     property real steps: 0
     property bool held: false
@@ -47,6 +49,7 @@ Item {
             control.light = e.lamp || e.halo || e.ring || e.color || "#81b5ff";
         }
         function onReleaseInputsRequested() {
+            pointer.cancelContacts();
             control.stop();
         }
         function onChanged() {
@@ -107,37 +110,38 @@ Item {
                 stop();
         }
     }
-    PointHandler {
+    ContactItem {
         id: pointer
+        anchors.fill: parent
         enabled: device.writing && !control.meter && e.kind !== "led"
-        acceptedButtons: Qt.LeftButton
-        onCanceled: {
+        onBegan: (slot, p) => {
             control.stop();
-            device.note(e.id, false);
+            control.held = true;
+            control.moved = false;
+            control.startValue = control.value;
+            control.pressY = p.y;
+            control.lastTime = Date.now();
+            control.lastAngle = Math.atan2(p.y - height / 2, p.x - width / 2);
+            if (!encoder)
+                device.note(e.id, true);
+            if (fader)
+                control.position(horizontal ? p.x / width : 1 - p.y / height);
         }
-        onActiveChanged: {
-            if (active) {
-                control.stop();
-                control.held = true;
-                control.moved = false;
-                control.startValue = control.value;
-                control.lastTime = Date.now();
-                control.lastAngle = Math.atan2(point.position.y - height / 2, point.position.x - width / 2);
-                if (!encoder)
-                    device.note(e.id, true);
-            } else if (control.held) {
-                if (encoder && !control.moved)
-                    device.note(e.id, true);
-                device.note(e.id, false);
-                control.held = false;
-                if (jog && Date.now() - control.lastTime < 75 && Math.abs(control.velocity) > .1)
-                    coast.start();
-            }
-        }
-        onPointChanged: {
-            if (!control.held || !active)
+        onEnded: (slot, p, canceled) => {
+            if (!control.held)
                 return;
-            let p = point.position;
+            control.held = false;
+            if (!canceled && encoder && !control.moved)
+                device.note(e.id, true);
+            device.note(e.id, false);
+            if (canceled)
+                control.stop();
+            else if (jog && Date.now() - control.lastTime < 75 && Math.abs(control.velocity) > .1)
+                coast.start();
+        }
+        onDragged: (slot, p) => {
+            if (!control.held)
+                return;
             if (jog) {
                 let a = Math.atan2(p.y - height / 2, p.x - width / 2), d = a - control.lastAngle;
                 let turn = Math.atan2(Math.sin(d), Math.cos(d)) * sensitivity / (2 * Math.PI);
@@ -149,7 +153,7 @@ Item {
             } else if (fader)
                 control.position(horizontal ? p.x / width : 1 - p.y / height);
             else if (knob) {
-                let d = (point.pressPosition.y - p.y) / (s * 80);
+                let d = (control.pressY - p.y) / (s * 80);
                 if (encoder) {
                     control.rotate(d - control.startValue + control.value);
                     control.startValue = control.value + d;
@@ -159,7 +163,7 @@ Item {
         }
     }
     WheelHandler {
-        enabled: device.writing && (control.jog || control.knob || control.fader)
+        enabled: device.writing && !control.held && (control.jog || control.knob || control.fader)
         acceptedDevices: PointerDevice.Mouse | PointerDevice.TouchPad
         target: null
         onWheel: event => {

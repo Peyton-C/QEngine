@@ -106,10 +106,24 @@ class GuestScreenNode : public QSGSimpleTextureNode {
 
 } // namespace
 
-GuestScreenItem::GuestScreenItem(QQuickItem *parent) : QQuickItem(parent) {
+GuestScreenItem::GuestScreenItem(QQuickItem *parent) : ContactItem(parent) {
     setFlag(ItemHasContents, true);
-    setAcceptedMouseButtons(Qt::LeftButton);
-    setAcceptTouchEvents(true);
+    capacity = 10;
+    auto send = [this](int slot, QPointF p, bool down) {
+        if (!slot) {
+            if (down || pointerDown_)
+                handlePointerAt(p, down);
+        } else if (controller_) {
+            auto rect = computeContentRect();
+            controller_->contact(slot, (p.x() - rect.left()) / qMax(1., rect.width()),
+                                 (p.y() - rect.top()) / qMax(1., rect.height()), down);
+        }
+    };
+    auto move = [send](int slot, QPointF p) { send(slot, p, true); };
+    connect(this, &ContactItem::began, this, move);
+    connect(this, &ContactItem::dragged, this, move);
+    connect(this, &ContactItem::ended, this,
+            [send](int slot, QPointF p, bool) { send(slot, p, false); });
     setClip(true);
 }
 
@@ -212,6 +226,7 @@ void GuestScreenItem::handlePointerAt(const QPointF &itemPos, bool down) {
 }
 
 void GuestScreenItem::releasePointer() {
+    cancelContacts();
     if (controller_) {
         controller_->rfb().releasePointer();
     }
@@ -223,72 +238,6 @@ void GuestScreenItem::releasePointer() {
         if (lastGuestPoint_.x() >= 0) {
             emit guestPointerSent(lastGuestPoint_.x(), lastGuestPoint_.y(), false);
         }
-    }
-}
-
-void GuestScreenItem::mousePressEvent(QMouseEvent *event) {
-    if (event->button() != Qt::LeftButton) {
-        event->ignore();
-        return;
-    }
-    if (mapToGuestUv(event->position().x(), event->position().y()).x() < 0.0) {
-        event->ignore();
-        return;
-    }
-    event->accept();
-    handlePointerAt(event->position(), true);
-}
-
-void GuestScreenItem::mouseMoveEvent(QMouseEvent *event) {
-    if (!pointerDown_) {
-        event->ignore();
-        return;
-    }
-    event->accept();
-    handlePointerAt(event->position(), true);
-}
-
-void GuestScreenItem::mouseReleaseEvent(QMouseEvent *event) {
-    if (event->button() != Qt::LeftButton || !pointerDown_) {
-        event->ignore();
-        return;
-    }
-    event->accept();
-    handlePointerAt(event->position(), false);
-}
-
-void GuestScreenItem::mouseUngrabEvent() { releasePointer(); }
-
-void GuestScreenItem::touchEvent(QTouchEvent *event) {
-    const auto &points = event->points();
-    if (event->type() == QEvent::TouchCancel) {
-        releasePointer();
-        return;
-    }
-    if (points.isEmpty()) {
-        releasePointer();
-        return;
-    }
-    const auto &pt = points.first();
-    switch (pt.state()) {
-    case QEventPoint::Pressed:
-        if (!computeContentRect().contains(pt.position()))
-            return;
-        [[fallthrough]];
-    case QEventPoint::Updated:
-    case QEventPoint::Stationary:
-        if (!pointerDown_ && pt.state() != QEventPoint::Pressed)
-            return;
-        event->accept();
-        handlePointerAt(pt.position(), true);
-        break;
-    case QEventPoint::Released:
-    default:
-        if (!pointerDown_)
-            return;
-        event->accept();
-        handlePointerAt(pt.position(), false);
-        break;
     }
 }
 

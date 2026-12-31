@@ -187,6 +187,8 @@ void DeviceController::control(bool take) {
         auto lock = std::move(writer);
         if (lock)
             viewer.flushPointer();
+        touch.disconnectFromServer();
+        touch.abort();
         midi.disconnectFromHost();
         if (midi.state() != QTcpSocket::UnconnectedState)
             midi.waitForDisconnected(500);
@@ -200,6 +202,8 @@ void DeviceController::control(bool take) {
             message.clear();
             host.status(current.value("id").toString());
             writer = std::make_unique<Writer>(current);
+            if (current.contains("touch"))
+                touch.connectToServer(current["touch"].toString());
             if (current.contains("midi") && current["product"] == "JP24")
                 midi.connectToHost(QHostAddress::LocalHost, current["midi"].toInt());
         } catch (const Error &e) {
@@ -214,6 +218,17 @@ void DeviceController::release() {
     for (const auto &id : notes)
         note(id, false);
     viewer.releasePointer();
+}
+void DeviceController::contact(int slot, double u, double v, bool down) {
+    if (!writer || touch.state() != QLocalSocket::ConnectedState)
+        return;
+    auto axis = [down](double v) { return down ? qRound(qBound(0., v, 1.) * 65535) : -1; };
+    auto line = QByteArray::number(slot) + ' ' + QByteArray::number(axis(u)) + ' ' +
+                QByteArray::number(axis(v)) + '\n';
+    if (touch.bytesToWrite() > 65536 || touch.write(line) != line.size())
+        touch.abort();
+    else
+        touch.flush();
 }
 bool DeviceController::pointer(bool down) {
     if (!writer)

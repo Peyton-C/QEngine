@@ -9,6 +9,13 @@ build/desktop/desktop/qengine-desktop
 
 Run from the checkout or set `QENGINE_ROOT` to its absolute path. Select an [instance](../scripts/build_scripts/INSTANCES.md) or pass `--instance NAME`. The desktop previews the Prime 4 G2 panel before boot. Other products show their VNC screen.
 
+## Touch
+On the Prime 4 G2 panel, each finger holds one control until you lift it. You can use the mouse, turn a knob and tap the LCD together. Losing focus, switching views or releasing input ends all gestures.
+
+Wayland supplies touchscreen contacts through Qt Quick. On macOS 27 or later, build with matching Qt GuiPrivate headers for direct touch through AppKit, including Sidecar. Indirect trackpad gestures keep their usual behaviour.
+
+Rebuild older JP24 instances for multitouch inside the LCD. The first pointer still works over VNC. The [guest bridge](engine/DISPLAY.md#touch) handles additional fingers on the same touchscreen.
+
 ## Sessions
 Start boots a disposable guest. Inspector lets you change host audio and GL for the next start. Restart discards the session's disk changes. Stop quits QEMU immediately. Closing the window leaves the guest running. Use the [CLI](CLI.md) to list or stop detached runs.
 
@@ -25,6 +32,8 @@ USB attaches a raw disk image read-only. Console shows recent serial output. Ins
 | Escape | Leave fullscreen |
 
 ## Checks
-Add `-DQENGINE_DESKTOP_TESTS=ON` when configuring with Qt Test installed. Start two disposable guests through the CLI, with a prepared JP24 first. Run `build/desktop/desktop/desktop-check FIRST SECOND` with their instance names. The check taps the LCD, presses Play and Cue, drags pitch and switches instances during a jog drag. It writes screenshots under `build/`. On a headless Linux host set `QT_QPA_PLATFORM=offscreen` and `QT_QUICK_BACKEND=software`.
+Add `-DQENGINE_DESKTOP_TESTS=ON` when configuring with Qt Test installed. Start two disposable guests through the CLI, with a prepared JP24 first. Run `build/desktop/desktop/desktop-check FIRST SECOND` with their instance names. The check replays mouse and touch input through the window, including two faders, Shift and a pad, jog and crossfader, knob and LCD, cancellation, focus loss and instance switching. It writes screenshots under `build/`. On a headless Linux host set `QT_QPA_PLATFORM=offscreen` and `QT_QUICK_BACKEND=software`.
+
+Run the [touch check](../scripts/test/README.md#device-checks) first to confirm that Engine’s touchscreen receives two contacts. With a track loaded and the waveform visible on a disposable JP24 guest, release input and run `build/desktop/desktop/desktop-check --pinch NAME`. The beat markers should move closer together.
 
 See the [playback check](../scripts/test/README.md) to measure audio through the panel.

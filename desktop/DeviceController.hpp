@@ -1,6 +1,7 @@
 #pragma once
 #include "Layout.hpp"
 #include "RfbClient.hpp"
+#include <QLocalSocket>
 #include <QTcpSocket>
 #include <QtCore>
 
@@ -39,6 +40,7 @@ class DeviceController : public QObject {
     Q_INVOKABLE void media(QUrl file);
     Q_INVOKABLE QString console() const;
     bool pointer(bool down);
+    void contact(int slot, double u, double v, bool down);
   signals:
     void changed();
     void instanceChanged();
@@ -68,6 +70,7 @@ class DeviceController : public QObject {
     RfbClient viewer;
     std::unique_ptr<QEngine::Writer> writer;
     QTcpSocket midi;
+    QLocalSocket touch;
     QByteArray pending;
     QSet<QString> held;
     QStringList log;

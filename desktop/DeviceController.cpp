@@ -1,0 +1,387 @@
+#include "DeviceController.hpp"
+#include <QColor>
+#include <QtConcurrent>
+using namespace QEngine;
+#ifdef Q_OS_MACOS
+void detentHaptic();
+#endif
+DeviceController::DeviceController(QString root) : host{root} {
+    std::string error;
+    if (!loadLayout((root + "/layouts/prime4g2.json").toStdString(), layout, error))
+        throw Error{QString::fromStdString(error)};
+    QVariantList art, controls;
+    for (auto &face : layout.faces)
+        if (!face.body["none"].toBool()) {
+            auto body = face.body.toVariantMap();
+            body["kind"] = "panel";
+            body["rect"] = QVariantList{face.rect.x, face.rect.y, face.rect.z, face.rect.w};
+            art.append(body);
+        }
+    for (const auto &e : layout.elements) {
+        auto map = e.p.toVariantMap();
+        map["id"] = QString::fromStdString(e.id);
+        if (e.kind == "lcd")
+            panel["lcd"] = map["rect"];
+        else if (e.p.contains("midi"))
+            controls.append(map);
+        else
+            art.append(map);
+    }
+    panel["art"] = art;
+    panel["controls"] = controls;
+    panel["width"] = layout.size.x;
+    panel["height"] = layout.size.y;
+    panel["channel"] = layout.midiChannel;
+    panel["bezel"] = layout.bezel.toVariantMap();
+    connect(&midi, &QTcpSocket::readyRead, this, &DeviceController::receive);
+    connect(&midi, &QTcpSocket::connected, this, &DeviceController::changed);
+    connect(&midi, &QTcpSocket::disconnected, this, [this] {
+        if (writer)
+            fail("MIDI disconnected");
+    });
+    connect(&midi, &QTcpSocket::errorOccurred, this, [this] {
+        if (writer)
+            fail(midi.errorString());
+    });
+    connect(&action, &QFutureWatcher<QString>::finished, this, [this] {
+        busy = false;
+        message = action.result();
+        refresh();
+    });
+    connect(&poll, &QTimer::timeout, this, [this] {
+        if (!busy)
+            refresh();
+        emit statsChanged();
+    });
+    poll.start(1500);
+    refresh();
+}
+DeviceController::~DeviceController() {
+    detach();
+    action.waitForFinished();
+}
+void DeviceController::refresh() {
+    try {
+        auto runs = host.runs();
+        auto list = host.list();
+        QVariantList rows;
+        QJsonObject next;
+        for (auto v : list) {
+            auto row = v.toObject();
+            auto name = row["instance"].toString();
+            if (selected.isEmpty())
+                selected = name;
+            row["running"] = false;
+            for (auto item : runs) {
+                auto r = item.toObject();
+                if (r["instance"] != name)
+                    continue;
+                row["running"] = true;
+                if (selected == name)
+                    next = r;
+            }
+            rows.append(row.toVariantMap());
+        }
+        instances = rows;
+        if (next.value("id").toString() != current.value("id").toString())
+            bind(next);
+    } catch (const Error &e) {
+        message = e.message;
+    }
+    emit changed();
+}
+void DeviceController::select(QString name) {
+    if (busy)
+        return;
+    detach();
+    selected = name;
+    message.clear();
+    refresh();
+}
+void DeviceController::detach() {
+    ++generation;
+    control(false);
+    viewer.disconnect();
+    current = {};
+    connected = false;
+    emit instanceChanged();
+    emit screenStateChanged();
+}
+void DeviceController::bind(QJsonObject run) {
+    detach();
+    if (!run.contains("id"))
+        return;
+    current = run;
+    // A queued frame or failure can arrive after the old worker has
+    // joined. It must never enable input or drop the next guest's lock.
+    auto epoch = generation;
+    viewer.start(
+        run,
+        [this, epoch] {
+            QMetaObject::invokeMethod(
+                this,
+                [this, epoch] {
+                    if (epoch != generation)
+                        return;
+                    if (!connected) {
+                        connected = true;
+                        emit screenStateChanged();
+                        emit changed();
+                    }
+                    emit screenFrameDirty();
+                },
+                Qt::QueuedConnection);
+        },
+        [this, epoch](QString error) {
+            QMetaObject::invokeMethod(
+                this,
+                [this, epoch, error] {
+                    if (epoch != generation)
+                        return;
+                    control(false);
+                    connected = false;
+                    message = error;
+                    emit screenStateChanged();
+                    emit changed();
+                },
+                Qt::QueuedConnection);
+        });
+}
+void DeviceController::power(bool restart) {
+    if (busy || selected.isEmpty())
+        return;
+    auto old = current;
+    busy = true;
+    message.clear();
+    detach();
+    emit changed();
+    action.setFuture(QtConcurrent::run(
+        [host = host, name = selected, old, restart, sound = hostAudio, gl = useGl]() -> QString {
+            try {
+                if (old.contains("id"))
+                    host.stop(old["id"].toString());
+                if (!old.contains("id") || restart) {
+                    Launch opts;
+                    opts.instance = name;
+                    opts.accelerator = old["accelerator"].toString();
+                    opts.display = old["display"].toString(gl ? "egl-vnc" : "vnc");
+                    opts.hostAudio = old["hostAudio"].toBool(sound);
+                    opts.record = old["record"].toBool();
+                    opts.snapshot = old["snapshot"].toBool(true);
+                    host.start(opts);
+                }
+                return {};
+            } catch (const Error &e) {
+                return e.message;
+            }
+        }));
+}
+void DeviceController::fail(QString error) {
+    control(false);
+    message = error;
+    emit changed();
+}
+void DeviceController::control(bool take) {
+    if (!take) {
+        release();
+        auto lock = std::move(writer);
+        if (lock)
+            viewer.flushPointer();
+        midi.disconnectFromHost();
+        if (midi.state() != QTcpSocket::UnconnectedState)
+            midi.waitForDisconnected(500);
+        midi.abort();
+        pending.clear();
+        log.clear();
+        play.invalidate();
+        latency = -1;
+    } else if (!writer && connected) {
+        try {
+            message.clear();
+            host.status(current.value("id").toString());
+            writer = std::make_unique<Writer>(current);
+            if (current.contains("midi") && current["product"] == "JP24")
+                midi.connectToHost(QHostAddress::LocalHost, current["midi"].toInt());
+        } catch (const Error &e) {
+            message = e.message;
+        }
+    }
+    emit changed();
+}
+void DeviceController::release() {
+    emit releaseInputsRequested();
+    const auto notes = held;
+    for (const auto &id : notes)
+        note(id, false);
+    viewer.releasePointer();
+}
+bool DeviceController::pointer(bool down) {
+    if (!writer)
+        return false;
+    if (current.contains("legacy"))
+        return true;
+    if (down && !QFile(writer->pending).open(QIODevice::WriteOnly)) {
+        fail("cannot_record_press");
+        return false;
+    }
+    if (!down && viewer.flushPointer())
+        QFile::remove(writer->pending);
+    return true;
+}
+void DeviceController::send(int status, int key, int value) {
+    if (!writer || midi.state() != QTcpSocket::ConnectedState || key < 0 || key > 127)
+        return;
+    QByteArray data;
+    data += char(status);
+    data += char(key);
+    data += char(value);
+    // QTcpSocket queues the unwritten suffix until the socket becomes writable.
+    if (midi.bytesToWrite() > 65536 || midi.write(data) != data.size()) {
+        fail("MIDI write failed");
+        return;
+    }
+    log.prepend("> " + data.toHex(' '));
+    if (log.size() > 10)
+        log.removeLast();
+}
+void DeviceController::note(QString id, bool down) {
+    if ((down && !writing()) || held.contains(id) == down)
+        return;
+    auto e = layout.findElement(id.toStdString());
+    if (!e)
+        return;
+    auto m = e->p["midi"].toObject();
+    int key = m["note"].toInt(-1), ch = m["ch"].toInt(layout.midiChannel);
+    if (key < 0)
+        return;
+    if (down)
+        held.insert(id);
+    else
+        held.remove(id);
+    if (down && id.endsWith(".play")) {
+        play.start();
+        playNote = key;
+        playChannel = ch;
+    }
+    send((down ? 0x90 : 0x80) | ch, key, down ? 127 : 0);
+}
+void DeviceController::move(QString id, double value) {
+    if (!writing())
+        return;
+    auto e = layout.findElement(id.toStdString());
+    if (!e)
+        return;
+    auto m = e->p["midi"].toObject();
+    int status = 0xb0 | m["ch"].toInt(layout.midiChannel);
+    auto cc = m["cc"];
+    if (m["relative"].toBool()) {
+        for (int i = 0; i < qMin(64, qAbs(qRound(value))); i++)
+            send(status, cc.toInt(), value > 0 ? 1 : 127);
+        return;
+    }
+    int v = e->kind == "jog" ? int(floor(value * m["ticks"].toDouble(1024))) & 16383
+                             : qRound(qBound(0., value, 1.) * 16383);
+    if (m["invert"].toBool())
+        v = 16383 - v;
+    auto pair = cc.toArray();
+    if (pair.size() == 2) {
+        send(status, pair[0].toInt(), v >> 7);
+        send(status, pair[1].toInt(), v & 127);
+    } else if (cc.isDouble()) {
+        auto values = m["values"].toArray();
+        send(status, cc.toInt(),
+             values.empty() ? v >> 7 : values.at(qRound(v * (values.size() - 1) / 16383.)).toInt());
+    }
+}
+void DeviceController::receive() {
+    pending += midi.readAll();
+    while (!pending.isEmpty()) {
+        int status = quint8(pending[0]);
+        int len = status == 0xf0 ? pending.indexOf(char(0xf7)) + 1 : 3;
+        if (!len || len > pending.size()) {
+            if (pending.size() > 8192)
+                fail("Invalid MIDI");
+            return;
+        }
+        auto b = pending.left(len);
+        pending.remove(0, len);
+        int ch = status & 15, note = -1;
+        QString color;
+        bool lit = false;
+        if (len == 15 && b.startsWith(QByteArray::fromHex("f000020b7f14030005"))) {
+            ch = b[9];
+            note = b[10];
+            auto level = [](quint8 v) { return pow(v / 127., 1. / 3.5); };
+            auto c = QColor::fromRgbF(level(b[11]), level(b[12]), level(b[13]));
+            color = c.name();
+            lit = c.value() > 0;
+        } else if ((status & 0xe0) == 0x80 && len == 3) {
+            note = b[1];
+            lit = status >= 0x90 && b[2];
+        }
+        if ((status & 0xf0) == 0xb0 && len == 3)
+            emit level(ch, b[1], b[2]);
+        if (note < 0)
+            continue;
+        if (play.isValid() && ch == playChannel && note == playNote) {
+            latency = play.elapsed();
+            play.invalidate();
+        }
+        emit lamp(ch, note, color, lit);
+        log.prepend("< " + b.toHex(' '));
+        if (log.size() > 10)
+            log.removeLast();
+    }
+}
+QString DeviceController::diagnostics() const {
+    return QString("VNC updates %1\nPlay feedback %2\n%3")
+        .arg(viewer.updates.load())
+        .arg(latency < 0 ? "unavailable" : QString::number(latency) + " ms", log.join('\n'));
+}
+void DeviceController::pulse() {
+#ifdef Q_OS_MACOS
+    if (haptics)
+        detentHaptic();
+#endif
+}
+QString DeviceController::console() const {
+    QFile f(current["runtime"].toString() + "/console.log");
+    if (!f.open(QIODevice::ReadOnly))
+        return {};
+    f.seek(qMax<qint64>(0, f.size() - 16384));
+    return QString::fromUtf8(f.readAll());
+}
+
+void DeviceController::media(QUrl file) {
+    if (!writing())
+        return;
+    try {
+        if (file.isEmpty()) {
+            qmp(current, "device_del", {{"id", "desktop-usb"}});
+            message = "USB removed";
+        } else {
+            auto path = file.toLocalFile();
+            if (!QFileInfo(path).isFile())
+                throw Error{"Choose a raw disk image"};
+            // Never give a guest write access to the user's source image.
+            try {
+                qmp(current, "blockdev-del", {{"node-name", "desktop-drive"}});
+            } catch (const Error &) {
+            }
+            qmp(current, "blockdev-add",
+                {{"node-name", "desktop-drive"},
+                 {"driver", "raw"},
+                 {"read-only", true},
+                 {"file", QJsonObject{{"driver", "file"}, {"filename", path}}}});
+            qmp(current, "device_add",
+                {{"driver", "usb-storage"},
+                 {"drive", "desktop-drive"},
+                 {"id", "desktop-usb"},
+                 {"bus", "xhci.0"}});
+            message = "USB attached read-only";
+        }
+    } catch (const Error &e) {
+        message = e.message;
+    }
+    emit changed();
+}

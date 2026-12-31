@@ -10,7 +10,7 @@ struct Error {
 };
 struct Launch {
     QString instance, accelerator, display = "vnc";
-    bool snapshot = true, record = false;
+    bool snapshot = true, record = false, hostAudio = false;
 };
 struct Host {
     QString root;

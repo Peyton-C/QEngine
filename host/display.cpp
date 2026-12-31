@@ -1,3 +1,5 @@
+#include "Layout.hpp"
+#include "RfbClient.hpp"
 #include "host.h"
 #include <QTcpSocket>
 #include <QtCore>
@@ -17,11 +19,17 @@ struct Rfb {
     QDeadlineTimer deadline{6000};
     int width, height;
     QLockFile lock;
+    std::function<void()> pump;
     QByteArray take(int n) {
         QByteArray result;
         while (result.size() < n) {
-            if (deadline.hasExpired() ||
-                (!s.bytesAvailable() && !s.waitForReadyRead(deadline.remainingTime())))
+            if (pump)
+                pump();
+            if (!s.bytesAvailable() && !deadline.hasExpired() &&
+                !s.waitForReadyRead(pump ? 12 : deadline.remainingTime()) && pump &&
+                s.state() == QAbstractSocket::ConnectedState)
+                continue;
+            if (deadline.hasExpired() || !s.bytesAvailable())
                 throw Error{"display_timeout"};
             result += s.read(n - result.size());
         }
@@ -30,7 +38,8 @@ struct Rfb {
     int byte() { return quint8(take(1)[0]); }
     int word() { return qFromBigEndian<quint16>(take(2).data()); }
     int integer() { return qFromBigEndian<qint32>(take(4).data()); }
-    explicit Rfb(const QJsonObject &r) : lock(r["directory"].toString() + "/display.lock") {
+    explicit Rfb(const QJsonObject &r, bool stream = false)
+        : lock(r["directory"].toString() + "/display.lock") {
         bool legacy = r.contains("legacy");
         if (legacy && !lock.tryLock())
             throw Error{"display_busy"};
@@ -64,8 +73,9 @@ struct Rfb {
             throw Error{"invalid_rfb"};
         take(len);
         // Qt 5.9 and 5.12 require a 32-bit client and a cursor encoding.
-        send(s, QByteArray::fromHex(
-                    "00000000 20180001 00ff00ff00ff 100800 000000 02000002 00000000 ffffff11"));
+        send(s, QByteArray::fromHex("00000000 20180001 00ff00ff00ff 100800 000000"));
+        send(s, QByteArray::fromHex(stream && !legacy ? "02000003 00000000 ffffff11 ffffff21"
+                                                      : "02000002 00000000 ffffff11"));
     }
     void pointer(int x, int y, bool down) {
         QByteArray b;
@@ -73,12 +83,13 @@ struct Rfb {
         stream << quint8(5) << quint8(down) << quint16(x) << quint16(y);
         send(s, b);
     }
-    QByteArray frame() {
+    using Update = std::function<void(QSize, QRect, QByteArray)>;
+    QByteArray frame(Update update = {}, bool incremental = false) {
         QByteArray b;
         QDataStream stream(&b, QIODevice::WriteOnly);
-        stream << quint8(3) << quint8(0) << quint32(0) << quint16(width) << quint16(height);
+        stream << quint8(3) << quint8(incremental) << quint32(0) << quint16(width) << quint16(height);
         send(s, b);
-        QByteArray rgb(width * height * 3, 0);
+        QByteArray rgb(update ? 0 : width * height * 3, 0);
         for (;;) {
             int type = byte();
             if (type == 2)
@@ -102,37 +113,33 @@ struct Rfb {
                     take(w * h * 4 + ((w + 7) / 8) * h);
                     continue;
                 }
+                if (encoding == -223 && update && w && h && w <= 8192 && h <= 8192) {
+                    width = w;
+                    height = h;
+                    return {};
+                }
                 if (encoding || x + w > width || y + h > height)
                     throw Error{"invalid_rectangle"};
                 auto data = take(w * h * 4);
+                if (update) {
+                    for (int i = 0; i < data.size(); i += 4) {
+                        std::swap(data.data()[i], data.data()[i + 2]);
+                        data[i + 3] = char(255);
+                    }
+                    update({width, height}, {x, y, w, h}, std::move(data));
+                    pixels = true;
+                    continue;
+                }
                 for (int i = 0; i < w * h; i++)
                     for (int c = 0; c < 3; c++)
                         rgb[((y + i / w) * width + x + i % w) * 3 + c] = data[i * 4 + 2 - c];
                 pixels |= w * h > 0;
             }
+            if (update)
+                return pixels ? "ok" : QByteArray{};
             if (pixels)
                 return "P6\n" + QByteArray::number(width) + " " + QByteArray::number(height) +
                        "\n255\n" + rgb;
-        }
-    }
-};
-// RFB button masks are per client. A new viewer sending a zero mask
-// does not necessarily release a previous viewer's tablet press. On
-// Rootstock JP24 the QMP release reaches TouchBridge as BTN_TOUCH up.
-struct Writer {
-    QLockFile lock;
-    QString pending;
-    explicit Writer(const QJsonObject &run)
-        : lock(run["directory"].toString() + "/input.lock"),
-          pending(run["runtime"].toString() + "/pointer.down") {
-        lock.setStaleLockTime(0);
-        if (!lock.tryLock())
-            throw Error{"input_busy"};
-        if (!run.contains("legacy") && QFile::exists(pending)) {
-            QJsonObject button{{"button", "left"}, {"down", false}};
-            QJsonObject event{{"type", "btn"}, {"data", button}};
-            qmp(run, "input-send-event", {{"events", QJsonArray{event}}});
-            QFile::remove(pending);
         }
     }
 };
@@ -142,6 +149,23 @@ void hold(int ms, const Cancel &cancel) {
         QThread::msleep(5);
 }
 } // namespace
+// RFB button masks are per client. A new viewer sending a zero mask
+// does not necessarily release a previous viewer's tablet press. On
+// Rootstock JP24 the QMP release reaches TouchBridge as BTN_TOUCH up.
+Writer::Writer(const QJsonObject &run)
+    : lock(run["directory"].toString() + "/input.lock"),
+      pending(run["runtime"].toString() + "/pointer.down") {
+    lock.setStaleLockTime(0);
+    if (!lock.tryLock())
+        throw Error{"input_busy"};
+    if (!run.contains("legacy") && QFile::exists(pending)) {
+        QJsonObject button{{"button", "left"}, {"down", false}};
+        QJsonObject event{{"type", "btn"}, {"data", button}};
+        qmp(run, "input-send-event", {{"events", QJsonArray{event}}});
+        QFile::remove(pending);
+    }
+}
+
 void capture(const QJsonObject &r, QString path, int head) {
     bool stream = r.contains("legacy") || r["display"] == "egl-vnc";
     if (head < 0 || head >= r["heads"].toInt() || (stream && head))
@@ -186,25 +210,16 @@ void tap(const QJsonObject &r, int x, int y, int ms, const Cancel &cancel) {
 QJsonObject press(const QJsonObject &r, QString name, int ms, const Cancel &cancel) {
     if (!r.contains("midi") || r["product"] != "JP24")
         throw Error{"no_panel"};
-    QFile file(QDir(r["directory"].toString()).absoluteFilePath("../../../layouts/prime4g2.json"));
-    if (!file.open(QIODevice::ReadOnly))
-        throw Error{"layout_missing"};
-    auto layout = QJsonDocument::fromJson(file.readAll()).object();
-    int ch = -1, note = -1;
-    for (auto item : layout["elements"].toArray()) {
-        auto deck = item.toObject();
-        if (deck["use"] != "deck")
-            continue;
-        for (auto control : layout["templates"].toObject()["deck"].toArray()) {
-            auto id = control.toObject()["id"].toString();
-            if (id.isEmpty() || deck["prefix"].toString() + "." + id != name)
-                continue;
-            auto midi = control.toObject()["midi"].toObject();
-            auto patch = deck["patch"].toObject()[id].toObject()["midi"].toObject();
-            ch = patch["ch"].toInt(midi["ch"].toInt(deck["midi_channel"].toInt()));
-            note = patch["note"].toInt(midi["note"].toInt(-1));
-        }
-    }
+    Layout layout;
+    std::string error;
+    auto path = QDir(r["directory"].toString()).absoluteFilePath("../../../layouts/prime4g2.json");
+    if (!loadLayout(path.toStdString(), layout, error))
+        throw Error{QString::fromStdString(error)};
+    const auto *control = layout.findElement(name.toStdString());
+    if (!control)
+        throw Error{"invalid_control"};
+    auto midiSpec = control->p["midi"].toObject();
+    int ch = midiSpec["ch"].toInt(layout.midiChannel), note = midiSpec["note"].toInt(-1);
     if (ch < 0 || ch > 15 || note < 0 || note > 127)
         throw Error{"invalid_control"};
     Writer writer(r);
@@ -268,3 +283,102 @@ QJsonObject press(const QJsonObject &r, QString name, int ms, const Cancel &canc
     return result;
 }
 } // namespace QEngine
+
+void RfbClient::start(QJsonObject run, std::function<void()> frame, std::function<void(QString)> error) {
+    disconnect();
+    stopping = false;
+    updates = 0;
+    thread.reset(QThread::create([this, run, frame, error] {
+        using namespace QEngine;
+        try {
+            Rfb client(run, true);
+            client.pump = [&] {
+                std::lock_guard guard(mutex);
+                for (auto e : queue)
+                    client.pointer(e.x, e.y, e.down);
+                queue.clear();
+                sent.notify_all();
+                if (stopping)
+                    throw Error{"closed"};
+            };
+            auto apply = [&](QSize sz, QRect area, const QByteArray &data) {
+                std::lock_guard guard(mutex);
+                if (size != sz) {
+                    size = sz;
+                    pixels = QByteArray(size.width() * size.height() * 4, 0);
+                    dirty = QRect({}, size);
+                }
+                for (int i = 0; i < area.height(); i++)
+                    memcpy(pixels.data() + 4 * ((area.y() + i) * size.width() + area.x()),
+                           data.constData() + 4 * i * area.width(), 4 * area.width());
+                dirty |= area;
+            };
+            bool incremental = false;
+            for (;;) {
+                // An idle screen may have no updates indefinitely. Keep pumping
+                // pointer events while waiting for the next rectangle.
+                client.deadline = QDeadlineTimer(incremental ? -1 : 10000);
+                incremental = !client.frame(apply, incremental).isEmpty();
+                if (incremental) {
+                    ++updates;
+                    frame();
+                }
+            }
+        } catch (const Error &e) {
+            if (!stopping)
+                error(e.message);
+        }
+    }));
+    thread->start();
+}
+void RfbClient::disconnect() {
+    if (!thread)
+        return;
+    releasePointer();
+    stopping = true;
+    thread->wait();
+    thread.reset();
+    std::lock_guard guard(mutex);
+    updates = 0;
+    pixels.clear();
+    size = {};
+    dirty = {};
+    queue.clear();
+    last = {};
+}
+bool RfbClient::takeDirty(DirtyRegion &out, bool full) {
+    std::lock_guard guard(mutex);
+    auto area = full ? QRect({}, size) : dirty;
+    if (area.isEmpty())
+        return false;
+    out = {size.width(), size.height(), area.x(), area.y(), area.width(), area.height(), {}};
+    out.pixels.resize(out.w * out.h * 4);
+    for (int i = 0; i < out.h; i++)
+        memcpy(out.pixels.data() + 4 * i * out.w,
+               pixels.constData() + 4 * ((out.y + i) * out.fbWidth + out.x), 4 * out.w);
+    dirty = {};
+    return true;
+}
+std::pair<int, int> RfbClient::sendPointer(double u, double v, bool down) {
+    std::lock_guard guard(mutex);
+    if (size.isEmpty())
+        return {-1, -1};
+    last = {qBound(0, int(u * size.width()), size.width() - 1),
+            qBound(0, int(v * size.height()), size.height() - 1), down};
+    if (!queue.empty() && queue.last().down == down)
+        queue.last() = last;
+    else
+        queue.append(last);
+    return {last.x, last.y};
+}
+void RfbClient::releasePointer() {
+    std::lock_guard guard(mutex);
+    if (last.down) {
+        last.down = false;
+        queue.append(last);
+    }
+}
+bool RfbClient::flushPointer() {
+    std::unique_lock guard(mutex);
+    return sent.wait_for(guard, std::chrono::milliseconds(500), [&] { return queue.empty(); });
+}

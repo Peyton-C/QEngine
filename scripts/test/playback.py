@@ -69,6 +69,10 @@ def load(screen, y, deck_x):
 
 
 def play(screen, deck, playing=True):
+    if driver := os.environ.get("QENGINE_PANEL_CHECK"):
+        subprocess.run([driver, "--play", screen, f"deck{deck}.play", "play" if playing else "pause"],
+                       cwd=ROOT, check=True, timeout=30)
+        return
     result = cli("press", screen, f"deck{deck}.play", 120)
     print(result, flush=True)
     if playing and not result["play_lamp"]:

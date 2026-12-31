@@ -14,6 +14,8 @@ scripts/test/playback.py jp24-check --prepare
 
 Run `scripts/test/playback.py jp24-check` for each check. QEMU uses `-snapshot`. The driver selects a track by touch, loads both decks, checks their Play lamps and measures each deck alone for five seconds and both together for 60. Each run keeps its logs, screenshots and capture under `build/runs/<id>/`.
 
+Set `QENGINE_PANEL_CHECK=$PWD/build/desktop/desktop/desktop-check` to click Play through the [Qt Quick desktop](../../docs/DESKTOP.md) during the same test. Set `QENGINE_CLI=$PWD/build/desktop/qengine` to use its matching CLI.
+
 `wavcheck.py --expect` checks both channels every 50 ms. Each tone must reach 1% of full scale and stay within 1 Hz. The other deck must stay below 0.5% during a solo. A peak error above 30% of the fitted signal's RMS fails the check.
 
 Run the JP24 playback workflow manually on a trusted self-hosted Linux x64 runner labelled `rootstock` with KVM access. Set `QENGINE_ASSETS` on the runner to the absolute path of the prepared checkout's `build/` outside the Actions workspace.

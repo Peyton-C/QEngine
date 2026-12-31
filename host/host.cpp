@@ -156,7 +156,7 @@ QJsonObject Host::start(const Launch &opt) const {
     env.insert("QEMU_EXTRA_ARGS", opt.snapshot ? "-snapshot" : "");
     if (opt.record)
         env.insert("AUDIODEV_BACKEND", "wav,path=" + out + "/capture.wav");
-    else if (!env.contains("AUDIODEV_BACKEND"))
+    else if (!opt.hostAudio && !env.contains("AUDIODEV_BACKEND"))
         env.insert("AUDIODEV_BACKEND", "none");
     // Reserve all four together. Serialize the gap between closing the
     // reservations and QEMU binding them. Other launchers can still win,
@@ -188,6 +188,8 @@ QJsonObject Host::start(const Launch &opt) const {
     QJsonObject r{{"id", id},   {"instance", opt.instance}, {"runtime", rt},
                   {"log", log}, {"directory", out},         {"snapshot", opt.snapshot}};
     r["pid"] = pid;
+    r["record"] = opt.record;
+    r["hostAudio"] = opt.hostAudio;
     QDeadlineTimer deadline(20000);
     try {
         while (!QFile::exists(rt + "/qmp")) {

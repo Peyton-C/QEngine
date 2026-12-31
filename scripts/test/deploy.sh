@@ -7,8 +7,11 @@ source "$(dirname "$0")/common.sh"
 host=$1; name=$2; remote="${QENGINE_REMOTE:-qengine}"
 [[ $remote =~ ^[a-zA-Z0-9_./-]+$ && $remote != -* && $name =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] ||
     { echo "Invalid remote directory or instance name" >&2; exit 1; }
+[ ! -e "$ROOT/build/instances/$name/.build" ] || { echo "Incomplete source instance" >&2; exit 1; }
 kernel=$(instance_var "$name" KERNEL_IMG); initrd=$(instance_var "$name" INITRD_IMG)
 port=$(instance_var "$name" SSH_PORT); display=$(instance_var "$name" VNC_DISPLAY)
+[[ $port =~ ^[0-9]+$ && $display =~ ^[0-9]+$ ]] ||
+    { echo "Invalid SSH port or VNC display" >&2; exit 1; }
 [ -s "$OUT/usb.img" ] || { echo "Run scripts/test/make_tones.sh first" >&2; exit 1; }
 
 # Keep host architecture and Qt dependencies out of the disk transfer.

@@ -73,7 +73,7 @@ def deploy_preflight(root):
     # whose dynamic loader fails. No disk should have reached rsync yet.
     scripts = root / "scripts/test"
     scripts.mkdir(parents=True)
-    for name in ("common.sh", "deploy.sh"):
+    for name in ("common.sh", "deploy.sh", "instance_env.py"):
         (scripts / name).write_bytes((ROOT / "scripts/test" / name).read_bytes())
     (root / "build/instances/test/instance.env").write_text(
         "KERNEL_IMG=kernel\nINITRD_IMG=initrd\nSSH_PORT=2222\nVNC_DISPLAY=1\n")
@@ -89,8 +89,13 @@ def deploy_preflight(root):
         (root / name).chmod(0o700)
     env = dict(PATH=f"{root}:{os.environ['PATH']}", QENGINE_REMOTE="stage",
                QENGINE_TEST_DIR=str(root), QENGINE_TEST_KEY=str(root / "usb.img"))
-    result = subprocess.run(["bash", scripts / "deploy.sh", "fixture", "test"],
-                            cwd=root, env=env, timeout=10)
+    command = ["bash", scripts / "deploy.sh", "fixture", "test"]
+    # check() left an interrupted build. Do not copy it to a fresh host.
+    result = subprocess.run(command, cwd=root, env=env, timeout=10, capture_output=True)
+    assert result.returncode and b"Incomplete source instance" in result.stderr
+    assert not (root / "transfers").exists()
+    (root / "build/instances/test/.build").unlink()
+    result = subprocess.run(command, cwd=root, env=env, timeout=10)
     assert result.returncode == 78, result
     transfers = (root / "transfers").read_text().splitlines()
     assert len(transfers) == 1 and "CMakeLists.txt" in transfers[0], transfers

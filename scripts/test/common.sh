@@ -20,7 +20,7 @@ guest() {
 
 # instance_var NAME VAR : read one setting from an instance's instance.env.
 instance_var() {
-    grep "^$2=" "$ROOT/build/instances/$1/instance.env" | cut -d= -f2-
+    python3 "$TEST_SCRIPTS/instance_env.py" "$ROOT/build/instances/$1/instance.env" "$2"
 }
 
 # vnc HOST::PORT args... : vncdo, asking for 32-bit pixels. Qt's VNC server in

@@ -75,7 +75,9 @@ On the Mac, arm64 runs under HVF and armv7 under TCG, as Apple Silicon has no AA
 ## A run on a test host
 Install Bash, rsync, OpenSSH, Python 3, e2fsprogs, QEMU with `qemu-system-aarch64`, CMake 3.21 or later, Make or Ninja, a C++17 compiler and Qt 6.4 or later with Core and Network development files on the host. `deploy.sh` builds and runs the native CLI there before copying disks.
 
-Use a dedicated directory on the host. `deploy.sh` replaces the staged sources, layouts, keys and images under `~/qengine` or `QENGINE_REMOTE`. Stop the guest before redeploying. The receiver holds the launch and rebuild lock while rsync writes the instance and the receiver updates its paths. Run `uv run scripts/test/check_deploy.py` to check contention with temporary files. QEMU discards guest writes on exit. A successful deployment checks both tone files over guest SSH.
+Use a dedicated directory on the host. `deploy.sh` replaces the staged sources, layouts, keys and images under `~/qengine` or `QENGINE_REMOTE`. Stop the guest before redeploying. The receiver stages a complete copy under the instance lock. Leave enough space for both sets of disks. If publication stops partway through, QEngine blocks launch until you repeat the deployment. Finish any interrupted local build on the host before deploying. QEMU discards guest writes on exit. A successful deployment checks both tone files over guest SSH.
+
+Run `uv run scripts/test/check_deploy.py` with a built CLI and e2fsprogs to check locking, path relocation and recovery with temporary disks.
 ```
 scripts/test/make_tones.sh
 export QENGINE_REMOTE=qengine-test

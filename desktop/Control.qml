@@ -28,7 +28,7 @@ Item {
     readonly property real s: scaleFactor
     readonly property real diameter: typeof e.size === "number" ? e.size : 0
     readonly property real initialValue: paddle ? (e.value || 0) / ((e.positions || 2) - 1) : e.value ?? .5
-    property real value: initialValue
+    property real value: device.position(e.id || "", initialValue)
     property real turns: 0
     property real velocity: 0
     property real lastTime: 0
@@ -38,9 +38,15 @@ Item {
     property real steps: 0
     property bool held: false
     property bool moved: false
-    property bool lit: !device.writing && !!e.lit
-    property color light: e.lamp || e.halo || e.ring || e.color || "#81b5ff"
+    // A lamp that hasn't reported yet can show the skin's artwork. An
+    // explicit off must extinguish that artwork, including the Play ring.
+    property var lampOn: undefined
+    property string rgb: ""
+    readonly property bool lit: lampOn ?? (preview && !!e.lit)
+    readonly property color light: rgb || e.lamp || e.halo || e.ring || e.color || "#81b5ff"
+    readonly property color rim: lit ? light : lampOn === false ? "#24252a" : e.ring || e.halo || e.outline || (jog ? "#131316" : "#42434a")
     property int bars: 0
+    property int peak: 0
     objectName: e.id || ""
     width: s * (meter ? e.rect[2] : fader ? horizontal ? e.length : 15 : diameter || e.size?.[0] || 10)
     height: s * (meter ? e.rect[3] : fader ? horizontal ? 15 : e.length : diameter || e.size?.[1] || 10)
@@ -58,8 +64,7 @@ Item {
         function onInstanceChanged() {
             control.stop();
             control.turns = 0;
-            control.value = initialValue;
-            control.light = e.lamp || e.halo || e.ring || e.color || "#81b5ff";
+            control.value = device.position(e.id || "", initialValue);
         }
         function onReleaseInputsRequested(includeLocks) {
             pointer.cancelContacts();
@@ -69,13 +74,23 @@ Item {
         }
         function onChanged() {
             if (!device.writing) {
-                control.lit = !!e.lit;
+                control.lampOn = undefined;
+                control.rgb = "";
                 control.bars = 0;
+                control.peak = 0;
                 control.quarters = [];
             }
         }
         function onLevel(ch, address, v) {
-            if (meter && ch === (m.ch ?? device.panel.channel) && address === m.cc)
+            if (!meter || ch !== (m.ch ?? device.panel.channel) || address !== m.cc)
+                return;
+            if (m.peak_hold) {
+                // JP24 and RMZ2 add 10 * (peak + 1) to the bar count
+                // while holding a peak. JP24 at full scale sends 10 or 120.
+                const full = e.segments === 10 && (v === 10 || v === 120);
+                control.bars = full ? 10 : v % 10;
+                control.peak = Math.max(0, Math.floor((v - control.bars) / 10) - 1);
+            } else
                 control.bars = m.levels ? Math.max(0, m.levels.filter(t => v >= t).length - 1) : Math.round(v * e.segments / 127);
         }
         function onLamp(ch, address, color, on) {
@@ -96,11 +111,11 @@ Item {
                 }
                 return;
             }
-            if (n !== address)
+            // Jog touch and some button echoes share the RGB address.
+            if (n !== address || (!color && (jog || control.rgb)))
                 return;
-            control.lit = on;
-            if (on && color)
-                control.light = color;
+            control.rgb = color;
+            control.lampOn = on;
         }
     }
     function rotate(delta) {
@@ -271,7 +286,7 @@ Item {
             readonly property bool glow: lit && (rubber || e.kind === "led" || e.lights === "cap") && !e.ring
             radius: round ? width / 2 : s * (e.radius || 1.2)
             color: "#0b0c10"
-            border.color: lit ? light : rubber && control.preview ? Qt.darker(light, 2.1) : e.ring || e.outline || "#42434a"
+            border.color: rubber && control.preview && lampOn === undefined && !lit ? Qt.darker(light, 2.1) : control.rim
             border.width: Math.max(.8, s * (lit || rubber ? .85 : .42))
             Rectangle {
                 id: keyFace
@@ -346,7 +361,7 @@ Item {
                 horizontalAlignment: Text.AlignHCenter
                 x: rubber ? 2 * s : (parent.width - width) / 2
                 y: rubber ? s : e.label_at === "above" ? -height - s : e.label_at === "below" ? parent.height + s : (parent.height - height) / 2
-                color: lit && !parent.glow ? light : e.text || "#dadce2"
+                color: lit && !parent.glow ? light : lampOn === false && e.text ? "#85868c" : e.text || "#dadce2"
             }
             Text {
                 text: e.sub || ""
@@ -362,7 +377,7 @@ Item {
         Rectangle {
             radius: width / 2
             color: e.skirt || "#111216"
-            border.color: lit ? light : e.halo || "#48494e"
+            border.color: control.rim
             border.width: Math.max(1, s * .5)
             Rectangle {
                 anchors.centerIn: parent
@@ -531,7 +546,7 @@ Item {
                         c.fillStyle = "#121316";
                         c.fillRect(-1.1, 88, 2, 9);
                     }
-                    disc(89, e.ring || "#131316");
+                    disc(89, "#131316");
                     disc(87, "#0b0b0e");
                     for (let i = 0; i < 180; i++) {
                         let shine = Math.pow(Math.cos(i * Math.PI / 90 + .6), 6);
@@ -558,6 +573,15 @@ Item {
                         }
                     }
                 }
+            }
+            Rectangle {
+                anchors.centerIn: parent
+                width: parent.width * .89
+                height: width
+                radius: width / 2
+                color: "transparent"
+                border.color: control.rim
+                border.width: Math.max(1, parent.width * .01)
             }
             Item {
                 anchors.fill: parent
@@ -618,7 +642,9 @@ Item {
                     width: control.width
                     height: control.height / e.segments
                     color: e.colors?.[e.segments - index - 1] || "#71d75a"
-                    opacity: index >= e.segments - (control.preview ? (e.value || 0) * e.segments : bars) ? 1 : .12
+                    readonly property int segment: e.segments - index
+                    readonly property bool active: control.preview ? segment <= (e.value || 0) * e.segments : segment <= control.bars || segment === control.peak
+                    opacity: active ? 1 : .12
                     border.width: 1
                     border.color: "#111215"
                 }

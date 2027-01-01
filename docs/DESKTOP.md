@@ -21,9 +21,9 @@ Settings lists the emulation backends your host can use for armv7 and arm64 sepa
 QEngine also remembers jog sensitivity, macOS haptics, the sidebar, inspector and screen-only view.
 
 ## Controls
-Scroll over a fader or knob to adjust it. Pitch faders and bipolar knobs snap to the centre. On the Prime 4 G2, push an FX paddle up to lock it, back to centre to release it or down for a momentary effect.
+Scroll over a fader or knob to adjust it. QEngine remembers the positions you set for each running guest when you switch instances. Pitch faders and bipolar knobs snap to the centre. On the Prime 4 G2, push an FX paddle up to lock it, back to centre to release it or down for a momentary effect.
 
-The Prime 4 G2, MPC Live III and MPC XL show four colours per pad. A strike lights the quarter you hit and sends the pad’s note. Rebuild older instances if pad colours are missing after you reconnect.
+The Prime 4 G2, MPC Live III and MPC XL show four colours per pad. A strike lights the quarter you hit and sends the pad’s note. Rebuild older instances if pad colours or main meter readings are missing after you reconnect.
 
 ## Touch
 On the Prime 4 G2 panel, each finger holds one control until you lift it. You can use the mouse, turn a knob and tap the LCD together. Losing focus, switching views or releasing input ends all gestures.
@@ -55,6 +55,10 @@ Run `build/desktop/desktop/desktop-check --library /path/to/JP24-update.img` fro
 Run `build/desktop/desktop/desktop-check --rfb` to check pointer order and release against an idle VNC server, including a partial update and a dropped connection.
 
 Run `build/desktop/desktop/desktop-check --layouts` to check the panels, paddle lock, wheel input, centre detents, pad colours and screen-only fallback. It saves Prime 4 G2, MPC Live III and RANE SYSTEM ONE previews at two window sizes under `build/`, including the turned platter.
+
+Run `build/desktop/desktop/desktop-check --decks NAME` on a freshly booted disposable Prime 4, Prime 4+ or Prime 4 G2 with different layer colours to check both deck selectors and jog rings.
+
+Use `--switch FIRST SECOND` with two Prime 4 G2 instances to check mixer positions across switches. Start the first as a disposable guest and play a steady tone on deck 1 to check the channel and main meters too. The second can be stopped.
 
 With a disposable JP24 or ACVG guest ready, run `build/desktop/desktop/desktop-check --feedback NAME` to check all 64 pad lights and send a blank line to the serial console.
 

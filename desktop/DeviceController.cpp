@@ -96,6 +96,10 @@ void DeviceController::applySnapshot() {
     } else {
         const auto &runs = snapshot.runs;
         const auto &list = snapshot.list;
+        QSet<QString> active;
+        for (auto run : runs)
+            active.insert(run.toObject()["id"].toString());
+        positions.removeIf([&](auto it) { return !active.contains(it.key()); });
         QVariantList rows;
         QJsonObject next;
         for (auto v : list) {
@@ -154,6 +158,7 @@ void DeviceController::bind(QJsonObject run) {
     if (!run.contains("id"))
         return;
     current = run;
+    emit instanceChanged();
     // A queued frame or failure can arrive after the old worker has
     // joined. It must never enable input or drop the next guest's lock.
     auto epoch = generation;
@@ -360,6 +365,9 @@ void DeviceController::note(QString id, bool down) {
     }
     send((down ? 0x90 : 0x80) | ch, key, down ? 127 : 0);
 }
+double DeviceController::position(QString id, double fallback) const {
+    return positions.value(current["id"].toString()).value(id, fallback);
+}
 void DeviceController::move(QString id, double value) {
     if (!writing())
         return;
@@ -388,6 +396,10 @@ void DeviceController::move(QString id, double value) {
     if (m["invert"].toBool())
         v = 16383 - v;
     auto pair = cc.toArray();
+    // Engine keeps the mixer running while the panel is detached. Restore
+    // the displayed controls on return without sending a new gain or fade.
+    if ((e->kind == "fader" || e->kind == "knob") && (pair.size() == 2 || cc.isDouble()))
+        positions[current["id"].toString()][id] = value;
     if (pair.size() == 2) {
         send(status, pair[0].toInt(), v >> 7);
         send(status, pair[1].toInt(), v & 127);

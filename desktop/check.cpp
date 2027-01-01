@@ -244,6 +244,60 @@ int main(int argc, char **argv) {
             if (data["name"] != name || data["lcd"].toList().size() != 4 ||
                 data["controls"].toList().isEmpty() || data["bezel"].toMap()["bands"].toList().isEmpty())
                 qFatal("Missing layout %s", qPrintable(name));
+            auto checkRgb = [&](QString id, int channel, int note) {
+                auto control = item(id);
+                device.lamp(channel, note, "#9b27ff", true);
+                device.lamp(channel, note, {}, false);
+                if (control->property("rim").value<QColor>() != QColor("#9b27ff"))
+                    qFatal("Wrong RGB feedback on %s %s", qPrintable(name), qPrintable(id));
+                device.lamp(channel, note, "#000000", false);
+                device.lamp(channel, note, {}, true);
+                auto rim = control->property("rim").value<QColor>();
+                if (control->property("lit").toBool() || rim.value() > 50)
+                    qFatal("Lamp stayed on for %s %s", qPrintable(name), qPrintable(id));
+            };
+            if (name.startsWith("SC5000") || name.startsWith("SC6000"))
+                checkRgb("jog", 0, 40);
+            if (name == "Prime 4 G2" || name == "RANE SYSTEM ONE") {
+                auto checkMeter = [&](int value, int bars, int peak) {
+                    device.level(0, 8, value);
+                    device.level(15, 6, value);
+                    for (auto id : {"ch1.meter", "main.left"}) {
+                        auto meter = item(id);
+                        if (meter->property("bars").toInt() != bars ||
+                            meter->property("peak").toInt() != peak)
+                            qFatal("Wrong meter reading on %s %s for %d", qPrintable(name), id, value);
+                    }
+                };
+                checkMeter(4, 4, 0);
+                checkMeter(74, 4, 6);
+                checkMeter(50, 0, 4);
+                if (name == "Prime 4 G2") {
+                    checkMeter(10, 10, 0);
+                    checkMeter(120, 10, 10);
+                } else
+                    checkMeter(98, 8, 8);
+                checkMeter(0, 0, 0);
+            }
+            if (name.startsWith("Prime 4")) {
+                bool g2 = name == "Prime 4 G2";
+                for (int side = 0; side < 2; ++side) {
+                    QString deck = QString("deck%1.").arg(side + 1);
+                    checkRgb(deck + "jog", 4 + side, g2 ? 18 : 33);
+                    for (int layer = 0; layer < 2; ++layer) {
+                        auto id = deck + (layer ? "deck_b" : "deck_a");
+                        auto element = catalog.panels[name].findElement(id.toStdString());
+                        if (!element)
+                            qFatal("Missing %s on %s", qPrintable(id), qPrintable(name));
+                        auto midi = element->p["midi"].toObject();
+                        int note = g2 ? 47 + 2 * side + layer : 28 + side + 2 * layer;
+                        if (midi["ch"] != 15 || midi["note"] != note)
+                            qFatal("Wrong deck selector on %s %s", qPrintable(name), qPrintable(id));
+                    }
+                }
+                if (g2)
+                    checkRgb("deck1.play", 4, 1);
+            }
             if (name == "Prime 4 G2") {
                 auto paddle = item("fx1.paddle");
                 auto at = [&](double y) {
@@ -464,7 +518,8 @@ int main(int argc, char **argv) {
     }
     bool playOnly = argc == 5 && QByteArray(argv[1]) == "--play";
     bool ownership = argc == 5 && QByteArray(argv[1]) == "--ownership";
-    if (argc != 3 && !playOnly && !ownership)
+    bool switching = argc == 4 && QByteArray(argv[1]) == "--switch";
+    if (argc != 3 && !playOnly && !ownership && !switching)
         return 2;
     auto attach = [&](QString name) {
         device.select(name);
@@ -478,6 +533,58 @@ int main(int argc, char **argv) {
             qFatal("Cannot take control");
         QTest::qWait(600);
     };
+    if (argc == 3 && QByteArray(argv[1]) == "--decks") {
+        attach(argv[2]);
+        for (auto side : {"deck1.", "deck2."}) {
+            auto jog = item(QString(side) + "jog");
+            if (!QTest::qWaitFor([&] { return !jog->property("rgb").toString().isEmpty(); }, 5000))
+                qFatal("Missing initial jog colour on %s", side);
+            for (auto layer : {"deck_b", "deck_a"}) {
+                auto button = item(QString(side) + layer);
+                auto before = jog->property("rim").value<QColor>();
+                QTest::mouseClick(window, Qt::LeftButton, {},
+                                  button->mapToScene(button->boundingRect().center()).toPoint(), 150);
+                if (!QTest::qWaitFor([&] { return jog->property("rim").value<QColor>() != before; },
+                                     15000))
+                    qFatal("Platter did not change on %s%s", side, layer);
+                QTest::qWait(500);
+            }
+        }
+        qInfo() << "Both Prime 4 deck selectors and rings passed";
+        return 0;
+    }
+    if (switching) {
+        attach(argv[2]);
+        auto run = device.runInfo()["id"];
+        auto signalPresent = [&] {
+            for (auto id : {"ch1.meter", "main.left", "main.right"})
+                if (!item(id)->property("bars").toInt())
+                    return false;
+            return true;
+        };
+        bool playing = signalPresent();
+        auto volume = item("ch1.volume");
+        auto pt = volume->mapToScene({volume->width() / 2, volume->height() * .2}).toPoint();
+        QTest::mouseClick(window, Qt::LeftButton, {}, pt);
+        double value = volume->property("value").toDouble();
+        if (value < .7)
+            qFatal("Volume did not move");
+        for (int i = 0; i < 3; ++i) {
+            device.select(argv[3]);
+            QTest::qWait(1800);
+            if (item("ch1.volume")->property("value").toDouble() == value)
+                qFatal("Volume leaked to another guest");
+            attach(argv[2]);
+            if (device.runInfo()["id"] != run ||
+                item("ch1.volume")->property("value").toDouble() != value)
+                qFatal("Mixer lost on switch");
+            if (playing && !QTest::qWaitFor(signalPresent, 2000))
+                qFatal("Meter signal lost on switch");
+            QTest::qWait(1200);
+        }
+        qInfo() << "Guest switch passed, checked live meters:" << playing;
+        return 0;
+    }
     if (argc == 3 && QByteArray(argv[1]) == "--feedback") {
         attach(argv[2]);
         const auto product = device.runInfo()["product"].toString();

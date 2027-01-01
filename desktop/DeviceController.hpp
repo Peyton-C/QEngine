@@ -52,6 +52,7 @@ class DeviceController : public QObject {
     Q_INVOKABLE void note(QString id, bool down);
     Q_INVOKABLE void touchEncoder(QString id, bool down);
     Q_INVOKABLE void move(QString id, double value);
+    Q_INVOKABLE double position(QString id, double fallback) const;
     Q_INVOKABLE void pulse();
     Q_INVOKABLE void media(QUrl file);
     Q_INVOKABLE QString console() const;
@@ -106,6 +107,7 @@ class DeviceController : public QObject {
     bool hostAudio = true, useGl = true, autoControl = true;
     bool busy = false, connected = false, haptics = true;
     QJsonObject current;
+    QHash<QString, QHash<QString, double>> positions;
     quint64 generation = 0;
     RfbClient viewer;
     std::unique_ptr<QEngine::Writer> writer;

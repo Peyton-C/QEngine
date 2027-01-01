@@ -6,6 +6,7 @@
   "fonts": {"label": 1.6, "scale": 1.7},
   "midi": {"channel": 15},
   "defaults": {
+    "meter": {"midi": {"peak_hold": true}},
     "button": {"cap": "#dcdee0", "lamp": "#ffffff", "text": "#e6e6e6", "label_at": "above", "lights": "cap", "sub_box": "#3a3c40", "sub_text": "#c8c8c8"},
     "knob": {"cap": "#2a2b2e", "skirt": "#141416"},
     "encoder": {"cap": "#2a2b2e", "skirt": "#141416"},

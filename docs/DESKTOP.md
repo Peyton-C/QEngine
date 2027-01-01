@@ -16,6 +16,8 @@ Right-click an instance to start or stop it, open its folder or copy its SSH com
 
 Choose Preview layout to browse panels and their finishes without firmware. You can turn a platter or move a fader in preview. Select an instance to return to its display. A drawn control sends input only when the layout maps it and the guest provides MIDI. Screen mode keeps the device bezel around the LCD.
 
+QEngine hides side panels that have only sockets and labels. Turn off Hide side panels without controls in Settings to show them.
+
 Settings lists the emulation backends your host can use for armv7 and arm64 separately. Automatic follows the CLI. OpenGL acceleration uses virgl when available and defaults to on. Emulation, host audio and graphics changes take effect when you start or restart a guest.
 
 QEngine also remembers jog sensitivity, macOS haptics, the sidebar, inspector and screen-only view.

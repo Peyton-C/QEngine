@@ -2,8 +2,15 @@ import QtQuick
 
 Item {
     id: panel
+    objectName: "devicePanel"
+    property bool hideEmptyPanels: true
     property real sensitivity: 1
-    readonly property real s: width / device.panel.width
+    // The front strip sits below the top face. Crop it without recreating
+    // the live controls or discarding lamp feedback when the setting changes.
+    clip: hideEmptyPanels && !!device.panel.topSize
+    implicitWidth: clip ? device.panel.topSize.width : device.panel.width
+    implicitHeight: clip ? device.panel.topSize.height : device.panel.height
+    readonly property real s: width / implicitWidth
     Canvas {
         id: face
         anchors.fill: parent

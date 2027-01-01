@@ -314,6 +314,15 @@ Item {
                 onToggled: manager.preferences.autoControl = checked
             }
             Label {
+                text: "Device panel"
+            }
+            CheckBox {
+                objectName: "hideEmptyPanels"
+                text: "Hide side panels without controls"
+                checked: manager.preferences.hideEmptyPanels
+                onToggled: manager.preferences.hideEmptyPanels = checked
+            }
+            Label {
                 text: "Controls"
             }
             RowLayout {

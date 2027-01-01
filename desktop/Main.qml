@@ -39,6 +39,7 @@ ApplicationWindow {
         property string acceleratorArm64: value("accelerator", "")
         property string acceleratorArmv7: value("accelerator", "")
         property bool autoControl: true
+        property bool hideEmptyPanels: true
         property bool audio: true
         property bool gl: true
         property real sensitivity: 1
@@ -261,8 +262,9 @@ ApplicationWindow {
                 id: panel
                 anchors.centerIn: parent
                 visible: win.panelMode
-                width: Math.min(parent.width - 20, (parent.height - 20) * device.panel.width / device.panel.height)
-                height: width * device.panel.height / device.panel.width
+                width: Math.min(parent.width - 20, (parent.height - 20) * implicitWidth / implicitHeight)
+                height: width * implicitHeight / implicitWidth
+                hideEmptyPanels: prefs.hideEmptyPanels
                 sensitivity: prefs.sensitivity
             }
             readonly property real aspect: lcd.guestHeight ? lcd.guestWidth / lcd.guestHeight : 1.6

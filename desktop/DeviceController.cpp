@@ -573,6 +573,7 @@ void DeviceController::loadPanel(QString name) {
     panel["textScale"] = source.textScale;
     panel["lcd"] = QVariantList{0, 0, 100, 100};
     QVariantList art, controls;
+    bool frontControls = false;
     for (auto &face : source.faces)
         if (!face.body["none"].toBool()) {
             auto body = face.body.toVariantMap();
@@ -588,6 +589,8 @@ void DeviceController::loadPanel(QString name) {
         else if (e.kind == "button" || e.kind == "pad" || e.kind == "knob" || e.kind == "encoder" ||
                  e.kind == "jog" || e.kind == "meter" || e.kind == "fader" || e.kind == "switch" ||
                  e.kind == "led" || e.kind == "footswitch") {
+            if (e.face != 0 && e.kind != "led" && e.kind != "meter")
+                frontControls = true;
             mapped |= e.p.contains("midi");
             controls.append(map);
         } else
@@ -597,6 +600,10 @@ void DeviceController::loadPanel(QString name) {
     panel["controls"] = controls;
     panel["width"] = source.size.x;
     panel["height"] = source.size.y;
+    if (source.faces.size() > 1 && !frontControls) {
+        const auto &top = source.faces.front().rect;
+        panel["topSize"] = QSizeF(top.z, top.w);
+    }
     panel["channel"] = source.midiChannel;
     auto bezel = source.bezel.toVariantMap();
     if (!bezel.contains("bands")) {

@@ -176,6 +176,7 @@ int main(int argc, char **argv) {
         if (verify) {
             if (device.property("useGl").toBool() || device.property("autoControl").toBool() ||
                 device.property("hostAudio").toBool() || device.property("haptics").toBool() ||
+                prefs->property("hideEmptyPanels").toBool() ||
                 prefs->property("sensitivity").toDouble() != 1.7 ||
                 !window->property("inspect").toBool() || window->property("sidebar").toBool() ||
                 !window->property("screenOnly").toBool() ||
@@ -213,6 +214,16 @@ int main(int argc, char **argv) {
                 options["arm64"].toStringList().contains("tcg") &&
                 device.property("accelerator") != "tcg")
                 qFatal("Selected arm64 backend did not reach the launcher");
+            device.showLayout("Prime 4 G2");
+            auto panel = item("devicePanel");
+            auto toggle = item("hideEmptyPanels");
+            if (!toggle->property("checked").toBool() || !panel->clip())
+                qFatal("Empty side panels should be hidden by default");
+            const auto height = panel->implicitHeight();
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              toggle->mapToScene(toggle->boundingRect().center()).toPoint());
+            if (panel->clip() || panel->implicitHeight() <= height)
+                qFatal("Side panel did not reappear");
             prefs->setProperty("autoControl", false);
             prefs->setProperty("audio", false);
             prefs->setProperty("haptics", false);
@@ -244,6 +255,11 @@ int main(int argc, char **argv) {
             if (data["name"] != name || data["lcd"].toList().size() != 4 ||
                 data["controls"].toList().isEmpty() || data["bezel"].toMap()["bands"].toList().isEmpty())
                 qFatal("Missing layout %s", qPrintable(name));
+            const auto &layout = catalog.panels[name];
+            const bool emptyFront = name == "Prime 4 G2" || name == "SC Live 2" || name == "SC Live 4";
+            const auto height = emptyFront ? layout.faces.front().rect.w : layout.size.y;
+            if (item("devicePanel")->implicitHeight() != height)
+                qFatal("Incorrect panel height on %s", qPrintable(name));
             auto checkRgb = [&](QString id, int channel, int note) {
                 auto control = item(id);
                 device.lamp(channel, note, "#9b27ff", true);

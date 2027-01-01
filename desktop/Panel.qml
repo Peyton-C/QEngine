@@ -5,7 +5,19 @@ Item {
     objectName: "devicePanel"
     property bool hideEmptyPanels: true
     property bool mouseSlides: true
+    property bool buttonLatch: true
     property real sensitivity: 1
+    function releaseLatches() {
+        let released = false;
+        for (let i = 0; i < controls.count; ++i) {
+            const button = controls.itemAt(i);
+            if (button?.latched) {
+                button.unlatch();
+                released = true;
+            }
+        }
+        return released;
+    }
     // The front strip sits below the top face. Crop it without recreating
     // the live controls or discarding lamp feedback when the setting changes.
     clip: hideEmptyPanels && !!device.panel.topSize
@@ -112,11 +124,13 @@ Item {
         }
     }
     Repeater {
+        id: controls
         model: device.panel.controls
         Control {
             scaleFactor: panel.s
             sensitivity: panel.sensitivity
             mouseSlides: panel.mouseSlides
+            buttonLatch: panel.buttonLatch
         }
     }
 }

@@ -7,12 +7,14 @@ Item {
     required property real scaleFactor
     required property real sensitivity
     required property bool mouseSlides
+    required property bool buttonLatch
     property alias contact: pointer
     readonly property var e: modelData
     readonly property var m: e.midi || ({})
     readonly property bool mappedMovement: typeof m.cc === "number" || (!encoder && m.cc?.length === 2)
     readonly property bool vinyl: jog && e.style === "vinyl"
     readonly property bool preview: !!device.preview || !device.run.id
+    readonly property bool interactive: (preview || (device.writing && (!!e.midi || vinyl))) && !meter && e.kind !== "led"
     readonly property bool paddle: e.kind === "switch"
     readonly property bool rubber: e.kind === "pad"
     readonly property color cap: e.cap || e.lever || "#26282e"
@@ -38,7 +40,11 @@ Item {
     property real pressY: 0
     property real startValue: 0
     property real steps: 0
-    property bool held: false
+    property bool momentary: false
+    property bool latched: false
+    readonly property bool held: momentary || latched
+    onButtonLatchChanged: if (!buttonLatch)
+        unlatch()
     property bool moved: false
     // A lamp that hasn't reported yet can show the skin's artwork. An
     // explicit off must extinguish that artwork, including the Play ring.
@@ -55,7 +61,7 @@ Item {
     x: meter ? e.rect[0] * s : e.at[0] * s - width / 2
     y: meter ? e.rect[1] * s : e.at[1] * s - height / 2
     function stop() {
-        held = false;
+        momentary = false;
         wheelTime = 0;
         velocity = 0;
         coast.stop();
@@ -70,6 +76,7 @@ Item {
         }
         function onReleaseInputsRequested(includeLocks) {
             pointer.cancelContacts();
+            control.unlatch();
             if (e.lever && includeLocks)
                 control.position(control.initialValue);
             control.stop();
@@ -148,6 +155,19 @@ Item {
         hitQuarter = (p.x >= width / 2 ? 1 : 0) + (p.y >= height / 2 ? 2 : 0);
         device.pad(e.id, hitQuarter, p.x / width, 1 - p.y / height);
     }
+    function pressButton(p) {
+        if (e.quadrants)
+            padPosition(p);
+        else if (m.note !== undefined)
+            device.note(e.id, true);
+    }
+    function unlatch() {
+        if (!latched)
+            return;
+        latched = false;
+        if (m.note !== undefined)
+            device.note(e.id, false);
+    }
     function position(raw) {
         let v = Math.max(0, Math.min(1, raw));
         if (centered && Math.abs(v - .5) <= (fader ? .015 : .035))
@@ -174,10 +194,10 @@ Item {
     ContactItem {
         id: pointer
         anchors.fill: parent
-        enabled: (control.preview || (device.writing && (!!e.midi || vinyl))) && !control.meter && e.kind !== "led"
+        enabled: control.interactive && !control.latched
         onBegan: (slot, p) => {
             control.stop();
-            control.held = true;
+            control.momentary = true;
             control.moved = false;
             control.startValue = control.value;
             control.pressY = p.y;
@@ -185,10 +205,8 @@ Item {
             control.lastAngle = Math.atan2(p.y - height / 2, p.x - width / 2);
             if (encoder && m.touch !== undefined)
                 device.touchEncoder(e.id, true);
-            if (e.quadrants)
-                control.padPosition(p);
-            else if (!encoder && !paddle && m.note !== undefined)
-                device.note(e.id, true);
+            if (!encoder && !paddle)
+                control.pressButton(p);
             if (paddle) {
                 const next = control.switchPosition(p);
                 control.position(e.lock && next === 1 && control.value === 1 ? control.initialValue : next);
@@ -197,7 +215,7 @@ Item {
                 control.position(horizontal ? p.x / width : 1 - p.y / height);
         }
         onMouseDragged: p => {
-            if (!control.mouseSlides || !control.held)
+            if (!control.mouseSlides || !control.momentary)
                 return;
             if (e.quadrants && contains(p))
                 control.padPosition(p);
@@ -209,9 +227,9 @@ Item {
             }
         }
         onEnded: (slot, p, canceled) => {
-            if (!control.held)
+            if (!control.momentary)
                 return;
-            control.held = false;
+            control.momentary = false;
             if (!canceled && encoder && !control.moved)
                 device.note(e.id, true);
             if (paddle && e.lever && (canceled || !e.lock || control.value !== 1))
@@ -226,7 +244,7 @@ Item {
                 coast.start();
         }
         onDragged: (slot, p) => {
-            if (!control.held)
+            if (!control.momentary)
                 return;
             if (jog) {
                 let a = Math.atan2(p.y - height / 2, p.x - width / 2), d = a - control.lastAngle;
@@ -310,6 +328,28 @@ Item {
             color: "#0b0c10"
             border.color: rubber && control.preview && lampOn === undefined && !lit ? Qt.darker(light, 2.1) : control.rim
             border.width: Math.max(.8, s * (lit || rubber ? .85 : .42))
+            MouseArea {
+                anchors.fill: parent
+                acceptedButtons: Qt.RightButton
+                enabled: control.buttonLatch && control.interactive && !control.momentary && (control.preview || m.note !== undefined)
+                onClicked: mouse => {
+                    if (control.latched) {
+                        control.unlatch();
+                        return;
+                    }
+                    control.latched = true;
+                    control.pressButton(Qt.point(mouse.x, mouse.y));
+                }
+            }
+            Rectangle {
+                visible: control.latched
+                anchors.fill: parent
+                anchors.margins: -Math.max(2, s * 1.25)
+                radius: parent.radius + border.width
+                color: "transparent"
+                border.color: "#ffb248"
+                border.width: Math.max(1.5, s * .85)
+            }
             Rectangle {
                 id: keyFace
                 anchors.fill: parent

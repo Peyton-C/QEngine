@@ -41,6 +41,7 @@ ApplicationWindow {
         property bool autoControl: true
         property bool hideEmptyPanels: true
         property bool mouseSlides: true
+        property bool buttonLatch: true
         property bool audio: true
         property bool gl: true
         property real sensitivity: 1
@@ -100,7 +101,8 @@ ApplicationWindow {
     }
     Shortcut {
         sequence: "Escape"
-        onActivated: if (win.full)
+        autoRepeat: false
+        onActivated: if (!panel.releaseLatches() && win.full)
             win.showNormal()
     }
     Shortcut {
@@ -267,6 +269,7 @@ ApplicationWindow {
                 height: width * implicitHeight / implicitWidth
                 hideEmptyPanels: prefs.hideEmptyPanels
                 mouseSlides: prefs.mouseSlides
+                buttonLatch: prefs.buttonLatch
                 sensitivity: prefs.sensitivity
             }
             readonly property real aspect: lcd.guestHeight ? lcd.guestWidth / lcd.guestHeight : 1.6

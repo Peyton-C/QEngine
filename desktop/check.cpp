@@ -199,6 +199,12 @@ int main(int argc, char **argv) {
         if (pad->property("held").toBool())
             qFatal("Pad stuck after slide");
     };
+    auto latchPad = [&](QQuickItem *pad) {
+        auto corner = pad->mapToScene({pad->width() * .75, pad->height() * .25}).toPoint();
+        QTest::mouseClick(window, Qt::RightButton, {}, corner);
+        if (!pad->property("latched").toBool() || pad->property("hitQuarter").toInt() != 1)
+            qFatal("Wrong latched pad zone");
+    };
     if (preferences || verify) {
         auto prefs = window->findChild<QObject *>("preferences");
         if (!prefs)
@@ -207,6 +213,7 @@ int main(int argc, char **argv) {
             if (device.property("useGl").toBool() || device.property("autoControl").toBool() ||
                 device.property("hostAudio").toBool() || device.property("haptics").toBool() ||
                 prefs->property("hideEmptyPanels").toBool() || prefs->property("mouseSlides").toBool() ||
+                prefs->property("buttonLatch").toBool() ||
                 prefs->property("sensitivity").toDouble() != 1.7 ||
                 !window->property("inspect").toBool() || window->property("sidebar").toBool() ||
                 !window->property("screenOnly").toBool() ||
@@ -254,11 +261,13 @@ int main(int argc, char **argv) {
                               toggle->mapToScene(toggle->boundingRect().center()).toPoint());
             if (panel->clip() || panel->implicitHeight() <= height)
                 qFatal("Side panel did not reappear");
-            auto slides = item("mouseSlides");
-            if (!slides->property("checked").toBool())
-                qFatal("Mouse slides should default on");
-            QTest::mouseClick(window, Qt::LeftButton, {},
-                              slides->mapToScene(slides->boundingRect().center()).toPoint());
+            for (auto name : {"mouseSlides", "buttonLatch"}) {
+                auto option = item(name);
+                if (!option->property("checked").toBool())
+                    qFatal("%s should default on", name);
+                QTest::mouseClick(window, Qt::LeftButton, {},
+                                  option->mapToScene(option->boundingRect().center()).toPoint());
+            }
             prefs->setProperty("autoControl", false);
             prefs->setProperty("audio", false);
             prefs->setProperty("haptics", false);
@@ -355,6 +364,30 @@ int main(int argc, char **argv) {
                     return button->mapToScene(button->boundingRect().center()).toPoint();
                 };
                 auto cue = centre("deck1.cue"), play = centre("deck1.play");
+                auto shift = centre("deck1.shift");
+                auto held = [&](QString id) { return item(id)->property("held").toBool(); };
+                QTest::mouseClick(window, Qt::RightButton, {}, shift);
+                QTest::mouseClick(window, Qt::LeftButton, {}, shift);
+                QTest::mouseClick(window, Qt::RightButton, {}, cue);
+                QTest::mousePress(window, Qt::LeftButton, {}, play);
+                if (!held("deck1.shift") || !held("deck1.cue") || !held("deck1.play"))
+                    qFatal("Latched buttons did not combine with a normal press");
+                QTest::mouseRelease(window, Qt::LeftButton, {}, play);
+                QTest::mouseClick(window, Qt::RightButton, {}, cue);
+                if (!held("deck1.shift") || held("deck1.cue") || held("deck1.play"))
+                    qFatal("Individual button release failed");
+                QTest::mouseClick(window, Qt::RightButton, {}, cue);
+                window->grabWindow().save("build/latched.png");
+                QTest::keyClick(window, Qt::Key_Escape);
+                if (held("deck1.shift") || held("deck1.cue"))
+                    qFatal("Escape left a button latched");
+                auto prefs = window->findChild<QObject *>("preferences");
+                QTest::mouseClick(window, Qt::RightButton, {}, shift);
+                prefs->setProperty("buttonLatch", false);
+                QTest::mouseClick(window, Qt::RightButton, {}, cue);
+                if (held("deck1.shift") || held("deck1.cue"))
+                    qFatal("Latch still active after disabling it");
+                prefs->setProperty("buttonLatch", true);
                 QTest::mousePress(window, Qt::LeftButton, {}, cue);
                 QTest::mouseMove(window, centre("deck2.play"));
                 if (!item("deck1.cue")->property("held").toBool() ||
@@ -422,6 +455,10 @@ int main(int argc, char **argv) {
                 if (parts != colors)
                     qFatal("Missing quadrant colours on %s", qPrintable(name));
                 slidePad(pad, true);
+                latchPad(pad);
+                device.release();
+                if (pad->property("held").toBool())
+                    qFatal("Latched pad stuck after release");
                 auto prefs = window->findChild<QObject *>("preferences");
                 prefs->setProperty("mouseSlides", false);
                 slidePad(pad, false);
@@ -1100,13 +1137,23 @@ int main(int argc, char **argv) {
             qFatal("Second contact stole an occupied control");
         commit(touch.release(14, pad));
 
+        QTest::mouseClick(window, Qt::RightButton, {}, pos("deck2.shift"));
+        if (!held("deck2.shift") || !device.diagnostics().contains("> 95 5d 7f"))
+            qFatal("Missed Shift latch");
+        QTest::keyClick(window, Qt::Key_Escape);
+        if (held("deck2.shift") || !device.diagnostics().contains("> 85 5d 00"))
+            qFatal("Escape did not release Shift");
+        QTest::mouseClick(window, Qt::RightButton, {}, pos("deck2.shift"));
         commit(touch.press(9, shift).press(10, pad));
         QQuickWindow other;
         other.resize(80, 80);
         other.show();
         other.requestActivate();
         if (!QTest::qWaitFor(
-                [&] { return !window->isActive() && !held("deck1.shift") && !held("deck1.pad1"); },
+                [&] {
+                    return !window->isActive() && !held("deck1.shift") && !held("deck1.pad1") &&
+                           !held("deck2.shift");
+                },
                 2000))
             qFatal("Touch focus loss failed");
         other.hide();
@@ -1184,6 +1231,11 @@ int main(int argc, char **argv) {
         qFatal("Held after switch");
     QTest::mouseRelease(window, Qt::LeftButton);
     QTest::qWait(500);
+    auto pad = device.runInfo()["product"] == "ACVG" ? item("pad1") : nullptr;
+    if (pad)
+        latchPad(pad);
     device.control(false);
+    if (pad && pad->property("held").toBool())
+        qFatal("Pad still latched after giving up control");
     qInfo() << "Desktop check passed";
 }

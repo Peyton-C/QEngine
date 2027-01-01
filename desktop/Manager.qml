@@ -269,99 +269,115 @@ Item {
     Sheet {
         id: settingsDialog
         title: "Settings"
-        padding: manager.height < 620 ? 10 : 20
+        height: Math.min(implicitHeight, manager.height - 16)
+        padding: manager.height < 680 ? 10 : 20
         standardButtons: Dialog.Close
-        GridLayout {
-            width: parent.width
-            columns: 2
-            columnSpacing: 20
-            rowSpacing: manager.height < 620 ? 2 : 12
-            Label {
-                text: "armv7 emulation"
-            }
-            Accelerator {
-                arch: "armhf"
-                preference: "acceleratorArmv7"
-            }
-            Label {
-                text: "arm64 emulation"
-            }
-            Accelerator {
-                arch: "arm64"
-                preference: "acceleratorArm64"
-            }
-            Label {
-                text: "Audio"
-            }
-            CheckBox {
-                text: "Host audio"
-                checked: manager.preferences.audio
-                onToggled: manager.preferences.audio = checked
-            }
-            Label {
-                text: "Graphics"
-            }
-            CheckBox {
-                text: "OpenGL acceleration"
-                checked: manager.preferences.gl
-                onToggled: manager.preferences.gl = checked
-            }
-            Label {
-                text: "Input"
-            }
-            CheckBox {
-                text: "Take control when connecting"
-                checked: manager.preferences.autoControl
-                onToggled: manager.preferences.autoControl = checked
-            }
-            Label {
-                text: "Mouse"
-            }
-            CheckBox {
-                objectName: "mouseSlides"
-                text: "Slide from Cue to Play and across pad zones"
-                checked: manager.preferences.mouseSlides
-                onToggled: manager.preferences.mouseSlides = checked
-            }
-            Label {
-                text: "Device panel"
-            }
-            CheckBox {
-                objectName: "hideEmptyPanels"
-                text: "Hide side panels without controls"
-                checked: manager.preferences.hideEmptyPanels
-                onToggled: manager.preferences.hideEmptyPanels = checked
-            }
-            Label {
-                text: "Controls"
-            }
-            RowLayout {
-                Slider {
-                    from: 0.2
-                    to: 3
-                    value: manager.preferences.sensitivity
-                    onMoved: manager.preferences.sensitivity = value
+        ScrollView {
+            anchors.fill: parent
+            clip: true
+            contentWidth: availableWidth
+            ScrollBar.vertical.policy: contentHeight > height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff
+            GridLayout {
+                width: parent.width
+                columns: 2
+                columnSpacing: 20
+                rowSpacing: manager.height < 680 ? 2 : 12
+                Label {
+                    text: "armv7 emulation"
+                }
+                Accelerator {
+                    arch: "armhf"
+                    preference: "acceleratorArmv7"
                 }
                 Label {
-                    text: "Jog " + manager.preferences.sensitivity.toFixed(1) + "×"
+                    text: "arm64 emulation"
                 }
-            }
-            Label {
-                text: "Haptics"
-                visible: Qt.platform.os === "osx"
-            }
-            CheckBox {
-                visible: Qt.platform.os === "osx"
-                text: "Knob detents"
-                checked: manager.preferences.haptics
-                onToggled: manager.preferences.haptics = checked
-            }
-            Label {
-                Layout.columnSpan: 2
-                color: "#acb5c4"
-                Layout.fillWidth: true
-                wrapMode: Text.WordWrap
-                text: "Emulation, audio and graphics changes apply when you start or restart a guest VM."
+                Accelerator {
+                    arch: "arm64"
+                    preference: "acceleratorArm64"
+                }
+                Label {
+                    text: "Audio"
+                }
+                CheckBox {
+                    text: "Host audio"
+                    checked: manager.preferences.audio
+                    onToggled: manager.preferences.audio = checked
+                }
+                Label {
+                    text: "Graphics"
+                }
+                CheckBox {
+                    text: "OpenGL acceleration"
+                    checked: manager.preferences.gl
+                    onToggled: manager.preferences.gl = checked
+                }
+                Label {
+                    text: "Input"
+                }
+                CheckBox {
+                    text: "Take control when connecting"
+                    checked: manager.preferences.autoControl
+                    onToggled: manager.preferences.autoControl = checked
+                }
+                Label {
+                    text: "Mouse"
+                }
+                ColumnLayout {
+                    spacing: 0
+                    CheckBox {
+                        objectName: "mouseSlides"
+                        text: "Slide from Cue to Play and across pad zones"
+                        checked: manager.preferences.mouseSlides
+                        onToggled: manager.preferences.mouseSlides = checked
+                    }
+                    CheckBox {
+                        objectName: "buttonLatch"
+                        text: "Right-click to latch buttons and pads"
+                        checked: manager.preferences.buttonLatch
+                        onToggled: manager.preferences.buttonLatch = checked
+                    }
+                }
+                Label {
+                    text: "Device panel"
+                }
+                CheckBox {
+                    objectName: "hideEmptyPanels"
+                    text: "Hide side panels without controls"
+                    checked: manager.preferences.hideEmptyPanels
+                    onToggled: manager.preferences.hideEmptyPanels = checked
+                }
+                Label {
+                    text: "Controls"
+                }
+                RowLayout {
+                    Slider {
+                        from: 0.2
+                        to: 3
+                        value: manager.preferences.sensitivity
+                        onMoved: manager.preferences.sensitivity = value
+                    }
+                    Label {
+                        text: "Jog " + manager.preferences.sensitivity.toFixed(1) + "×"
+                    }
+                }
+                Label {
+                    text: "Haptics"
+                    visible: Qt.platform.os === "osx"
+                }
+                CheckBox {
+                    visible: Qt.platform.os === "osx"
+                    text: "Knob detents"
+                    checked: manager.preferences.haptics
+                    onToggled: manager.preferences.haptics = checked
+                }
+                Label {
+                    Layout.columnSpan: 2
+                    color: "#acb5c4"
+                    Layout.fillWidth: true
+                    wrapMode: Text.WordWrap
+                    text: "Emulation, audio and graphics changes apply when you start or restart a guest VM."
+                }
             }
         }
     }

@@ -27,6 +27,8 @@ Scroll over a fader or knob to adjust it. QEngine remembers the positions you se
 
 Hold Cue with the mouse and drag onto Play on the same deck to keep playing when you let go. Turn off Slide from Cue to Play and across pad zones in Settings to keep a mouse press on its original control.
 
+Right-click a button or pad to hold it while you use other controls. An amber outline marks each hold. Right-click again to release one or press Escape to release them all. QEngine also releases them when you switch guests or views, give up control or the window loses focus. Turn off Right-click to latch buttons and pads in Settings to disable this.
+
 The Prime 4 G2, MPC Live III and MPC XL show four colours per pad. In split mode, drag within a pad to play each quarter you enter. In single-note mode the pad stays held. The Prime 4 G2 also sends the pointer position in XY mode. Rebuild older instances for split pad input or if pad colours or main meter readings are missing after you reconnect.
 
 ## Touch
@@ -49,7 +51,7 @@ USB attaches a raw disk image read-only. Console shows recent serial output. Wit
 | Ctrl+Shift+S | Switch between the panel and the LCD |
 | Ctrl+Tab | Next instance |
 | F11 | Toggle fullscreen. Move to the top edge to show the toolbar. |
-| Escape | Leave fullscreen |
+| Escape | Release latched buttons and pads, or leave fullscreen if none are held |
 
 ## Checks
 Add `-DQENGINE_DESKTOP_TESTS=ON` when configuring with Qt Test installed. Start two disposable guests through the CLI, with a prepared JP24 first. Run `build/desktop/desktop/desktop-check FIRST SECOND` with their instance names. The check replays mouse and touch input through the window, including two faders, Shift and a pad, jog and crossfader, knob and LCD, cancellation, focus loss and instance switching. It writes screenshots under `build/`. On a headless Linux host set `QT_QPA_PLATFORM=offscreen` and `QT_QUICK_BACKEND=software`.

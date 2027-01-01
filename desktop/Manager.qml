@@ -269,12 +269,13 @@ Item {
     Sheet {
         id: settingsDialog
         title: "Settings"
+        padding: manager.height < 620 ? 10 : 20
         standardButtons: Dialog.Close
         GridLayout {
             width: parent.width
             columns: 2
             columnSpacing: 20
-            rowSpacing: manager.height < 560 ? 4 : 12
+            rowSpacing: manager.height < 620 ? 2 : 12
             Label {
                 text: "armv7 emulation"
             }
@@ -312,6 +313,15 @@ Item {
                 text: "Take control when connecting"
                 checked: manager.preferences.autoControl
                 onToggled: manager.preferences.autoControl = checked
+            }
+            Label {
+                text: "Mouse"
+            }
+            CheckBox {
+                objectName: "mouseSlides"
+                text: "Slide from Cue to Play and across pad zones"
+                checked: manager.preferences.mouseSlides
+                onToggled: manager.preferences.mouseSlides = checked
             }
             Label {
                 text: "Device panel"

@@ -9,10 +9,12 @@ class ContactItem : public QQuickItem {
   public:
     explicit ContactItem(QQuickItem *parent = nullptr);
     Q_INVOKABLE void cancelContacts();
+    Q_INVOKABLE void slideTo(ContactItem *target);
 
   signals:
     void began(int slot, QPointF position);
     void dragged(int slot, QPointF position);
+    void mouseDragged(QPointF position);
     void ended(int slot, QPointF position, bool canceled);
 
   protected:

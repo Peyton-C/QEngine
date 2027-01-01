@@ -1,5 +1,5 @@
 # mpcsurface
-`mpcsurface` supplies the panel MPC, Force and MPC Sample expect, with pads, buttons, the dial, Q-Links and the Sample's knobs. The builder preloads it into the application; it selects the panel from the instance's product code. It does not emulate Key keybeds or MPCe pad expression.
+`mpcsurface` supplies the panel MPC, Force and MPC Sample expect, with pads, buttons, the dial, Q-Links and the Sample's knobs. The builder preloads it into the application; it selects the panel from the instance's product code. It reports the [MPCe pad mode](https://github.com/inmusic-software/mpc-sdk/blob/main/features/protocols/controller-mode-midi/docs/pads.md#four-zone-pads) to the desktop for four-zone input. Key keybeds and continuous MPCe expression are not emulated.
 
 ## Commands
 Write one command per line to `/run/mpcsurface.fifo` in the guest:

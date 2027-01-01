@@ -169,6 +169,36 @@ int main(int argc, char **argv) {
     auto screen = qobject_cast<GuestScreenItem *>(item("lcd"));
     QTest::qWait(500);
     window->grabWindow().save("build/panel.png");
+    auto slideCue = [&](QString deck, bool enabled) {
+        auto cue = item(deck + "cue"), play = item(deck + "play");
+        auto from = cue->mapToScene(cue->boundingRect().center()).toPoint();
+        auto to = play->mapToScene(play->boundingRect().center()).toPoint();
+        QTest::mousePress(window, Qt::LeftButton, {}, from);
+        if (!cue->property("held").toBool())
+            qFatal("Missed Cue");
+        QTest::mouseMove(window, to);
+        if (play->property("held").toBool() != enabled || cue->property("held").toBool() == enabled)
+            qFatal("Cue slide failed on %s", qPrintable(deck));
+        QTest::mouseRelease(window, Qt::LeftButton, {}, to);
+        if (play->property("held").toBool() || cue->property("held").toBool())
+            qFatal("Transport stuck after slide");
+    };
+    auto slidePad = [&](QQuickItem *pad, bool enabled) {
+        auto at = [&](int i) {
+            return pad
+                ->mapToScene({pad->width() * (i % 2 ? .75 : .25), pad->height() * (i / 2 ? .75 : .25)})
+                .toPoint();
+        };
+        QTest::mousePress(window, Qt::LeftButton, {}, at(0));
+        for (int i : {1, 3, 2}) {
+            QTest::mouseMove(window, at(i));
+            if (pad->property("hitQuarter").toInt() != (enabled ? i : 0))
+                qFatal("Wrong pad quadrant");
+        }
+        QTest::mouseRelease(window, Qt::LeftButton, {}, at(2));
+        if (pad->property("held").toBool())
+            qFatal("Pad stuck after slide");
+    };
     if (preferences || verify) {
         auto prefs = window->findChild<QObject *>("preferences");
         if (!prefs)
@@ -176,7 +206,7 @@ int main(int argc, char **argv) {
         if (verify) {
             if (device.property("useGl").toBool() || device.property("autoControl").toBool() ||
                 device.property("hostAudio").toBool() || device.property("haptics").toBool() ||
-                prefs->property("hideEmptyPanels").toBool() ||
+                prefs->property("hideEmptyPanels").toBool() || prefs->property("mouseSlides").toBool() ||
                 prefs->property("sensitivity").toDouble() != 1.7 ||
                 !window->property("inspect").toBool() || window->property("sidebar").toBool() ||
                 !window->property("screenOnly").toBool() ||
@@ -224,6 +254,11 @@ int main(int argc, char **argv) {
                               toggle->mapToScene(toggle->boundingRect().center()).toPoint());
             if (panel->clip() || panel->implicitHeight() <= height)
                 qFatal("Side panel did not reappear");
+            auto slides = item("mouseSlides");
+            if (!slides->property("checked").toBool())
+                qFatal("Mouse slides should default on");
+            QTest::mouseClick(window, Qt::LeftButton, {},
+                              slides->mapToScene(slides->boundingRect().center()).toPoint());
             prefs->setProperty("autoControl", false);
             prefs->setProperty("audio", false);
             prefs->setProperty("haptics", false);
@@ -315,6 +350,28 @@ int main(int argc, char **argv) {
                     checkRgb("deck1.play", 4, 1);
             }
             if (name == "Prime 4 G2") {
+                auto centre = [&](QString id) {
+                    auto button = item(id);
+                    return button->mapToScene(button->boundingRect().center()).toPoint();
+                };
+                auto cue = centre("deck1.cue"), play = centre("deck1.play");
+                QTest::mousePress(window, Qt::LeftButton, {}, cue);
+                QTest::mouseMove(window, centre("deck2.play"));
+                if (!item("deck1.cue")->property("held").toBool() ||
+                    item("deck2.play")->property("held").toBool())
+                    qFatal("Cue transferred to a different deck");
+                QTest::mouseMove(window, play);
+                device.release();
+                if (item("deck1.play")->property("held").toBool())
+                    qFatal("Play stuck after canceling slide");
+                QTest::mouseRelease(window, Qt::LeftButton, {}, play);
+                auto finger = QTest::touchEvent(window, QTest::createTouchDevice(), false);
+                finger.press(0, cue).commit();
+                finger.move(0, play).commit();
+                if (!item("deck1.cue")->property("held").toBool() ||
+                    item("deck1.play")->property("held").toBool())
+                    qFatal("Mouse slide interfered with touch");
+                finger.release(0, play).commit();
                 auto paddle = item("fx1.paddle");
                 auto at = [&](double y) {
                     return paddle->mapToScene({paddle->width() / 2, paddle->height() * y}).toPoint();
@@ -348,19 +405,29 @@ int main(int argc, char **argv) {
                     wheel("ch1.eq.mid", -120) != .5)
                     qFatal("EQ centre detent failed");
             }
-            if (name == "Prime 4 G2" || name == "MPC Live III") {
+            for (QString prefix : {"", "deck1.", "deck2."}) {
+                if (layout.findElement((prefix + "cue").toStdString()) &&
+                    layout.findElement((prefix + "play").toStdString()))
+                    slideCue(prefix, true);
+            }
+            if (name == "Prime 4 G2" || name == "MPC Live III" || name == "MPC XL") {
                 const bool prime = name == "Prime 4 G2";
                 auto pad = item(prime ? "deck2.pad1" : "pad1");
                 QStringList colors{"#ff0000", "#00ff00", "#0000ff", "#ffff00"};
                 for (int i = 0; i < 4; ++i)
                     device.lamp(prime ? 9 : 16, i, colors[i], true);
                 auto parts = pad->property("quarters").value<QJSValue>().toVariant().toStringList();
+                if (!prime)
+                    colors = colors.mid(2) + colors.mid(0, 2);
                 if (parts != colors)
                     qFatal("Missing quadrant colours on %s", qPrintable(name));
-                auto point = pad->mapToScene({pad->width() * .75, pad->height() * .75}).toPoint();
-                QTest::mouseClick(window, Qt::LeftButton, {}, point);
-                if (pad->property("hitQuarter").toInt() != 3)
-                    qFatal("Wrong pad quadrant");
+                slidePad(pad, true);
+                auto prefs = window->findChild<QObject *>("preferences");
+                prefs->setProperty("mouseSlides", false);
+                slidePad(pad, false);
+                if (prime)
+                    slideCue("deck1.", false);
+                prefs->setProperty("mouseSlides", true);
             }
             if (name == "MPC XL" || name == "RANE SYSTEM ONE") {
                 bool mapped = name == "RANE SYSTEM ONE";
@@ -549,6 +616,20 @@ int main(int argc, char **argv) {
             qFatal("Cannot take control");
         QTest::qWait(600);
     };
+    if (argc == 3 && QByteArray(argv[1]) == "--slides") {
+        attach(argv[2]);
+        const auto product = device.runInfo()["product"];
+        if (product == "JP24") {
+            slideCue("deck1.", true);
+            QTest::qWait(400);
+            slidePad(item("deck2.pad1"), true);
+        } else if (product == "ACVG" || product == "ACVC") {
+            slidePad(item("pad1"), true);
+        } else
+            qFatal("Use a JP24, ACVG or ACVC guest");
+        QTest::qWait(400);
+        return 0;
+    }
     if (argc == 3 && QByteArray(argv[1]) == "--decks") {
         attach(argv[2]);
         for (auto side : {"deck1.", "deck2."}) {

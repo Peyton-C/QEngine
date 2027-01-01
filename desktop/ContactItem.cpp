@@ -69,8 +69,25 @@ void ContactItem::mousePressEvent(QMouseEvent *e) {
         updateContact(e->pointingDevice(), -1, e->position(), QEventPoint::Pressed);
 }
 void ContactItem::mouseMoveEvent(QMouseEvent *e) {
-    if (e->source() == Qt::MouseEventNotSynthesized)
+    if (e->source() == Qt::MouseEventNotSynthesized) {
         updateContact(e->pointingDevice(), -1, e->position(), QEventPoint::Updated);
+        if (owners[0].id == -1)
+            emit mouseDragged(e->position());
+    }
+}
+void ContactItem::slideTo(ContactItem *target) {
+    const auto owner = owners[0];
+    if (owner.id != -1 || !target || !target->isEnabled() || !target->isVisible() ||
+        target->owners[0].device)
+        return;
+    auto p = mapToItem(target, owner.position);
+    if (!target->contains(p))
+        return;
+    // Engine needs Play down while Cue is still held. Transfer the grab
+    // last so Qt's ungrab callback can't release Cue before that press.
+    target->updateContact(owner.device, -1, p, QEventPoint::Pressed);
+    finish(0, false);
+    target->grabMouse();
 }
 void ContactItem::mouseReleaseEvent(QMouseEvent *e) {
     if (e->source() == Qt::MouseEventNotSynthesized && e->button() == Qt::LeftButton)

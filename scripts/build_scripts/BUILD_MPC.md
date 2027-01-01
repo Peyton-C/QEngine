@@ -48,7 +48,7 @@ QEngine starts `touchbridge_mpc.service` before MPC's unit, since MPC discovers 
 echo 'pad 1 120' > /run/mpcsurface.fifo
 ```
 
-Use the [surface reference](../../shims/mpcsurface/README.md) for buttons, pad layout, Q-Links and logging. All Gen 1 and Gen 2 panels were tried on 3.10.0. Key keybeds are not emulated; their default Fabric instrument content is absent. XL and Live III accept classic pad notes, without MPCe expression.
+Use the [surface reference](../../shims/mpcsurface/README.md) for buttons, pad layout, Q-Links and logging. All Gen 1 and Gen 2 panels were tried on 3.10.0. Key keybeds are not emulated, and their default Fabric instrument content is absent. MPC XL and MPC Live III accept classic and four-zone pad notes, without continuous MPCe expression.
 
 ## Audio
 MPC opens `/dev/snd/by-path/platform-sound`, which QEngine points at `snd-dummy`. `qengine-mpc-audio.service` loads that card before MPC starts. `alsashim` copies the first stereo pair to QEMU's output card. Inputs are silent.

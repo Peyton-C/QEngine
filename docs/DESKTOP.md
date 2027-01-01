@@ -25,7 +25,9 @@ QEngine also remembers jog sensitivity, macOS haptics, the sidebar, inspector an
 ## Controls
 Scroll over a fader or knob to adjust it. QEngine remembers the positions you set for each running guest when you switch instances. Pitch faders and bipolar knobs snap to the centre. On the Prime 4 G2, push an FX paddle up to lock it, back to centre to release it or down for a momentary effect.
 
-The Prime 4 G2, MPC Live III and MPC XL show four colours per pad. A strike lights the quarter you hit and sends the pad’s note. Rebuild older instances if pad colours or main meter readings are missing after you reconnect.
+Hold Cue with the mouse and drag onto Play on the same deck to keep playing when you let go. Turn off Slide from Cue to Play and across pad zones in Settings to keep a mouse press on its original control.
+
+The Prime 4 G2, MPC Live III and MPC XL show four colours per pad. In split mode, drag within a pad to play each quarter you enter. In single-note mode the pad stays held. The Prime 4 G2 also sends the pointer position in XY mode. Rebuild older instances for split pad input or if pad colours or main meter readings are missing after you reconnect.
 
 ## Touch
 On the Prime 4 G2 panel, each finger holds one control until you lift it. You can use the mouse, turn a knob and tap the LCD together. Losing focus, switching views or releasing input ends all gestures.
@@ -63,6 +65,8 @@ Run `build/desktop/desktop/desktop-check --decks NAME` on a freshly booted dispo
 Use `--switch FIRST SECOND` with two Prime 4 G2 instances to check mixer positions across switches. Start the first as a disposable guest and play a steady tone on deck 1 to check the channel and main meters too. The second can be stopped.
 
 With a disposable JP24 or ACVG guest ready, run `build/desktop/desktop/desktop-check --feedback NAME` to check all 64 pad lights and send a blank line to the serial console.
+
+Run `build/desktop/desktop/desktop-check --slides NAME` on a disposable JP24, ACVG or ACVC guest to drag across all four pad zones. On JP24 it also slides from Cue to Play on deck 1.
 
 Start disposable ACVG, NH08S and JP24 guests with MIDI enabled. Run `build/desktop/desktop/desktop-check --ownership ACVG_NAME NH08S_NAME JP24_NAME` from the checkout. It checks LCD input, competing CLI taps and switching guests while a test QMP connection stalls.
 

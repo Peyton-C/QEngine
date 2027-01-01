@@ -6,6 +6,8 @@ Item {
     required property var modelData
     required property real scaleFactor
     required property real sensitivity
+    required property bool mouseSlides
+    property alias contact: pointer
     readonly property var e: modelData
     readonly property var m: e.midi || ({})
     readonly property bool mappedMovement: typeof m.cc === "number" || (!encoder && m.cc?.length === 2)
@@ -103,8 +105,12 @@ Item {
             if (n?.length) {
                 if (!color)
                     return;
-                const i = n.indexOf(address);
+                let i = n.indexOf(address);
                 if (i >= 0) {
+                    // MPCe numbers the bottom pair first. The panel draws
+                    // from the top left, as it does for the Prime 4 G2.
+                    if (m.pad !== undefined)
+                        i ^= 2;
                     let parts = control.quarters.slice();
                     parts[i] = on ? color : control.cap;
                     control.quarters = parts;
@@ -137,6 +143,10 @@ Item {
         const intervals = (e.positions || m.values?.length || 2) - 1;
         const v = width > height ? p.x / width : 1 - p.y / height;
         return Math.round(Math.max(0, Math.min(1, v)) * intervals) / intervals;
+    }
+    function padPosition(p) {
+        hitQuarter = (p.x >= width / 2 ? 1 : 0) + (p.y >= height / 2 ? 2 : 0);
+        device.pad(e.id, hitQuarter, p.x / width, 1 - p.y / height);
     }
     function position(raw) {
         let v = Math.max(0, Math.min(1, raw));
@@ -176,8 +186,8 @@ Item {
             if (encoder && m.touch !== undefined)
                 device.touchEncoder(e.id, true);
             if (e.quadrants)
-                control.hitQuarter = (p.x >= width / 2 ? 1 : 0) + (p.y >= height / 2 ? 2 : 0);
-            if (!encoder && !paddle && m.note !== undefined)
+                control.padPosition(p);
+            else if (!encoder && !paddle && m.note !== undefined)
                 device.note(e.id, true);
             if (paddle) {
                 const next = control.switchPosition(p);
@@ -185,6 +195,18 @@ Item {
             }
             if (fader)
                 control.position(horizontal ? p.x / width : 1 - p.y / height);
+        }
+        onMouseDragged: p => {
+            if (!control.mouseSlides || !control.held)
+                return;
+            if (e.quadrants && contains(p))
+                control.padPosition(p);
+            else if (e.id === "cue" || e.id?.endsWith(".cue")) {
+                const point = control.mapToItem(control.parent, p);
+                const target = control.parent.childAt(point.x, point.y);
+                if (target?.objectName === e.id.slice(0, -3) + "play")
+                    pointer.slideTo(target.contact);
+            }
         }
         onEnded: (slot, p, canceled) => {
             if (!control.held)

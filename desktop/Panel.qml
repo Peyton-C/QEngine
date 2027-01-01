@@ -4,6 +4,7 @@ Item {
     id: panel
     objectName: "devicePanel"
     property bool hideEmptyPanels: true
+    property bool mouseSlides: true
     property real sensitivity: 1
     // The front strip sits below the top face. Crop it without recreating
     // the live controls or discarding lamp feedback when the setting changes.
@@ -115,6 +116,7 @@ Item {
         Control {
             scaleFactor: panel.s
             sensitivity: panel.sensitivity
+            mouseSlides: panel.mouseSlides
         }
     }
 }

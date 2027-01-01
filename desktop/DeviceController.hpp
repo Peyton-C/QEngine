@@ -50,6 +50,7 @@ class DeviceController : public QObject {
     Q_INVOKABLE void control(bool take);
     Q_INVOKABLE void release(bool includeLocks = false);
     Q_INVOKABLE void note(QString id, bool down);
+    Q_INVOKABLE void pad(QString id, int quarter, double x, double y);
     Q_INVOKABLE void touchEncoder(QString id, bool down);
     Q_INVOKABLE void move(QString id, double value);
     Q_INVOKABLE double position(QString id, double fallback) const;
@@ -89,6 +90,8 @@ class DeviceController : public QObject {
     void bind(QJsonObject run);
     void receive();
     void send(int status, int key, int value);
+    void pressNote(QString id, int channel, int key);
+    void releaseNote(QString id);
     void fail(QString error);
     QEngine::Host host;
     void loadPanel(QString name);
@@ -116,7 +119,8 @@ class DeviceController : public QObject {
     QFile serialLock;
     QByteArray serialTail;
     QByteArray pending;
-    QSet<QString> held;
+    QHash<QString, QPair<int, int>> held;
+    QSet<int> splitChannels;
     QStringList log;
     QHash<int, bool> brightPlay;
     QElapsedTimer play;

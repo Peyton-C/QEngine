@@ -69,10 +69,16 @@ static unsigned long dropped;
 static unsigned char last_note[16][128], last_cc[16][128];
 static unsigned char note_seen[16][128], cc_seen[16][128];
 static unsigned char last_rgb[16][128][15], rgb_seen[16][128];
+/* JP24 selects XY or four separate notes per pad independently on each
+ * deck. Engine need not repeat that selection when a viewer reconnects. */
+static unsigned char pad_mode[2][22];
 
 static void remember(const unsigned char *m, long n) {
     unsigned char kind = m[0] & 0xF0, ch = m[0] & 0x0F;
-    if ((kind == 0x90 || kind == 0x80) && n == 3) {
+    static const unsigned char mode[] = {0xF0, 0, 2, 0x0B, 0x7F, 0x14, 0x6C, 0, 12, 0, 0, 0};
+    if (n == sizeof pad_mode[0] && !memcmp(m, mode, sizeof mode) && m[12] < 2) {
+        memcpy(pad_mode[m[12]], m, n);
+    } else if ((kind == 0x90 || kind == 0x80) && n == 3) {
         last_note[ch][m[1]] = kind == 0x80 ? 0 : m[2];
         note_seen[ch][m[1]] = 1;
     } else if (kind == 0xB0 && n == 3) {
@@ -121,6 +127,8 @@ static int host_connected(void) {
 static void to_host(const unsigned char *b, long n);
 
 static void replay(void) {
+    for (int deck = 0; deck < 2; deck++)
+        if (pad_mode[deck][0]) to_host(pad_mode[deck], sizeof pad_mode[deck]);
     /* A write per lamp can exhaust the virtio port's descriptors before
      * QEMU drains them. JP24 loses the last pads on the right deck that
      * way. Batch each channel, at most a note, CC and RGB per address. */

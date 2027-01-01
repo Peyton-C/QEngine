@@ -244,6 +244,7 @@ void DeviceController::control(bool take) {
             midi.waitForDisconnected(500);
         midi.abort();
         pending.clear();
+        splitChannels.clear();
         brightPlay.clear();
         log.clear();
         play.invalidate();
@@ -267,17 +268,14 @@ void DeviceController::control(bool take) {
 }
 void DeviceController::release(bool includeLocks) {
     emit releaseInputsRequested(includeLocks);
-    const auto notes = held;
+    const auto notes = held.keys();
     for (const auto &id : notes) {
         // A latched FX paddle survives focus changes. Release the note
         // before giving up the writer or attaching to another guest.
         auto element = layout.findElement(id.toStdString());
         if (!includeLocks && element && element->p["lock"].toBool())
             continue;
-        if (id.startsWith("touch:"))
-            touchEncoder(id.mid(6), false);
-        else
-            note(id, false);
+        releaseNote(id);
     }
     viewer.releasePointer();
 }
@@ -321,38 +319,66 @@ void DeviceController::send(int status, int key, int value) {
     if (log.size() > 10)
         log.removeLast();
 }
+void DeviceController::pressNote(QString id, int ch, int key) {
+    if (!writing() || ch < 0 || ch > 15 || key < 0 || key > 127)
+        return;
+    const auto previous = held.value(id, {-1, -1});
+    if (previous == qMakePair(ch, key))
+        return;
+    held.insert(id, {ch, key});
+    send(0x90 | ch, key, 127);
+    if (previous.first >= 0)
+        send(0x80 | previous.first, previous.second, 0);
+}
+void DeviceController::releaseNote(QString id) {
+    // The guest may have switched pad modes since the press.
+    if (!held.contains(id))
+        return;
+    const auto [ch, key] = held.take(id);
+    send(0x80 | ch, key, 0);
+}
 void DeviceController::touchEncoder(QString id, bool down) {
     auto token = "touch:" + id;
-    if ((down && !writing()) || held.contains(token) == down)
-        return;
+    if (!down)
+        return releaseNote(token);
     auto e = layout.findElement(id.toStdString());
     if (!e)
         return;
     auto m = e->p["midi"].toObject();
-    int key = m["touch"].toInt(-1);
-    if (key < 0)
+    pressNote(token, m["ch"].toInt(layout.midiChannel), m["touch"].toInt(-1));
+}
+void DeviceController::pad(QString id, int quarter, double x, double y) {
+    if (!writing() || quarter < 0 || quarter > 3)
         return;
-    if (down)
-        held.insert(token);
-    else
-        held.remove(token);
-    send((down ? 0x90 : 0x80) | m["ch"].toInt(layout.midiChannel), key, down ? 127 : 0);
+    auto e = layout.findElement(id.toStdString());
+    if (!e || !e->p["quadrants"].toBool())
+        return;
+    auto m = e->p["midi"].toObject();
+    const bool mpc = m.contains("pad");
+    const int ch = mpc ? 10 : m["lamp_ch"].toInt(-1);
+    if (splitChannels.contains(ch)) {
+        auto zones = m[mpc ? "pad" : "lamp"].toArray();
+        pressNote(id, ch, zones.at(mpc ? quarter ^ 2 : quarter).toInt(-1));
+        return;
+    }
+    if (m.contains("xy")) {
+        const int cc = m["xy"].toInt();
+        send(0xb0 | ch, cc, qRound(qBound(0., x, 1.) * 127));
+        send(0xb0 | ch, cc + 1, qRound(qBound(0., y, 1.) * 127));
+    }
+    pressNote(id, m["ch"].toInt(layout.midiChannel), m["note"].toInt(-1));
 }
 void DeviceController::note(QString id, bool down) {
-    if ((down && !writing()) || held.contains(id) == down)
+    if (!down)
+        return releaseNote(id);
+    if (!writing() || held.contains(id))
         return;
     auto e = layout.findElement(id.toStdString());
     if (!e)
         return;
     auto m = e->p["midi"].toObject();
     int key = m["note"].toInt(-1), ch = m["ch"].toInt(layout.midiChannel);
-    if (key < 0)
-        return;
-    if (down)
-        held.insert(id);
-    else
-        held.remove(id);
-    if (down && id.endsWith(".play")) {
+    if (id.endsWith(".play")) {
         latency = -1;
         // A press while already bright can pause the deck. The next
         // bright phase of its paused blink is not Play feedback.
@@ -363,7 +389,7 @@ void DeviceController::note(QString id, bool down) {
         playNote = key;
         playChannel = ch;
     }
-    send((down ? 0x90 : 0x80) | ch, key, down ? 127 : 0);
+    pressNote(id, ch, key);
 }
 double DeviceController::position(QString id, double fallback) const {
     return positions.value(current["id"].toString()).value(id, fallback);
@@ -424,6 +450,25 @@ void DeviceController::receive() {
         int ch = status & 15, note = -1;
         QString color;
         bool lit = false;
+        // The hardware switches between one note per pad and one per
+        // quarter. JP24 selects it independently for the two decks.
+        if (len == 22 && b.startsWith(QByteArray::fromHex("f000020b7f146c000c000000")) &&
+            quint8(b[12]) < 2) {
+            int channel = 8 + b[12];
+            if (b[20] == 1)
+                splitChannels.insert(channel);
+            else
+                splitChannels.remove(channel);
+            continue;
+        }
+        if (len == 20 && b[0] == char(0xf0) && b[1] == 0x47 && b[4] == 0x6c &&
+            ((b[3] == 0x58 && b[8] == 0x14) || (b[3] == 0x5a && b[8] == 0x0f))) {
+            if (b[18] == 2)
+                splitChannels.insert(10);
+            else
+                splitChannels.remove(10);
+            continue;
+        }
         if (len == 12 && b[1] == 0x47 && b[4] == 0x65 && b[5] == 0 && b[6] == 4) {
             // Akai addresses each pad quadrant independently of the note channel.
             auto level = [](quint8 v) { return pow(v / 127., 1. / 2.2); };

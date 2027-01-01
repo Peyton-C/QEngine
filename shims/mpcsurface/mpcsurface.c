@@ -709,6 +709,9 @@ static unsigned char last_cc[16][128], cc_seen[16][128];
 static unsigned char last_note[16][128], note_seen[16][128];
 #define PAD_COLOUR_LEN 12               /* F0 47 dev pid 65 00 04 pad r g b F7 */
 static unsigned char last_pad[128][PAD_COLOUR_LEN], pad_seen[128];
+/* MPCe pad mode changes the input notes. Preserve this device parameter
+ * across reconnects, even when all four lights have the same colour. */
+static unsigned char pad_mode[20];
 
 static int pad_colour(const unsigned char *m, size_t n) {
     return n == PAD_COLOUR_LEN && m[0] == 0xF0 && m[1] == 0x47 && m[4] == 0x65 &&
@@ -745,6 +748,7 @@ static void set_host_up(int up) {
     host_running = 0;
     LOG("host %s", up ? "connected" : "disconnected");
     if (!up) return;
+    if (pad_mode[0]) to_host(pad_mode, sizeof pad_mode);
     /* A write per lamp fills the virtio queue before all 64 MPC Live III
      * quadrants reach QEMU. Replay one channel at a time, then the pads. */
     unsigned char batch[128 * PAD_COLOUR_LEN];
@@ -810,9 +814,8 @@ static void to_host(const unsigned char *b, size_t n) {
     }
 }
 
-/* What MPC sends that a panel shows: lamps and pad colours. Its setup, pings
- * and identity requests are answered here and not passed on. */
-static void lamp_to_host(const unsigned char *m, size_t n) {
+/* Only expose lamp feedback and the pad mode needed for input. */
+static void feedback_to_host(const unsigned char *m, size_t n) {
     unsigned char kind = m[0] & 0xF0, ch = m[0] & 0x0F;
     if (kind == 0xB0 && n == 3) {
         last_cc[ch][m[1]] = m[2];
@@ -820,6 +823,10 @@ static void lamp_to_host(const unsigned char *m, size_t n) {
     } else if ((kind == 0x90 || kind == 0x80) && n == 3) {
         last_note[ch][m[1]] = kind == 0x80 ? 0 : m[2];
         note_seen[ch][m[1]] = 1;
+    } else if (n == sizeof pad_mode && m[0] == 0xF0 && m[1] == 0x47 && m[3] == product->id &&
+               m[4] == 0x6C && m[5] == 0 && m[6] == 12 && m[7] == 0 &&
+               ((m[3] == 0x58 && m[8] == 0x14) || (m[3] == 0x5A && m[8] == 0x0F))) {
+        memcpy(pad_mode, m, n);
     } else if (pad_colour(m, n)) {
         memcpy(last_pad[m[7]], m, PAD_COLOUR_LEN);
         pad_seen[m[7]] = 1;
@@ -901,7 +908,7 @@ static void from_host(void) {
  * bytes of seven bits> <data> F7. */
 static void from_mpc(int port, const unsigned char *m, size_t n) {
     if (verbose && quiet(m, n) < verbose) log_bytes("MPC ->", port, m, n);
-    lamp_to_host(m, n);
+    feedback_to_host(m, n);
     if (n < 6 || m[0] != 0xF0) return;
 
     /* The universal identity request, F0 7E <device> 06 01 F7. */

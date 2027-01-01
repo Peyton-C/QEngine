@@ -121,18 +121,30 @@ static int host_connected(void) {
 static void to_host(const unsigned char *b, long n);
 
 static void replay(void) {
-    for (int ch = 0; ch < 16; ch++)
+    /* A write per lamp can exhaust the virtio port's descriptors before
+     * QEMU drains them. JP24 loses the last pads on the right deck that
+     * way. Batch each channel, at most a note, CC and RGB per address. */
+    for (int ch = 0; ch < 16; ch++) {
+        unsigned char batch[128 * (3 + 3 + 15)];
+        size_t n = 0;
         for (int i = 0; i < 128; i++) {
             if (note_seen[ch][i]) {
-                unsigned char m[3] = {(unsigned char)(0x90 | ch), (unsigned char)i, last_note[ch][i]};
-                to_host(m, 3);
+                batch[n++] = 0x90 | ch;
+                batch[n++] = i;
+                batch[n++] = last_note[ch][i];
             }
             if (cc_seen[ch][i]) {
-                unsigned char m[3] = {(unsigned char)(0xB0 | ch), (unsigned char)i, last_cc[ch][i]};
-                to_host(m, 3);
+                batch[n++] = 0xB0 | ch;
+                batch[n++] = i;
+                batch[n++] = last_cc[ch][i];
             }
-            if (rgb_seen[ch][i]) to_host(last_rgb[ch][i], 15);
+            if (rgb_seen[ch][i]) {
+                memcpy(batch + n, last_rgb[ch][i], 15);
+                n += 15;
+            }
         }
+        to_host(batch, n);
+    }
 }
 
 /* A host killed during a press cannot send its release. Track only

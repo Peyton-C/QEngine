@@ -3,6 +3,7 @@
 #include <QFile>
 
 namespace QEngine {
+QStringList availableAccelerators(const QString &root, bool armhf);
 bool validDisplay(const QString &mode);
 void lockInstance(QFile &lock, QString dir);
 QString rootUuid(QString image);

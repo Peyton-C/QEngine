@@ -16,7 +16,14 @@ Right-click an instance to start or stop it, open its folder or copy its SSH com
 
 Choose Preview layout to browse panels and their finishes without firmware. You can turn a platter or move a fader in preview. Select an instance to return to its display. A drawn control sends input only when the layout maps it and the guest provides MIDI. Screen mode keeps the device bezel around the LCD.
 
-QEngine saves the accelerator, host audio, GL over VNC, jog sensitivity and macOS haptics. The first three take effect on the next start. Automatic uses the same accelerator selection as the CLI. QEngine also remembers the sidebar, inspector and screen-only view.
+Settings lists the emulation backends your host can use for armv7 and arm64 separately. Automatic follows the CLI. OpenGL acceleration uses virgl when available and defaults to on. Emulation, host audio and graphics changes take effect when you start or restart a guest.
+
+QEngine also remembers jog sensitivity, macOS haptics, the sidebar, inspector and screen-only view.
+
+## Controls
+Scroll over a fader or knob to adjust it. Pitch faders and bipolar knobs snap to the centre. On the Prime 4 G2, push an FX paddle up to lock it, back to centre to release it or down for a momentary effect.
+
+The Prime 4 G2, MPC Live III and MPC XL show four colours per pad. A strike lights the quarter you hit and sends the pad’s note. Rebuild older instances if pad colours are missing after you reconnect.
 
 ## Touch
 On the Prime 4 G2 panel, each finger holds one control until you lift it. You can use the mouse, turn a knob and tap the LCD together. Losing focus, switching views or releasing input ends all gestures.
@@ -28,9 +35,9 @@ Rebuild older JP24 instances for multitouch inside the LCD. The first pointer st
 ## Sessions
 Start boots a disposable guest. Restart discards the session's disk changes. Stop quits QEMU immediately. Closing the window leaves the guest running. Use the [CLI](CLI.md) to list or stop detached runs.
 
-Selecting a running instance attaches a viewer. Take control before using the LCD, panel or USB menu. Release input before sending a CLI press or tap. Switching instances releases input automatically. Legacy Engine accepts only one viewer, so switch away before capturing through the CLI.
+QEngine takes control when it connects to a guest if the input is free. Turn off Take control when connecting in Settings to start as a viewer. Release input before sending a CLI press or tap. Switching instances releases input automatically. Legacy Engine accepts only one viewer, so switch away before capturing through the CLI.
 
-USB attaches a raw disk image read-only. Console shows recent serial output. Inspector shows ports, VNC updates and MIDI traffic. Use `--log-input` to log pointer events to stderr.
+USB attaches a raw disk image read-only. Console shows recent serial output. With control, press Enter to send a line to the guest. Close Console to free the serial port for other tools. Inspector shows ports, VNC updates and MIDI traffic. Use `--log-input` to log pointer events to stderr.
 
 | Shortcut | Action |
 | --- | --- |
@@ -47,7 +54,9 @@ Run `build/desktop/desktop/desktop-check --library /path/to/JP24-update.img` fro
 
 Run `build/desktop/desktop/desktop-check --rfb` to check pointer order and release against an idle VNC server, including a partial update and a dropped connection.
 
-Run `build/desktop/desktop/desktop-check --layouts` to render each panel and variant and check the screen-only fallback. It saves Prime 4 G2, MPC Live III and RANE SYSTEM ONE previews at two window sizes under `build/`, including the turned platter.
+Run `build/desktop/desktop/desktop-check --layouts` to check the panels, paddle lock, wheel input, centre detents, pad colours and screen-only fallback. It saves Prime 4 G2, MPC Live III and RANE SYSTEM ONE previews at two window sizes under `build/`, including the turned platter.
+
+With a disposable JP24 or ACVG guest ready, run `build/desktop/desktop/desktop-check --feedback NAME` to check all 64 pad lights and send a blank line to the serial console.
 
 Start disposable ACVG, NH08S and JP24 guests with MIDI enabled. Run `build/desktop/desktop/desktop-check --ownership ACVG_NAME NH08S_NAME JP24_NAME` from the checkout. It checks LCD input, competing CLI taps and switching guests while a test QMP connection stalls.
 

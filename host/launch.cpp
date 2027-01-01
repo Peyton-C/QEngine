@@ -29,7 +29,7 @@ QString find(QStringList candidates) {
     }
     return {};
 }
-QString probe(QString bin, QStringList args, bool required = false) {
+QString probe(QString bin, QStringList args, bool required = false, QByteArray input = {}) {
     QProcess p;
     p.setProcessChannelMode(QProcess::MergedChannels);
     p.setProcessEnvironment([] {
@@ -38,6 +38,8 @@ QString probe(QString bin, QStringList args, bool required = false) {
         return e;
     }());
     p.start(bin, args);
+    if (!input.isEmpty())
+        p.write(input);
     bool finished = p.waitForFinished(10000);
     if (!finished) {
         p.kill();
@@ -92,6 +94,38 @@ void instance(Env &env, QString path) {
         if (QFileInfo(file).size() <= 0)
             throw Error{"required image missing or empty: " + file};
     }
+}
+
+// QEMU can list an accelerator or display it cannot initialise. Start a
+// paused, diskless board to check host access and the requested CPU mode.
+bool canStart(const QString &bin, QStringList args) {
+    try {
+        probe(bin, QStringList{"-machine", "virt", "-nodefaults", "-S", "-monitor", "stdio"} + args,
+              true, "quit\n");
+        return true;
+    } catch (const Error &) {
+        return false;
+    }
+}
+QString hostCpu(const QString &bin, bool armhf) {
+    return armhf && QFileInfo(bin).fileName().contains("aarch64") ? "host,aarch64=off" : "host";
+}
+QString nativeAccelerator(const QString &bin, bool armhf) {
+    const auto os = QSysInfo::kernelType(), host = QSysInfo::currentCpuArchitecture();
+    QString accel;
+    if (os == "darwin" && host == "arm64" && !armhf)
+        accel = "hvf";
+    if (os == "linux" && (host == "arm64" || (host == "arm" && armhf)))
+        accel = "kvm";
+    if (!accel.isEmpty() &&
+        canStart(bin, {"-display", "none", "-accel", accel, "-cpu", hostCpu(bin, armhf)}))
+        return accel;
+    return {};
+}
+QString eglDisplay(const Env &env) {
+    auto node =
+        value(env, "RENDERNODE", QSysInfo::kernelType() == "darwin" ? "" : "/dev/dri/renderD128");
+    return "egl-headless" + (node.isEmpty() ? QString() : ",rendernode=" + escaped(node));
 }
 
 struct Machine {
@@ -157,22 +191,14 @@ Machine machine(const Env &env, QString build, QString image, bool armhf, QStrin
     if (m.bin.isEmpty())
         throw Error{"no QEMU binary for " + arch + " (set QEMU_BIN)"};
     if (m.accel.isEmpty()) {
-        m.accel = "tcg";
-        if (os == "darwin" && host == "arm64" && !armhf)
-            m.accel = "hvf";
-        if (os == "linux" && (host == "arm64" || (host == "arm" && armhf))) {
-            QFileInfo kvm("/dev/kvm");
-            if (kvm.isReadable() && kvm.isWritable() &&
-                probe(m.bin, {"-accel", "help"}).split('\n').contains("kvm"))
-                m.accel = "kvm";
-            else
-                messages << "WARNING: KVM unavailable, using TCG";
-        }
+        m.accel = nativeAccelerator(m.bin, armhf);
+        if (m.accel.isEmpty())
+            m.accel = "tcg";
     }
     const QString accel = m.accel.section(',', 0, 0);
     QString cpu = armhf ? "cortex-a15" : "max";
     if (accel == "kvm" || accel == "hvf")
-        cpu = armhf && QFileInfo(m.bin).fileName().contains("aarch64") ? "host,aarch64=off" : "host";
+        cpu = hostCpu(m.bin, armhf);
     m.cpu = value(env, "CPU", cpu);
     m.mem = value(env, "MEM", armhf ? "2048" : m.rootstock ? "3072" : "4096");
     if (armhf && m.mem.toLongLong() > 3072)
@@ -238,6 +264,32 @@ void audio(QStringList &args, const Env &env, const Machine &m, bool armhf, bool
 }
 } // namespace
 
+QStringList availableAccelerators(const QString &root, bool armhf) {
+    auto env = Env::systemEnvironment();
+    const auto build = value(env, "BUILD_DIR", root + "/build");
+    QStringList options, messages;
+    // Rootstock may have its own QEMU. Its monitor check is authoritative.
+    if (!armhf) {
+        try {
+            machine(env, build, {}, false, "rootstock", messages);
+            options << "rootstock";
+        } catch (const Error &) {
+        }
+    }
+    try {
+        auto bin = machine(env, build, {}, armhf, "tcg", messages).bin;
+        auto native = nativeAccelerator(bin, armhf);
+        if (!native.isEmpty())
+            options << native;
+        if (canStart(bin, {"-display", "none", "-accel", "tcg", "-cpu",
+                           armhf ? "cortex-a15" : "max,aarch64=on"}))
+            options << "tcg";
+    } catch (const Error &) {
+        // The desktop can still preview layouts without QEMU installed.
+    }
+    return options;
+}
+
 QemuCommand::QemuCommand(const QString &root, const Launch &opt, QString gl, const RunEndpoints &run) {
     auto env = Env::systemEnvironment();
     const bool managed = !run.id.isEmpty();
@@ -266,8 +318,13 @@ QemuCommand::QemuCommand(const QString &root, const Launch &opt, QString gl, con
     QString image = value(env, "ROOTFS_IMG", build + "/rootfs_out.img");
     const auto m = machine(env, build, image, armhf, opt.accelerator, messages);
     program = m.bin;
-    const auto display = displayMode(opt.display.isEmpty() ? env.value("DISPLAY_MODE") : opt.display,
-                                     gl.isEmpty() ? env.value("VIRGL") : gl, program, messages);
+    auto display = displayMode(opt.display.isEmpty() ? env.value("DISPLAY_MODE") : opt.display,
+                               gl.isEmpty() ? env.value("VIRGL") : gl, program, messages);
+    if (managed && display == "egl-vnc" &&
+        !canStart(program, {"-display", eglDisplay(env), "-device", "virtio-gpu-gl-pci"})) {
+        messages << "WARNING: cannot initialise EGL, falling back to vnc";
+        display = "vnc";
+    }
     const bool accelerated = display == "sdl-gl" || display == "egl-vnc";
     const bool vx5 = device == "headrush" && !armhf;
     const auto screen = value(env, "SCREEN",
@@ -346,12 +403,8 @@ QemuCommand::QemuCommand(const QString &root, const Launch &opt, QString gl, con
             net += ",hostfwd=tcp:127.0.0.1:" + port("legacy", "ENGINE_VNC_PORT") + "-:5900";
         args << "-netdev" << net << "-device" << "virtio-net-pci,netdev=net0";
     }
-    if (display == "egl-vnc") {
-        auto node =
-            value(env, "RENDERNODE", QSysInfo::kernelType() == "darwin" ? "" : "/dev/dri/renderD128");
-        args << "-display"
-             << ("egl-headless" + (node.isEmpty() ? QString() : ",rendernode=" + escaped(node)));
-    }
+    if (display == "egl-vnc")
+        args << "-display" << eglDisplay(env);
     if (display == "vnc" || display == "egl-vnc") {
         int index = managed ? run.ports.value("vnc") - 5900
                             : number(value(env, "VNC_DISPLAY", "1"), 0, 59635, "VNC_DISPLAY");

@@ -36,9 +36,11 @@ ApplicationWindow {
         property alias sidebar: win.sidebar
         property alias screenOnly: win.screenOnly
         property alias inspector: win.inspect
-        property string accelerator: ""
+        property string acceleratorArm64: value("accelerator", "")
+        property string acceleratorArmv7: value("accelerator", "")
+        property bool autoControl: true
         property bool audio: true
-        property bool gl: false
+        property bool gl: true
         property real sensitivity: 1
         property bool haptics: true
     }
@@ -60,7 +62,16 @@ ApplicationWindow {
     Binding {
         target: device
         property: "accelerator"
-        value: prefs.accelerator
+        value: {
+            const arch = win.row.architecture;
+            const choice = arch === "armhf" ? prefs.acceleratorArmv7 : prefs.acceleratorArm64;
+            return device.accelerators[arch]?.includes(choice) ? choice : "";
+        }
+    }
+    Binding {
+        target: device
+        property: "autoControl"
+        value: prefs.autoControl
     }
     Manager {
         id: manager
@@ -211,6 +222,7 @@ ApplicationWindow {
                 }
             }
             Tool {
+                objectName: "openConsole"
                 text: "Console"
                 enabled: win.running
                 onClicked: consoleView.open()
@@ -378,22 +390,73 @@ ApplicationWindow {
         width: win.width * .8
         height: win.height * .7
         standardButtons: Dialog.Close
-        ScrollView {
+        modal: true
+        onOpened: input.forceActiveFocus()
+        onClosed: {
+            device.closeConsole();
+            input.clear();
+            consoleError.text = "";
+        }
+        Connections {
+            target: device
+            function onInstanceChanged() {
+                consoleView.close();
+            }
+        }
+        ColumnLayout {
             anchors.fill: parent
-            TextArea {
-                id: output
-                font.family: "monospace"
-                readOnly: true
+            ScrollView {
+                Layout.fillWidth: true
+                Layout.fillHeight: true
+                TextArea {
+                    id: output
+                    font.family: "monospace"
+                    textFormat: TextEdit.PlainText
+                    readOnly: true
+                }
+            }
+            Label {
+                id: consoleError
+                visible: !!text
+                color: "#ffce99"
+            }
+            RowLayout {
+                TextField {
+                    id: input
+                    objectName: "consoleInput"
+                    Layout.fillWidth: true
+                    font.family: "monospace"
+                    enabled: device.writing
+                    placeholderText: enabled ? "Send a line to the guest" : "Take control to type"
+                    onAccepted: {
+                        consoleError.text = device.sendConsoleLine(text);
+                        if (!consoleError.text)
+                            clear();
+                        forceActiveFocus();
+                    }
+                }
+                Button {
+                    text: device.writing ? "Send" : "Take control"
+                    onClicked: {
+                        if (device.writing)
+                            input.accepted();
+                        else
+                            device.control(true);
+                    }
+                }
             }
         }
         Timer {
-            interval: 1000
+            interval: 250
             triggeredOnStart: true
             running: consoleView.visible
             repeat: true
             onTriggered: {
-                output.text = device.console();
-                output.cursorPosition = output.length;
+                const log = device.console();
+                if (log !== output.text) {
+                    output.text = log;
+                    output.cursorPosition = output.length;
+                }
             }
         }
     }

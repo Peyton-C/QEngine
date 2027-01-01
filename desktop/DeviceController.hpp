@@ -17,6 +17,8 @@ class DeviceController : public QObject {
     Q_PROPERTY(QString buildName MEMBER buildName NOTIFY changed)
     Q_PROPERTY(QString buildLog MEMBER buildLog NOTIFY logChanged)
     Q_PROPERTY(bool cancelling MEMBER cancelling NOTIFY changed)
+    Q_PROPERTY(QVariantMap accelerators MEMBER accelerators NOTIFY acceleratorsChanged)
+    Q_PROPERTY(bool autoControl MEMBER autoControl NOTIFY preferencesChanged)
     Q_PROPERTY(QString accelerator MEMBER accelerator NOTIFY preferencesChanged)
     Q_PROPERTY(bool writing READ writing NOTIFY changed)
     Q_PROPERTY(bool connected MEMBER connected NOTIFY screenStateChanged)
@@ -46,24 +48,27 @@ class DeviceController : public QObject {
     Q_INVOKABLE void select(QString name);
     Q_INVOKABLE void power(bool restart);
     Q_INVOKABLE void control(bool take);
-    Q_INVOKABLE void release();
+    Q_INVOKABLE void release(bool includeLocks = false);
     Q_INVOKABLE void note(QString id, bool down);
     Q_INVOKABLE void touchEncoder(QString id, bool down);
     Q_INVOKABLE void move(QString id, double value);
     Q_INVOKABLE void pulse();
     Q_INVOKABLE void media(QUrl file);
     Q_INVOKABLE QString console() const;
+    Q_INVOKABLE QString sendConsoleLine(QString line);
+    Q_INVOKABLE void closeConsole();
     bool pointer(bool down);
     void contact(int slot, double u, double v, bool down);
   signals:
     void changed();
     void panelChanged();
     void preferencesChanged();
+    void acceleratorsChanged();
     void logChanged();
     void instanceChanged();
     void screenFrameDirty();
     void screenStateChanged();
-    void releaseInputsRequested();
+    void releaseInputsRequested(bool includeLocks);
     void level(int channel, int address, int value);
     void lamp(int channel, int address, QString color, bool lit);
     void statsChanged();
@@ -97,14 +102,17 @@ class DeviceController : public QObject {
     QVariantList instances;
     QVariantMap panel;
     QString selected, message;
-    bool hostAudio = true, useGl = false;
+    QVariantMap accelerators;
+    bool hostAudio = true, useGl = true, autoControl = true;
     bool busy = false, connected = false, haptics = true;
     QJsonObject current;
     quint64 generation = 0;
     RfbClient viewer;
     std::unique_ptr<QEngine::Writer> writer;
     QTcpSocket midi;
-    QLocalSocket touch;
+    QLocalSocket touch, serial;
+    QFile serialLock;
+    QByteArray serialTail;
     QByteArray pending;
     QSet<QString> held;
     QStringList log;

@@ -1,11 +1,32 @@
 #include "DeviceController.hpp"
+#include "launch.h"
 #include <QColor>
 #include <QtConcurrent>
+#include <sys/file.h>
 using namespace QEngine;
 #ifdef Q_OS_MACOS
 void detentHaptic();
 #endif
 DeviceController::DeviceController(QString root) : host{root}, catalog(root + "/layouts") {
+    auto probe = new QFutureWatcher<QVariantMap>(this);
+    connect(probe, &QFutureWatcher<QVariantMap>::finished, this, [this, probe] {
+        accelerators = probe->result();
+        emit acceleratorsChanged();
+        probe->deleteLater();
+    });
+    probe->setFuture(QtConcurrent::run([root] {
+        return QVariantMap{{"armhf", availableAccelerators(root, true)},
+                           {"arm64", availableAccelerators(root, false)}};
+    }));
+    connect(&serial, &QLocalSocket::readyRead, this, [this] {
+        // Engine OS queries the cursor position to size the login terminal.
+        // A query can span reads. The log already contains the output.
+        serialTail += serial.readAll();
+        if (serialTail.contains("\x1b[6n"))
+            serial.write("\x1b[24;80R");
+        serialTail = serialTail.right(3);
+    });
+    connect(&serial, &QLocalSocket::disconnected, this, [this] { serialLock.close(); });
     products = host.products().toVariantList();
     layouts = catalog.panels.keys();
     loadPanel({});
@@ -146,6 +167,8 @@ void DeviceController::bind(QJsonObject run) {
                         return;
                     if (!connected) {
                         connected = true;
+                        if (autoControl)
+                            control(true);
                         emit screenStateChanged();
                         emit changed();
                     }
@@ -184,9 +207,9 @@ void DeviceController::power(bool restart) {
             if (!old.contains("id") || restart) {
                 Launch opts;
                 opts.instance = name;
-                opts.accelerator = old["accelerator"].toString(accel);
-                opts.display = old["display"].toString(gl ? "egl-vnc" : "vnc");
-                opts.hostAudio = old["hostAudio"].toBool(sound);
+                opts.accelerator = accel;
+                opts.display = gl ? "egl-vnc" : "vnc";
+                opts.hostAudio = sound;
                 opts.record = old["record"].toBool();
                 opts.snapshot = old["snapshot"].toBool(true);
                 host.start(opts);
@@ -204,7 +227,8 @@ void DeviceController::fail(QString error) {
 }
 void DeviceController::control(bool take) {
     if (!take) {
-        release();
+        closeConsole();
+        release(true);
         auto lock = std::move(writer);
         if (lock)
             viewer.flushPointer();
@@ -229,15 +253,22 @@ void DeviceController::control(bool take) {
             if (usesPanel())
                 midi.connectToHost(QHostAddress::LocalHost, current["midi"].toInt());
         } catch (const Error &e) {
-            message = e.message;
+            message = e.message == "input_busy"
+                          ? "Viewing only. Another client has control of this guest."
+                          : e.message;
         }
     }
     emit changed();
 }
-void DeviceController::release() {
-    emit releaseInputsRequested();
+void DeviceController::release(bool includeLocks) {
+    emit releaseInputsRequested(includeLocks);
     const auto notes = held;
     for (const auto &id : notes) {
+        // A latched FX paddle survives focus changes. Release the note
+        // before giving up the writer or attaching to another guest.
+        auto element = layout.findElement(id.toStdString());
+        if (!includeLocks && element && element->p["lock"].toBool())
+            continue;
         if (id.startsWith("touch:"))
             touchEncoder(id.mid(6), false);
         else
@@ -391,7 +422,11 @@ void DeviceController::receive() {
                    b.mid(6, 3) == QByteArray::fromHex("030005")) {
             ch = b[9];
             note = b[10];
-            auto level = [](quint8 v) { return pow(v / 127., 1. / 3.5); };
+            // JP24 encodes hue with gamma 3.5. Use display gamma for
+            // brightness so an unused pad (6,6,6) stays dim.
+            const double drive = std::max({b[11], b[12], b[13]}) / 127.;
+            const double dim = pow(drive, 1. / 2.2 - 1. / 3.5);
+            auto level = [dim](quint8 v) { return pow(v / 127., 1. / 3.5) * dim; };
             auto c = QColor::fromRgbF(level(b[11]), level(b[12]), level(b[13]));
             color = c.name();
             lit = c.value() > 0;
@@ -438,12 +473,46 @@ void DeviceController::pulse() {
         detentHaptic();
 #endif
 }
+void DeviceController::closeConsole() {
+    serial.abort();
+    serialLock.close();
+    serialTail.clear();
+}
+
+QString DeviceController::sendConsoleLine(QString line) {
+    if (!writing())
+        return "Take control to type in the console";
+    if (!serialLock.isOpen()) {
+        // Share serial.py's flock. QEMU queues a second client and could
+        // otherwise deliver stale input after the first client disconnects.
+        auto path = current["runtime"].toString() + "/serial";
+        serialLock.setFileName(path + ".lock");
+        if (!serialLock.open(QFile::Append) || flock(serialLock.handle(), LOCK_EX | LOCK_NB)) {
+            serialLock.close();
+            return "Serial console busy or unavailable";
+        }
+        serial.connectToServer(path);
+        if (!serial.waitForConnected(500)) {
+            closeConsole();
+            return "Cannot connect to serial console";
+        }
+    }
+    auto data = line.toUtf8() + '\r';
+    if (serial.bytesToWrite() > 65536 || serial.write(data) != data.size()) {
+        closeConsole();
+        return "Cannot send console input";
+    }
+    serial.flush();
+    return {};
+}
+
 QString DeviceController::console() const {
     QFile f(current["runtime"].toString() + "/console.log");
     if (!f.open(QIODevice::ReadOnly))
         return {};
     f.seek(qMax<qint64>(0, f.size() - 16384));
-    return QString::fromUtf8(f.readAll());
+    static const QRegularExpression escape(R"(\x1b(?:\[[0-?]*[ -/]*[@-~]|.))");
+    return QString::fromUtf8(f.readAll()).remove(escape).remove('\r');
 }
 
 void DeviceController::media(QUrl file) {

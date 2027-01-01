@@ -256,6 +256,16 @@ Item {
             }
         }
     }
+    component Accelerator: ComboBox {
+        required property string arch
+        required property string preference
+        Layout.fillWidth: true
+        objectName: preference
+        readonly property var values: ["", ...(device.accelerators[arch] || [])]
+        model: values.map(v => !v ? "Automatic" : v === "rootstock" ? "Rootstock" : v.toUpperCase())
+        currentIndex: Math.max(0, values.indexOf(manager.preferences[preference]))
+        onActivated: i => manager.preferences[preference] = values[i]
+    }
     Sheet {
         id: settingsDialog
         title: "Settings"
@@ -264,17 +274,20 @@ Item {
             width: parent.width
             columns: 2
             columnSpacing: 20
-            rowSpacing: 12
+            rowSpacing: manager.height < 560 ? 4 : 12
             Label {
-                text: "Emulation"
+                text: "armv7 emulation"
             }
-            ComboBox {
-                Layout.fillWidth: true
-                objectName: "accelerator"
-                model: ["Automatic", "Rootstock", "KVM", "HVF", "TCG"]
-                readonly property var values: ["", "rootstock", "kvm", "hvf", "tcg"]
-                currentIndex: values.indexOf(manager.preferences.accelerator)
-                onActivated: i => manager.preferences.accelerator = values[i]
+            Accelerator {
+                arch: "armhf"
+                preference: "acceleratorArmv7"
+            }
+            Label {
+                text: "arm64 emulation"
+            }
+            Accelerator {
+                arch: "arm64"
+                preference: "acceleratorArm64"
             }
             Label {
                 text: "Audio"
@@ -288,9 +301,17 @@ Item {
                 text: "Graphics"
             }
             CheckBox {
-                text: "GL over VNC"
+                text: "OpenGL acceleration"
                 checked: manager.preferences.gl
                 onToggled: manager.preferences.gl = checked
+            }
+            Label {
+                text: "Input"
+            }
+            CheckBox {
+                text: "Take control when connecting"
+                checked: manager.preferences.autoControl
+                onToggled: manager.preferences.autoControl = checked
             }
             Label {
                 text: "Controls"
@@ -319,7 +340,9 @@ Item {
             Label {
                 Layout.columnSpan: 2
                 color: "#acb5c4"
-                text: "Emulation, audio and graphics apply on the next start."
+                Layout.fillWidth: true
+                wrapMode: Text.WordWrap
+                text: "Emulation, audio and graphics changes apply when you start or restart a guest VM."
             }
         }
     }

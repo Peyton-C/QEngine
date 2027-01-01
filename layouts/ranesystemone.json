@@ -24,7 +24,7 @@
       {"id": "slip", "kind": "button", "at": [175.6, 22.8], "size": [11.9, 10.8], "label": "SLIP", "sub": "MOTOR", "cap": "#3552c9", "lamp": "#6f8bff", "lit": true, "midi": {"note": 32}},
       {"id": "censor", "kind": "button", "at": [200.0, 22.8], "size": [11.9, 10.8], "label": "CENSOR /\nSILENT CUE", "sub": "REVERSE", "cap": "#cf3434", "lamp": "#ff5a50", "lit": true, "midi": {"note": 11}},
       {"id": "stop_time", "kind": "knob", "at": [24.9, 58.0], "size": 14.1, "sub": "STOP TIME", "value": 0.5, "midi": {"cc": 10}},
-      {"id": "platter", "kind": "jog", "at": [130.6, 156.7], "size": 223.3, "style": "vinyl", "brand": "RANE"},
+      {"id": "platter", "kind": "jog", "at": [130.6, 156.7], "size": 223.3, "style": "vinyl"},
       {"kind": "text", "text": "KEYLOCK", "at": [256.9, 124.1], "size": 1.5},
       {"id": "keylock", "kind": "button", "at": [256.9, 130.1], "size": [11.9, 8.7], "sub": "KEY SYNC", "cap": "#3552c9", "lamp": "#6f8bff", "lit": true, "midi": {"note": 31}},
       {"kind": "text", "text": "+", "at": [269.4, 154.0], "size": 2.2},

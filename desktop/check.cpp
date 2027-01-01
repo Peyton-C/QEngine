@@ -174,11 +174,13 @@ int main(int argc, char **argv) {
         if (!prefs)
             qFatal("Missing preferences");
         if (verify) {
-            if (!device.property("useGl").toBool() || device.property("hostAudio").toBool() ||
-                device.property("haptics").toBool() ||
+            if (device.property("useGl").toBool() || device.property("autoControl").toBool() ||
+                device.property("hostAudio").toBool() || device.property("haptics").toBool() ||
                 prefs->property("sensitivity").toDouble() != 1.7 ||
                 !window->property("inspect").toBool() || window->property("sidebar").toBool() ||
-                !window->property("screenOnly").toBool() || device.property("accelerator") != "tcg")
+                !window->property("screenOnly").toBool() ||
+                prefs->property("acceleratorArm64") != "tcg" ||
+                !prefs->property("acceleratorArmv7").toString().isEmpty())
                 qFatal("Preferences not restored");
             qInfo() << "Preferences restored";
         } else {
@@ -186,13 +188,35 @@ int main(int argc, char **argv) {
             QTest::mouseClick(window, Qt::LeftButton, {},
                               button->mapToScene(button->boundingRect().center()).toPoint());
             QTest::qWait(200);
-            if (!item("accelerator")->isVisible())
+            if (!device.property("autoControl").toBool() || !device.property("useGl").toBool())
+                qFatal("Input and graphics should default to enabled");
+            if (!item("acceleratorArm64")->isVisible() || !item("acceleratorArmv7")->isVisible())
                 qFatal("Settings did not open");
             window->grabWindow().save("build/settings.png");
-            prefs->setProperty("accelerator", "tcg");
+            if (!QTest::qWaitFor([&] { return !device.property("accelerators").toMap().isEmpty(); }))
+                qFatal("Accelerator probe did not complete");
+            auto options = device.property("accelerators").toMap();
+            for (QString arch : {"armhf", "arm64"}) {
+                auto values = options[arch].toStringList();
+                auto combo = item(arch == "armhf" ? "acceleratorArmv7" : "acceleratorArm64");
+                if (combo->property("count").toInt() != values.size() + 1)
+                    qFatal("Accelerator choices do not match the host");
+                if ((arch == "armhf" && (values.contains("hvf") || values.contains("rootstock"))) ||
+                    (QSysInfo::currentCpuArchitecture() == "x86_64" &&
+                     (values.contains("hvf") || values.contains("kvm"))))
+                    qFatal("Invalid accelerator list");
+            }
+            qInfo() << options;
+            prefs->setProperty("acceleratorArm64", "tcg");
+            if (window->property("row").value<QJSValue>().property("architecture").toString() ==
+                    "arm64" &&
+                options["arm64"].toStringList().contains("tcg") &&
+                device.property("accelerator") != "tcg")
+                qFatal("Selected arm64 backend did not reach the launcher");
+            prefs->setProperty("autoControl", false);
             prefs->setProperty("audio", false);
             prefs->setProperty("haptics", false);
-            prefs->setProperty("gl", true);
+            prefs->setProperty("gl", false);
             prefs->setProperty("sensitivity", 1.7);
             window->setProperty("sidebar", false);
             window->setProperty("inspect", true);
@@ -220,6 +244,54 @@ int main(int argc, char **argv) {
             if (data["name"] != name || data["lcd"].toList().size() != 4 ||
                 data["controls"].toList().isEmpty() || data["bezel"].toMap()["bands"].toList().isEmpty())
                 qFatal("Missing layout %s", qPrintable(name));
+            if (name == "Prime 4 G2") {
+                auto paddle = item("fx1.paddle");
+                auto at = [&](double y) {
+                    return paddle->mapToScene({paddle->width() / 2, paddle->height() * y}).toPoint();
+                };
+                QTest::mouseClick(window, Qt::LeftButton, {}, at(.1));
+                device.release();
+                if (paddle->property("value").toDouble() != 1)
+                    qFatal("Paddle did not latch");
+                QTest::mouseClick(window, Qt::LeftButton, {}, at(.5));
+                if (paddle->property("value").toDouble() != .5)
+                    qFatal("Paddle did not unlock");
+                QTest::mousePress(window, Qt::LeftButton, {}, at(.9));
+                if (paddle->property("value").toDouble() != 0)
+                    qFatal("Momentary paddle missed");
+                QTest::mouseRelease(window, Qt::LeftButton, {}, at(.9));
+                if (paddle->property("value").toDouble() != .5)
+                    qFatal("Momentary paddle stuck");
+                auto wheel = [&](QString id, int delta) {
+                    auto control = item(id);
+                    auto pt = control->mapToScene(control->boundingRect().center());
+                    QWheelEvent event(pt, window->mapToGlobal(pt.toPoint()), {}, {0, delta},
+                                      Qt::NoButton, Qt::NoModifier, Qt::NoScrollPhase, false);
+                    QCoreApplication::sendEvent(window, &event);
+                    return control->property("value").toDouble();
+                };
+                for (QString id : {"deck1.pitch", "crossfader", "ch1.volume"})
+                    if (!item(id)->property("mappedMovement").toBool() || wheel(id, 120) <= .5 ||
+                        wheel(id, -120) != .5)
+                        qFatal("Wheel failed on %s", qPrintable(id));
+                if (wheel("ch1.eq.mid", 120) != .5 || wheel("ch1.eq.mid", 120) <= .5 ||
+                    wheel("ch1.eq.mid", -120) != .5)
+                    qFatal("EQ centre detent failed");
+            }
+            if (name == "Prime 4 G2" || name == "MPC Live III") {
+                const bool prime = name == "Prime 4 G2";
+                auto pad = item(prime ? "deck2.pad1" : "pad1");
+                QStringList colors{"#ff0000", "#00ff00", "#0000ff", "#ffff00"};
+                for (int i = 0; i < 4; ++i)
+                    device.lamp(prime ? 9 : 16, i, colors[i], true);
+                auto parts = pad->property("quarters").value<QJSValue>().toVariant().toStringList();
+                if (parts != colors)
+                    qFatal("Missing quadrant colours on %s", qPrintable(name));
+                auto point = pad->mapToScene({pad->width() * .75, pad->height() * .75}).toPoint();
+                QTest::mouseClick(window, Qt::LeftButton, {}, point);
+                if (pad->property("hitQuarter").toInt() != 3)
+                    qFatal("Wrong pad quadrant");
+            }
             if (name == "MPC XL" || name == "RANE SYSTEM ONE") {
                 bool mapped = name == "RANE SYSTEM ONE";
                 QString id = mapped ? "ch1.scroll" : "track_encoder";
@@ -402,11 +474,43 @@ int main(int argc, char **argv) {
             qFatal("No display: %s", qPrintable(device.property("message").toString()));
         if (!device.runInfo().value("snapshot").toBool())
             qFatal("Tests require disposable guests");
-        device.control(true);
         if (!QTest::qWaitFor([&] { return device.writing(); }, 3000))
             qFatal("Cannot take control");
         QTest::qWait(600);
     };
+    if (argc == 3 && QByteArray(argv[1]) == "--feedback") {
+        attach(argv[2]);
+        const auto product = device.runInfo()["product"].toString();
+        if (product != "ACVG" && product != "JP24")
+            qFatal("Use a JP24 or ACVG guest");
+        // Each pad gets four distinct SysEx messages on reconnect. An
+        // unlit quadrant must still have received an explicit off message.
+        for (int i = 0; i < 16; ++i) {
+            auto id = product == "ACVG" ? QString("pad%1").arg(i + 1)
+                                        : QString("deck%1.pad%2").arg(i / 8 + 1).arg(i % 8 + 1);
+            auto parts = item(id)->property("quarters").value<QJSValue>();
+            for (int j = 0; j < 4; ++j)
+                if (parts.property(j).isUndefined())
+                    qFatal("Missing %s quadrant %d", qPrintable(id), j);
+        }
+        qInfo() << product << "received all 64 pad quadrants";
+        auto button = item("openConsole");
+        QTest::mouseClick(window, Qt::LeftButton, {},
+                          button->mapToScene(button->boundingRect().center()).toPoint());
+        QTest::qWait(200);
+        auto input = item("consoleInput");
+        const auto before = device.console();
+        if (!input->hasActiveFocus())
+            qFatal("Console input did not get focus");
+        QTest::keyClick(window, Qt::Key_Return);
+        if (!QTest::qWaitFor([&] { return device.console() != before; }, 3000))
+            qFatal("No serial response");
+        QTest::keyClick(window, Qt::Key_Escape);
+        device.control(false);
+        if (device.sendConsoleLine("").isEmpty())
+            qFatal("Console allowed input after release");
+        return 0;
+    }
     if (argc == 3 && QByteArray(argv[1]) == "--selection") {
         auto probe = std::make_shared<Selection>();
         auto now = [] {

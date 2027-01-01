@@ -745,19 +745,32 @@ static void set_host_up(int up) {
     host_running = 0;
     LOG("host %s", up ? "connected" : "disconnected");
     if (!up) return;
-    for (int ch = 0; ch < 16; ch++)
+    /* A write per lamp fills the virtio queue before all 64 MPC Live III
+     * quadrants reach QEMU. Replay one channel at a time, then the pads. */
+    unsigned char batch[128 * PAD_COLOUR_LEN];
+    for (int ch = 0; ch < 16; ch++) {
+        size_t n = 0;
         for (int i = 0; i < 128; i++) {
             if (cc_seen[ch][i]) {
-                unsigned char m[3] = {(unsigned char)(0xB0 | ch), (unsigned char)i, last_cc[ch][i]};
-                to_host(m, 3);
+                batch[n++] = 0xB0 | ch;
+                batch[n++] = i;
+                batch[n++] = last_cc[ch][i];
             }
             if (note_seen[ch][i]) {
-                unsigned char m[3] = {(unsigned char)(0x90 | ch), (unsigned char)i, last_note[ch][i]};
-                to_host(m, 3);
+                batch[n++] = 0x90 | ch;
+                batch[n++] = i;
+                batch[n++] = last_note[ch][i];
             }
         }
-    for (int i = 0; i < 128; i++)
-        if (pad_seen[i]) to_host(last_pad[i], PAD_COLOUR_LEN);
+        to_host(batch, n);
+    }
+    size_t n = 0;
+    for (int i = 0; i < 128; i++) {
+        if (!pad_seen[i]) continue;
+        memcpy(batch + n, last_pad[i], PAD_COLOUR_LEN);
+        n += PAD_COLOUR_LEN;
+    }
+    to_host(batch, n);
 }
 
 /* virtio_console reports POLLHUP for as long as nothing holds the host end, and

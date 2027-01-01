@@ -8,13 +8,17 @@ Item {
     required property real sensitivity
     readonly property var e: modelData
     readonly property var m: e.midi || ({})
-    readonly property bool mappedMovement: typeof m.cc === "number" || (!encoder && Array.isArray(m.cc) && m.cc.length === 2)
+    readonly property bool mappedMovement: typeof m.cc === "number" || (!encoder && m.cc?.length === 2)
     readonly property bool vinyl: jog && e.style === "vinyl"
     readonly property bool preview: !!device.preview || !device.run.id
     readonly property bool paddle: e.kind === "switch"
     readonly property bool rubber: e.kind === "pad"
     readonly property color cap: e.cap || e.lever || "#26282e"
     property var quarters: []
+    property int hitQuarter: -1
+    readonly property bool centered: e.detent ?? (e.kind === "knob" && !!e.bipolar)
+    property real wheelValue: 0
+    property real wheelTime: 0
     readonly property bool jog: e.kind === "jog"
     readonly property bool encoder: e.kind === "encoder"
     readonly property bool knob: e.kind === "knob" || encoder
@@ -44,6 +48,7 @@ Item {
     y: meter ? e.rect[1] * s : e.at[1] * s - height / 2
     function stop() {
         held = false;
+        wheelTime = 0;
         velocity = 0;
         coast.stop();
         steps = 0;
@@ -56,8 +61,10 @@ Item {
             control.value = initialValue;
             control.light = e.lamp || e.halo || e.ring || e.color || "#81b5ff";
         }
-        function onReleaseInputsRequested() {
+        function onReleaseInputsRequested(includeLocks) {
             pointer.cancelContacts();
+            if (e.lever && includeLocks)
+                control.position(control.initialValue);
             control.stop();
         }
         function onChanged() {
@@ -77,11 +84,14 @@ Item {
             if (m.lamp_type === "note" && color || m.lamp_type === "rgb" && !color)
                 return;
             const n = m.pad ?? m.lamp ?? m.note;
-            if (Array.isArray(n)) {
+            // Layout lists can be Qt sequences rather than JavaScript arrays.
+            if (n?.length) {
+                if (!color)
+                    return;
                 const i = n.indexOf(address);
                 if (i >= 0) {
                     let parts = control.quarters.slice();
-                    parts[i] = on ? color || light : "#191a1d";
+                    parts[i] = on ? color : control.cap;
                     control.quarters = parts;
                 }
                 return;
@@ -108,13 +118,19 @@ Item {
             }
         }
     }
+    function switchPosition(p) {
+        const intervals = (e.positions || m.values?.length || 2) - 1;
+        const v = width > height ? p.x / width : 1 - p.y / height;
+        return Math.round(Math.max(0, Math.min(1, v)) * intervals) / intervals;
+    }
     function position(raw) {
         let v = Math.max(0, Math.min(1, raw));
-        if ((e.detent || e.bipolar) && Math.abs(v - .5) < .015)
+        if (centered && Math.abs(v - .5) <= (fader ? .015 : .035))
             v = .5;
         if (v === value)
             return;
-        if (v === 0 || v === 1 || v === .5)
+        const crossed = (value < .5 && v >= .5) || (value > .5 && v <= .5);
+        if (v === 0 || v === 1 || (centered && crossed))
             device.pulse();
         value = v;
         device.move(e.id, v);
@@ -144,12 +160,13 @@ Item {
             control.lastAngle = Math.atan2(p.y - height / 2, p.x - width / 2);
             if (encoder && m.touch !== undefined)
                 device.touchEncoder(e.id, true);
+            if (e.quadrants)
+                control.hitQuarter = (p.x >= width / 2 ? 1 : 0) + (p.y >= height / 2 ? 2 : 0);
             if (!encoder && !paddle && m.note !== undefined)
                 device.note(e.id, true);
             if (paddle) {
-                const steps = (e.positions || m.values?.length || 2) - 1;
-                const v = width > height ? p.x / width : 1 - p.y / height;
-                control.position(Math.round(v * steps) / steps);
+                const next = control.switchPosition(p);
+                control.position(e.lock && next === 1 && control.value === 1 ? control.initialValue : next);
             }
             if (fader)
                 control.position(horizontal ? p.x / width : 1 - p.y / height);
@@ -160,7 +177,7 @@ Item {
             control.held = false;
             if (!canceled && encoder && !control.moved)
                 device.note(e.id, true);
-            if (paddle && e.lever)
+            if (paddle && e.lever && (canceled || !e.lock || control.value !== 1))
                 control.position(control.initialValue);
             else if (!paddle && m.note !== undefined)
                 device.note(e.id, false);
@@ -182,7 +199,9 @@ Item {
                 control.lastTime = now;
                 control.lastAngle = a;
                 control.rotate(turn);
-            } else if (fader)
+            } else if (paddle && e.lever)
+                control.position(control.switchPosition(p));
+            else if (fader)
                 control.position(horizontal ? p.x / width : 1 - p.y / height);
             else if (knob) {
                 let d = (control.pressY - p.y) / (s * 80);
@@ -207,8 +226,21 @@ Item {
                 control.rotate((x * dy - y * dx) * sensitivity / (Math.max(400, x * x + y * y) * Math.PI * 2));
             } else if (encoder)
                 control.rotate((dy || dx) / 360);
-            else
-                control.position(control.value + (horizontal ? (dx || dy) : (dy || dx)) / (fader ? (horizontal ? width : height) : 160));
+            else {
+                // A mouse notch moves the same distance at every panel zoom.
+                // Accumulate fine trackpad motion through the centre detent.
+                const pixels = horizontal ? event.pixelDelta.x || event.pixelDelta.y : event.pixelDelta.y || event.pixelDelta.x;
+                const angle = horizontal ? event.angleDelta.x || event.angleDelta.y : event.angleDelta.y || event.angleDelta.x;
+                const now = Date.now();
+                if (now - control.wheelTime > 350)
+                    control.wheelValue = control.value;
+                control.wheelTime = now;
+                const delta = pixels ? pixels / 160 : angle / 4800;
+                control.wheelValue = Math.max(0, Math.min(1, control.wheelValue + delta));
+                if (control.centered && (control.value - .5) * (control.wheelValue - .5) < 0)
+                    control.wheelValue = .5;
+                control.position(control.wheelValue);
+            }
         }
     }
     Loader {
@@ -239,7 +271,7 @@ Item {
             readonly property bool glow: lit && (rubber || e.kind === "led" || e.lights === "cap") && !e.ring
             radius: round ? width / 2 : s * (e.radius || 1.2)
             color: "#0b0c10"
-            border.color: lit ? light : rubber ? Qt.darker(light, 2.1) : e.ring || e.outline || "#42434a"
+            border.color: lit ? light : rubber && control.preview ? Qt.darker(light, 2.1) : e.ring || e.outline || "#42434a"
             border.width: Math.max(.8, s * (lit || rubber ? .85 : .42))
             Rectangle {
                 id: keyFace
@@ -284,10 +316,26 @@ Item {
                             width: 2 * parent.width
                             height: 2 * parent.height
                             radius: 1.5 * s
-                            color: control.cap
-                            border.color: control.quarters[parent.index] || (control.preview ? light : "#34343b")
-                            border.width: Math.max(.8, 1.2 * s)
+                            readonly property color lampColor: control.quarters[parent.index] ?? (control.preview ? light : control.cap)
+                            color: e.rim ? Qt.tint(control.cap, Qt.rgba(lampColor.r, lampColor.g, lampColor.b, .26)) : lampColor
+                            border.color: lampColor
+                            border.width: e.rim ? Math.max(1, 1.2 * s) : 0
                         }
+                        Rectangle {
+                            anchors.fill: parent
+                            visible: held && control.hitQuarter === parent.index
+                            color: "#66ffffff"
+                        }
+                    }
+                }
+                Repeater {
+                    model: e.quadrants ? 2 : 0
+                    Rectangle {
+                        required property int index
+                        anchors.centerIn: parent
+                        width: index ? 1 : parent.width - 2 * s
+                        height: index ? parent.height - 2 * s : 1
+                        color: "#55000000"
                     }
                 }
             }
@@ -337,12 +385,12 @@ Item {
                 }
                 Canvas {
                     anchors.fill: parent
-                    visible: !!e.knurl || !!e.metal
+                    visible: encoder || !!e.knurl || !!e.metal
                     onPaint: {
                         let c = getContext("2d");
                         c.reset();
                         c.translate(width / 2, height / 2);
-                        if (e.metal) {
+                        if (e.metal && !encoder) {
                             for (let i = 0; i < 80; i++) {
                                 c.fillStyle = "rgba(255,255,255," + (.36 * Math.pow(Math.cos(i * Math.PI / 40 + .55), 8)) + ")";
                                 c.beginPath();
@@ -351,6 +399,17 @@ Item {
                                 c.fill();
                                 c.rotate(Math.PI / 40);
                             }
+                        }
+                        if (encoder) {
+                            const grooves = Math.max(12, Math.min(40, Math.round(width * .72)));
+                            for (let i = 0; i < grooves; ++i) {
+                                c.fillStyle = "rgba(0,0,0,.8)";
+                                c.fillRect(-.8, width * .34, 1.2, width * .15);
+                                c.fillStyle = "rgba(255,255,255,.26)";
+                                c.fillRect(.4, width * .34, .7, width * .14);
+                                c.rotate(2 * Math.PI / grooves);
+                            }
+                            return;
                         }
                         if (!e.knurl)
                             return;
@@ -361,13 +420,37 @@ Item {
                         }
                     }
                 }
+                Rectangle {
+                    visible: encoder
+                    anchors.centerIn: parent
+                    width: parent.width * .74
+                    height: width
+                    radius: width / 2
+                    border.color: Qt.lighter(control.cap, 1.55)
+                    gradient: Gradient {
+                        GradientStop {
+                            position: 0
+                            color: Qt.darker(control.cap, 2.3)
+                        }
+                        GradientStop {
+                            position: .6
+                            color: control.cap
+                        }
+                        GradientStop {
+                            position: 1
+                            color: Qt.lighter(control.cap, 1.85)
+                        }
+                    }
+                }
                 Item {
                     anchors.fill: parent
                     rotation: encoder ? turns * 360 : value * 290 - 145
                     Rectangle {
                         anchors.horizontalCenter: parent.horizontalCenter
                         width: Math.max(1, s)
-                        height: parent.height * .42
+                        y: encoder ? parent.height * .15 : 0
+                        height: parent.height * (encoder ? .21 : .42)
+                        opacity: encoder ? .26 : 1
                         color: e.pointer || "#e5e7ed"
                     }
                 }
@@ -506,15 +589,6 @@ Item {
                     width: vinyl ? parent.width * .35 : 2 * s
                     height: vinyl ? 2 * s : 12 * s
                     color: "#f5f6fb"
-                }
-                Text {
-                    visible: vinyl
-                    x: parent.width * .3
-                    anchors.verticalCenter: parent.verticalCenter
-                    text: e.brand || ""
-                    font.pixelSize: 5 * s
-                    font.bold: true
-                    color: "#e8e8ea"
                 }
                 Rectangle {
                     visible: vinyl
